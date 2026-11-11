@@ -1,0 +1,87 @@
+# Development Roadmap & Milestone Deliverables
+
+## 1. Roadmap Architecture
+
+The engineering plan for Agy is organized into four sequential phases, progressing from the embedded data substrate to the full multi-session cognitive reasoning engine.
+
+```mermaid
+gantt
+    title Agy Implementation Roadmap
+    dateFormat  YYYY-MM-DD
+    section Phase 1: Substrate
+    KùzuDB Schema & In-Process DDL            :done,    p1_1, 2026-11-15, 7d
+    USearch / HNSW In-Memory Vector Core      :active,  p1_2, after p1_1, 7d
+    DuckDB WAL Episodic Logging               :         p1_3, after p1_2, 5d
+    section Phase 2: Extraction
+    Tokio / Ray Multi-Threaded Worker Pool    :         p2_1, after p1_3, 8d
+    MiniMax Extraction Protocol Validation    :         p2_2, after p2_1, 6d
+    Hebbian Synaptic Decay Engine             :         p2_3, after p2_2, 7d
+    section Phase 3: KV & Inference
+    llama-server Speculative Decoding Setup   :         p3_1, after p2_3, 7d
+    Prefix-Cache Invariance Validation        :         p3_2, after p3_1, 5d
+    Paging & FP8/Q4_0 KV Stress Testing       :         p3_3, after p3_2, 6d
+    section Phase 4: Multiverse
+    Universe Boundary Isolation Engine        :         p4_1, after p3_3, 8d
+    Cross-Universe Canonical Entity Bridges   :         p4_2, after p4_1, 7d
+    Dead-End Penalty Propagation & Benchmarks :         p4_3, after p4_2, 7d
+```
+
+---
+
+## 2. Phase Breakdown
+
+### Phase 1: Embedded Graph Substrate & Schema Foundation
+- **Deliverables:**
+  - Complete KùzuDB initialization modules (`src/storage/kuzu_engine.py` or `.rs`).
+  - DDL creation scripts for `Universe`, `Concept`, `EpisodicEvent`, and `Decision`.
+  - USearch HNSW integration for AVX-512 accelerated vector similarity search.
+  - DuckDB WAL engine for append-only raw conversational transcripts.
+- **Verification Gates:**
+  - 100,000 node creation benchmark executing in $< 2.5$ seconds.
+  - 1-hop and 2-hop traversal query latency $< 20$ ms over 500,000 synthetic edges.
+
+### Phase 2: Async Extraction & Ingestion Pipeline
+- **Deliverables:**
+  - Multi-threaded CPU background worker pool utilizing the 32 threads of the Ryzen 9950X.
+  - Turn eviction monitor tracking the 31,520-token Zone 3 boundary.
+  - Structured extraction parser implementing the `MiniMaxTripleExtractionResponse` JSON contract.
+  - Background Hebbian decay and reinforcement background daemon.
+- **Verification Gates:**
+  - Evicted turn processing time $< 1,500$ ms per turn.
+  - Background extraction causes $0\%$ drop in concurrent LLM streaming generation rate.
+
+### Phase 3: KV-Cache Tuning & Prefix Cache Validation
+- **Deliverables:**
+  - Collocated `llama-server` runtime script running Qwen 2.5 14B Q4_K_M paired with Qwen 2.5 0.5B Q8_0 speculative draft model.
+  - FlashAttention-2 and PagedAttention configuration with `--cache-type-k q4_0` and `--cache-type-v q4_0`.
+  - Static 4k-token Zone 1 prefix lock verification suite.
+  - 60k dynamic context assembler with deterministic sorting for Zone 2 subgraphs.
+- **Verification Gates:**
+  - Time to First Token (TTFT) $< 800$ ms on 60k context turns.
+  - VRAM ceiling strictly $\le 14.8$ GB during continuous 8k output generation.
+  - Speculative decoding acceptance rate $\gamma \ge 0.65$, yielding $>30$ tok/s generation.
+
+### Phase 4: Full Multi-Session Multiverse Engine
+- **Deliverables:**
+  - Multi-universe namespace partitioning and session branching mechanism.
+  - Canonical cross-universe entity resolution and semantic linking.
+  - Dead-end penalty propagation: negative activation spreading suppressing failed paths.
+  - Comprehensive cognitive benchmark suite comparing Agy against standard naive long-context LLMs.
+- **Verification Gates:**
+  - Zero cross-talk or episodic leakage between isolated universes.
+  - 100% prevention rate on repeating previously recorded `FAILED_DEAD_END` actions in subsequent universes.
+
+---
+
+## 3. Key Performance Indicators (KPIs) & Target Envelopes
+
+| Metric | Target SLA | Benchmark Environment | Failure Threshold |
+| :--- | :--- | :--- | :--- |
+| **TTFT (Prefix Cached)** | **< 800 ms** | 60,000 active tokens, RTX 4060 Ti | > 1,500 ms |
+| **TTFT (Cold Query)** | **< 2,200 ms** | Uncached query prefill (Zone 2+3 new) | > 4,000 ms |
+| **Inference Throughput** | **30–45 tok/s** | Speculative Decoding (14B Main + 0.5B Draft) | < 20 tok/s |
+| **Spreading Activation Latency** | **< 35 ms** | 2-hop traversal over 250k graph edges | > 80 ms |
+| **Vector Similarity (Top-50)** | **< 15 ms** | USearch HNSW, 384-dim, 100k items | > 40 ms |
+| **Background Turn Extraction** | **< 1,500 ms** | 8 worker threads on Ryzen 9950X | > 4,000 ms |
+| **Peak GPU VRAM Utilization** | **≤ 14.5 GB** | Full 60k KV cache + 8k output generation | ≥ 15.6 GB (OOM) |
+| **System DDR5 RAM Footprint** | **≤ 64 GB** | KùzuDB buffer (32 GB) + HNSW (16 GB) + OS | > 96 GB |

@@ -1,0 +1,137 @@
+# Agy: Universal Reasoning Graph & Infinite Context Orchestrator
+
+[![Architecture: Cognitive Memory](https://img.shields.io/badge/Architecture-Cognitive%20Graph-blue.svg)](docs/architecture/01_memory_and_graph_topology.md)
+[![Storage: Embedded KùzuDB](https://img.shields.io/badge/Storage-Embedded%20KùzuDB-green.svg)](docs/architecture/01_memory_and_graph_topology.md)
+[![Hardware: Asymmetric Hybrid](https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-orange.svg)](PROJECT_CHARTER.md)
+
+**Agy** is a locally hosted, high-throughput cognitive engine and infinite-context orchestrator. Rather than relying on brute-force context expansion (lossy, high-latency token stuffing), Agy implements a biological, dual-memory model: a high-speed prefrontal working buffer (60k tokens) decoupled from a persistent, structured, cross-universe knowledge graph executed entirely in embedded, in-process databases.
+
+---
+
+## High-Level Architecture
+
+```mermaid
+flowchart TD
+    subgraph UI_UX ["UX & Streaming Layer"]
+        UserQuery["User Query"]
+        StreamResponse["Streaming Output (TTFT < 800ms)"]
+    end
+
+    subgraph FastPath ["Phase 1: Synchronous Critical Path (<50ms)"]
+        QueryEmbedding["Query Embed (ONNX / AVX-512)"]
+        HNSW["USearch / HNSW In-Memory Vector Index"]
+        SpreadingAct["Spreading Activation (KùzuDB Subgraph)"]
+        ContextAssembler["Dynamic Context Assembler (60k Budget)"]
+    end
+
+    subgraph InferenceGPU ["GPU Inference Engine (RTX 4060 Ti 16GB)"]
+        PrefixCache["Immutable Prefix Cache (~4k tokens)"]
+        KVCache["FP8 / Q4_0 Paged KV Cache"]
+        MainModel["Qwen 2.5 14B Q4_K_M (FlashAttention-2)"]
+        DraftModel["Speculative Draft (Qwen 0.5B / Llama 1B)"]
+    end
+
+    subgraph SlowPath ["Phase 2: Asynchronous Background Pipeline (Ryzen 9950X - 32T)"]
+        TurnEviction["Working Buffer Turn Eviction"]
+        TripleExtract["Relational & Causal Extraction Worker"]
+        GraphIngest["KùzuDB Columnar Ingest (WAL mode)"]
+        HebbianDecay["Hebbian Weight Decay & Reinforcement"]
+        MultiverseSync["Cross-Universe Marker & Dead-End Propagation"]
+    end
+
+    subgraph Storage ["Embedded In-Process Storage (128GB DDR5 RAM)"]
+        Kuzu["KùzuDB (In-Process Columnar Graph)"]
+        Duck["DuckDB / SQLite WAL (Episodic Logs)"]
+    end
+
+    UserQuery --> QueryEmbedding
+    QueryEmbedding --> HNSW
+    HNSW --> SpreadingAct
+    SpreadingAct --> ContextAssembler
+    ContextAssembler --> PrefixCache
+    PrefixCache --> MainModel
+    DraftModel -.->|Speculative Steps| MainModel
+    MainModel --> StreamResponse
+
+    StreamResponse -.->|Complete Turn| TurnEviction
+    TurnEviction --> TripleExtract
+    TripleExtract --> GraphIngest
+    GraphIngest --> HebbianDecay
+    HebbianDecay --> MultiverseSync
+    GraphIngest -.-> Kuzu
+    TurnEviction -.-> Duck
+    Kuzu -.-> SpreadingAct
+```
+
+---
+
+## Core Philosophy: Cognitive Abstraction vs. Token Stuffing
+
+Standard industry approaches attempt to expand LLM context windows to 1M+ tokens through sliding attention or massive linear projection. While mathematically sound, this incurs three critical failures on local hardware:
+1. **Quadratic / High-Memory Prefill Overhead:** Time to First Token (TTFT) degrades to tens of seconds.
+2. **Attention Dilution ("Needle in a Haystack" Degradation):** Dense context masks causal relationships, increases hallucination rates, and fails to penalize previously identified dead-ends.
+3. **Lossy Text Summarization:** Periodic text compression strips precise state assertions, code diffs, and topological decisions.
+
+**Agy replaces brute-force stuffing with structured cognitive dynamics:**
+- **Prefrontal Working Memory:** Fixed 60k-token dynamic window kept strictly aligned with GPU prefix caches for near-instant prefill.
+- **Relational Graph Consolidation:** Turns falling off the active buffer are converted by multi-threaded background workers into relational triples, state invariants, and causal links in an embedded graph database (**KùzuDB**).
+- **Spreading Activation Retrieval:** Subgraphs are dynamically injected based on activation energy, temporal decay, and **penalty-weighted dead ends**, preventing repeated mistakes across sessions.
+- **Multiverse Architecture:** Each session constitutes an isolated Universe branch, sharing a global cross-universe transfer layer for generalized heuristics and warning flags.
+
+---
+
+## Target Hardware Topology Matrix
+
+Agy is specifically engineered to saturate asymmetric workstation hardware:
+
+| Component | Target Hardware | Allocation & Workload | Latency / Memory Boundaries |
+| :--- | :--- | :--- | :--- |
+| **GPU** | NVIDIA RTX 4060 Ti (16 GB VRAM) | • Main LLM: Qwen 2.5 14B Q4_K_M (~9.2 GB)<br>• Speculative Draft: Qwen 2.5 0.5B Q8_0 (~0.8 GB)<br>• Paged KV Cache: FP8/Q4_0 (~4.5 GB for 60k ctx)<br>• FlashAttention-2 execution | • VRAM Ceiling: **≤ 14.8 GB**<br>• Target TTFT: **< 800 ms**<br>• Inference: **25–40 tok/s** (speculative) |
+| **CPU** | AMD Ryzen 9 9950X (16C / 32T) | • 8x Background extraction workers (Ray/Tokio pool)<br>• 4x Spreading activation & graph traversal threads<br>• 4x Dense vector embedding workers (ONNX AVX-512)<br>• 2x Memory consolidation & decay workers | • CPU Utilization: Elastic (10% idle, 85% batch peak)<br>• Background Extraction: **< 1500 ms / turn** |
+| **RAM** | 128 GB DDR5-5600 (System RAM) | • KùzuDB memory-mapped buffer pool (~32 GB)<br>• USearch / HNSW dense vector index resident (~16 GB)<br>• In-memory working cache & DuckDB ephemeral buffers (~16 GB)<br>• OS & background headroom (~64 GB) | • Subgraph retrieval: **< 35 ms**<br>• Total resident RAM: **~64 GB** |
+| **Storage** | Embedded In-Process Storage | • KùzuDB: In-process Cypher graph engine (no JVM, no Neo4j)<br>• DuckDB / SQLite WAL: Raw episodic turn telemetry<br>• NVMe PCIe 4.0: Zero network socket latency | • Graph query: Direct C++ memory-mapped read<br>• Disk footprint: Columnar compressed |
+
+---
+
+## Collaborative Agent Model: Agy + MiniMax
+
+Agy establishes a strict bifurcation between architectural orchestration and dense generative volume:
+
+```
++-------------------------------------------------------+
+|                 AGY (Antigravity)                     |
+|           Lead System Architect & Custodian           |
+|  - CLI & State Machine Supervisor                     |
+|  - Graph Schema & Contract Enforcement               |
+|  - Codebase Auditor & AST Validation                  |
++--------------------------+----------------------------+
+                           |
+            Dispatches Task Specification & JSON Schema
+                           v
++-------------------------------------------------------+
+|                      MINIMAX                          |
+|             Heavy Generative Worker Engine            |
+|  - High-throughput Code Generation                    |
+|  - Dense Relational Triple Extraction                 |
+|  - Documentation & Synthesis Pipelines                |
++--------------------------+----------------------------+
+                           |
+             Returns Structured Output Payload
+                           v
++-------------------------------------------------------+
+|  AGY AUDIT GATE: Schema Validation -> AST Check -> Git|
++-------------------------------------------------------+
+```
+
+---
+
+## Repository Documentation Index
+
+Explore the complete foundational architecture and development guides:
+
+- [Project Charter](PROJECT_CHARTER.md) - Vision, mathematical constraints, and non-negotiables.
+- [01. Memory & Graph Topology](docs/architecture/01_memory_and_graph_topology.md) - KùzuDB Cypher schema, node lifecycles, and Hebbian spreading activation algorithms.
+- [02. Context Engine & UX Pipeline](docs/architecture/02_context_engine_and_ux_pipeline.md) - 60k token window budgeting, prefix cache alignment, and speculative decoding.
+- [03. Cross-Session Multiverse](docs/architecture/03_cross_session_multiverse.md) - Multi-universe branch isolation, canonical cross-linking, and dead-end propagation.
+- [04. Agent Protocol: Agy + MiniMax](docs/architecture/04_agent_protocol_agy_minimax.md) - Formal JSON schemas, contract lifecycles, and validation rollbacks.
+- [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - 4-phase rollout plan and KPI metrics.
