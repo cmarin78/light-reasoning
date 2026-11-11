@@ -1,0 +1,14 @@
+"""Synap Model Context Protocol (MCP) tool integration."""
+
+from .registry import MCPRegistry, default_registry
+from .tools.docker_sandbox import docker_sandbox
+from .tools.host_cli import host_cli
+from .tools.web_search import web_search
+
+__all__ = [
+    "MCPRegistry",
+    "default_registry",
+    "web_search",
+    "host_cli",
+    "docker_sandbox",
+]

@@ -66,6 +66,16 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int = Field(default=2048, ge=-1, le=131072)
     stream: bool = False
     user: str | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: Any | None = None
+
+
+class ToolExecuteRequest(BaseModel):
+    """MCP tool execution request schema."""
+
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    universe_id: str | None = None
 
 
 class ThreadStore:
@@ -426,6 +436,31 @@ def create_app(
             )
         entries.sort(key=lambda entry: -float(entry["penalty_weight"]))
         return {"dead_ends": entries}
+
+    @app.get("/api/tools")
+    async def list_tools() -> dict[str, Any]:
+        """List registered MCP tools with OpenAI-compatible schemas."""
+        from mcp import default_registry
+
+        return {"tools": default_registry.get_tool_schemas()}
+
+    @app.post("/api/tools/execute")
+    async def execute_tool(
+        request: ToolExecuteRequest,
+        x_universe_id: str | None = Header(default=None, alias="X-Universe-Id"),
+    ) -> dict[str, Any]:
+        """Execute a registered tool and record cognitive outcome in KùzuDB."""
+        from mcp import default_registry
+
+        target_universe = request.universe_id or x_universe_id or "univ-default"
+        session = session_manager.session()
+        result = default_registry.execute(
+            name=request.name,
+            arguments=request.arguments,
+            universe_id=target_universe,
+            session=session,
+        )
+        return result
 
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:

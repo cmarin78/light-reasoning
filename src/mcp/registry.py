@@ -1,0 +1,124 @@
+"""MCP Tool Registry for Synap with Reasoning Graph Cognitive Integration."""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+import uuid
+from typing import Any, Callable, Final
+
+from .tools.docker_sandbox import DOCKER_SANDBOX_SCHEMA, docker_sandbox
+from .tools.host_cli import HOST_CLI_SCHEMA, host_cli
+from .tools.web_search import WEB_SEARCH_SCHEMA, web_search
+
+logger = logging.getLogger("synap.mcp.registry")
+
+_SLUG_RE = re.compile(r"[^a-zA-Z0-9_]+")
+
+
+def _slugify(text: str) -> str:
+    cleaned = _SLUG_RE.sub("_", text.strip().lower()).strip("_")
+    return cleaned[:36] or "unnamed"
+
+
+class MCPRegistry:
+    """Registry of MCP tools executable by models, integrated with Synap's memory."""
+
+    def __init__(self) -> None:
+        self._tools: dict[str, Callable[..., dict[str, Any]]] = {}
+        self._schemas: dict[str, dict[str, Any]] = {}
+        self._register_builtins()
+
+    def _register_builtins(self) -> None:
+        self.register("web_search", web_search, WEB_SEARCH_SCHEMA)
+        self.register("host_cli", host_cli, HOST_CLI_SCHEMA)
+        self.register("docker_sandbox", docker_sandbox, DOCKER_SANDBOX_SCHEMA)
+
+    def register(
+        self,
+        name: str,
+        func: Callable[..., dict[str, Any]],
+        schema: dict[str, Any],
+    ) -> None:
+        """Register a new tool handler and its OpenAI-compatible schema."""
+        self._tools[name] = func
+        self._schemas[name] = schema
+
+    def get_tool_schemas(self) -> list[dict[str, Any]]:
+        """Return all registered tool definitions in OpenAI tools format."""
+        return list(self._schemas.values())
+
+    def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        universe_id: str = "univ-default",
+        session: Any | None = None,
+    ) -> dict[str, Any]:
+        """Execute a tool and log cognitive successes or dead-ends into KuzuDB."""
+        handler = self._tools.get(name)
+        if handler is None:
+            return {
+                "tool": name,
+                "error": f"Tool {name!r} is not registered. Available: {sorted(self._tools.keys())}",
+                "status": "error",
+            }
+
+        started = time.perf_counter()
+        try:
+            result = handler(**arguments)
+        except Exception as exc:
+            logger.exception("Error executing tool %s with %s", name, arguments)
+            result = {"tool": name, "error": str(exc), "status": "error"}
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        result["elapsed_ms"] = round(elapsed_ms, 2)
+        result["tool"] = name
+
+        # Cognitive Memory Integration with KuzuDB Graph
+        if session is not None and hasattr(session, "multiverse") and hasattr(session, "graph"):
+            self._record_cognitive_memory(session, universe_id, name, arguments, result)
+
+        return result
+
+    def _record_cognitive_memory(
+        self,
+        session: Any,
+        universe_id: str,
+        name: str,
+        arguments: dict[str, Any],
+        result: dict[str, Any],
+    ) -> None:
+        """Persist verified outcomes or dead-ends into KuzuDB."""
+        try:
+            outcome = result.get("status")
+            arg_summary = str(list(arguments.values())[0]) if arguments else ""
+            concept_slug = f"tool_{name}_{_slugify(arg_summary)}"
+
+            if outcome == "error":
+                # Record as FAILED_DEAD_END in KuzuDB
+                error_msg = str(result.get("error", "Unknown tool error"))[:200]
+                session.multiverse.record_failure(
+                    origin_universe_id=universe_id,
+                    concept_id=concept_slug,
+                    failed_decision_summary=f"Tool {name} failed with args {arg_summary[:60]}",
+                    rationale=error_msg,
+                    penalty_weight=1.5,
+                )
+            elif outcome == "success":
+                # Record successful decision in KuzuDB
+                decision_id = f"dec_{uuid.uuid4().hex[:12]}"
+                session.graph.upsert_decision(
+                    decision_id=decision_id,
+                    universe_id=universe_id,
+                    summary=f"Tool {name} executed successfully",
+                    rationale=f"Result verified: {str(result.get('stdout', result.get('total_found', 'ok')))[:80]}",
+                    state="ACTIVE",
+                    confidence=0.95,
+                )
+        except Exception as exc:
+            logger.warning("Could not persist tool execution to cognitive graph: %s", exc)
+
+
+default_registry: Final[MCPRegistry] = MCPRegistry()

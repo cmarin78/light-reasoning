@@ -1,0 +1,87 @@
+"""Web search tool for Synap via local SearXNG instance with fallback."""
+
+from __future__ import annotations
+
+import json
+import logging
+import urllib.parse
+import urllib.request
+from typing import Any, Final
+
+logger = logging.getLogger("synap.mcp.web_search")
+
+DEFAULT_SEARXNG_URL: Final[str] = "http://127.0.0.1:8088/search"
+DEFAULT_MAX_RESULTS: Final[int] = 5
+DEFAULT_TIMEOUT_SEC: Final[float] = 6.0
+
+
+def web_search(
+    query: str,
+    max_results: int = DEFAULT_MAX_RESULTS,
+    searxng_url: str = DEFAULT_SEARXNG_URL,
+    timeout: float = DEFAULT_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Execute a web search query and return top results."""
+    clean_query = query.strip()
+    if not clean_query:
+        return {"error": "Query cannot be empty", "results": []}
+
+    target_results = max(1, min(max_results, 15))
+    encoded = urllib.parse.quote(clean_query)
+    url = f"{searxng_url}?q={encoded}&format=json"
+
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Synap-Cognitive-Engine/1.0", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            raw = response.read().decode("utf-8")
+            data = json.loads(raw)
+            raw_results = data.get("results", [])
+            results: list[dict[str, str]] = []
+            for item in raw_results[:target_results]:
+                results.append({
+                    "title": str(item.get("title", "")).strip(),
+                    "url": str(item.get("url", "")).strip(),
+                    "snippet": str(item.get("content", "")).strip(),
+                    "engine": str(item.get("engine", "")).strip(),
+                })
+            return {
+                "query": clean_query,
+                "total_found": len(results),
+                "results": results,
+                "status": "success",
+            }
+    except Exception as exc:
+        logger.warning("SearXNG search error for %r: %s", clean_query, exc)
+        return {
+            "query": clean_query,
+            "error": f"Search failed: {exc}",
+            "results": [],
+            "status": "error",
+        }
+
+
+WEB_SEARCH_SCHEMA: Final[dict[str, Any]] = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": "Search the web for up-to-date technical documentation, libraries, facts, and live information.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search keywords or question."
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum number of search results to return (default: 5).",
+                    "default": 5
+                }
+            },
+            "required": ["query"]
+        }
+    }
+}

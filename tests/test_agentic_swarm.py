@@ -26,7 +26,7 @@ def query_model(url: str, prompt: str, max_tokens: int = 128, temperature: float
         return content, elapsed_ms
 
 
-def run_agentic_orchestration():
+def run_agentic_orchestration() -> None:
     print("=" * 70)
     print("AGENTIC MULTI-MODEL INTEROPERABILITY & LOAD BALANCING BENCHMARK")
     print("=" * 70)
