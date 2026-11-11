@@ -63,7 +63,7 @@ class ChatCompletionRequest(BaseModel):
     model: str = DEFAULT_MODEL_NAME
     messages: list[ChatMessage]
     temperature: float = 0.2
-    max_tokens: int = Field(default=2048, ge=-1, le=131072)
+    max_tokens: int = Field(default=-1, ge=-1, le=131072)
     stream: bool = False
     user: str | None = None
     tools: list[dict[str, Any]] | None = None

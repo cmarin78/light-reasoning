@@ -531,9 +531,9 @@
           <textarea id="prompt" rows="1" placeholder="Message Synap…" autocomplete="off"></textarea>
           <select id="length-preset" title="Generation length">
             <option value="128">128 tokens</option>
-            <option value="2048" selected>2048 tokens</option>
+            <option value="2048">2048 tokens</option>
             <option value="8192">8192 tokens</option>
-            <option value="-1">Unbounded</option>
+            <option value="-1" selected>Unbounded</option>
           </select>
           <button class="send-btn" id="send-btn" title="Send" aria-label="Send">
             <svg id="send-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -990,12 +990,14 @@
       universe_id: state.universe,
       title: "New chat",
       messages: [],
+      max_tokens: -1,
       created_at: now,
       updated_at: now,
     };
     state.threads.unshift(thread);
     state.activeThreadId = thread.id;
     state.messages = thread.messages;
+    el.lengthPreset.value = "-1";
     saveThreads();
     syncThreadToServer(thread);
     renderThreads();
@@ -1015,6 +1017,9 @@
       const next = state.threads[0];
       state.activeThreadId = next ? next.id : null;
       state.messages = next ? next.messages : [];
+      if (next) {
+        el.lengthPreset.value = next.max_tokens !== undefined ? String(next.max_tokens) : "-1";
+      }
     }
     saveThreads();
     deleteThreadOnServer(threadId);
@@ -1030,6 +1035,7 @@
     if (thread.universe_id && thread.universe_id !== state.universe) {
       setUniverse(thread.universe_id, { silent: true });
     }
+    el.lengthPreset.value = thread.max_tokens !== undefined ? String(thread.max_tokens) : "-1";
     renderThreads();
     renderConversation();
     if (window.innerWidth <= 860) toggleSidebar(false);
@@ -1351,6 +1357,15 @@
     resetServerBuffer();
   });
 
+  el.lengthPreset.addEventListener("change", function () {
+    const thread = activeThread();
+    if (thread) {
+      thread.max_tokens = parseInt(el.lengthPreset.value, 10);
+      saveThreads();
+      syncThreadToServer(thread);
+    }
+  });
+
   async function resetServerBuffer() {
     try {
       await fetch("/api/universes/" + encodeURIComponent(state.universe) + "/reset", {
@@ -1598,7 +1613,7 @@
 
   function generationBudget() {
     const value = parseInt(el.lengthPreset.value, 10);
-    return Number.isFinite(value) && value !== 0 ? value : 2048;
+    return Number.isFinite(value) && value !== 0 ? value : -1;
   }
 
   function continueGeneration(thread) {
@@ -1672,6 +1687,7 @@
     state.activeThreadId = latest.id;
     state.messages = latest.messages;
     if (latest.universe_id) state.universe = latest.universe_id;
+    el.lengthPreset.value = latest.max_tokens !== undefined ? String(latest.max_tokens) : "-1";
   } else {
     createThread();
   }
