@@ -115,7 +115,7 @@ class ChatSession:
         universe_id: str = "univ-default",
         db_path: str = "./data/kuzu_reasoning_graph",
         wal_path: str = "./data/episodic_wal.duckdb",
-        server_url: str = "http://127.0.0.1:8080",
+        server_url: str = "http://127.0.0.1:8081",
         offline_simulation: bool = False,
     ) -> None:
         if not universe_id:

@@ -6,3 +6,7 @@ __pycache__/
 build/
 dist/
 data/
+models/
+bin/
+*.gguf
+llama-server

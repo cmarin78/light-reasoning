@@ -40,8 +40,12 @@ __all__ = ["app", "main"]
 
 DEFAULT_DB_PATH: Final[str] = "./data/kuzu_reasoning_graph"
 DEFAULT_WAL_PATH: Final[str] = "./data/episodic_wal.duckdb"
-DEFAULT_SERVER_URL: Final[str] = "http://127.0.0.1:8080"
-DEFAULT_MODEL: Final[str] = "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+DEFAULT_SERVER_URL: Final[str] = "http://127.0.0.1:8081"
+DEFAULT_MODEL: Final[str] = (
+    "models/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+    if os.path.exists("models/Qwen2.5-7B-Instruct-Q4_K_M.gguf")
+    else "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+)
 DEFAULT_DRAFT_MODEL: Final[str] = "models/Qwen2.5-0.5B-Instruct-Q8_0.gguf"
 SERVER_STATE_PATH: Final[str] = "./data/synap_server.json"
 
@@ -465,7 +469,7 @@ def server(
     model: str = typer.Option(DEFAULT_MODEL, help="Main GGUF model."),
     draft_model: str = typer.Option(DEFAULT_DRAFT_MODEL, help="Speculative draft GGUF."),
     host: str = typer.Option("127.0.0.1", help="Bind address."),
-    port: int = typer.Option(8080, help="Bind port."),
+    port: int = typer.Option(8081, help="Bind port."),
     timeout: float = typer.Option(60.0, help="Seconds to wait for readiness."),
 ) -> None:
     """Supervise the local llama-server process."""
@@ -573,7 +577,7 @@ def _server_status(console: Console) -> None:
     table.add_column("Value")
     table.add_row("Process", "running" if alive else "stopped")
     table.add_row("PID", str(pid))
-    table.add_row("Endpoint", f"http://{state.get('host', '127.0.0.1')}:{state.get('port', 8080)}")
+    table.add_row("Endpoint", f"http://{state.get('host', '127.0.0.1')}:{state.get('port', 8081)}")
     table.add_row("Model", str(state.get("model", "")))
     table.add_row("Draft model", str(state.get("draft_model", "")))
     console.print(table)

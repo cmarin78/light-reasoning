@@ -36,7 +36,28 @@ __all__ = [
     "CompletionTransport",
     "LlamaServerTransport",
     "SimulatedTransport",
+    "format_chatml_prompt",
 ]
+
+
+def format_chatml_prompt(prompt: str) -> str:
+    """Format a 4-zone Synap prompt into ChatML for instruct models.
+
+    Zones 1-3 form the immutable/associative system context, and Zone 4
+    supplies the user turn followed by the assistant generation preamble.
+    """
+    if "<|im_start|>" in prompt:
+        return prompt
+    if "#<<<ZONE4_USER_PROMPT>>>" in prompt:
+        parts = prompt.split("#<<<ZONE4_USER_PROMPT>>>", 1)
+        system_content = parts[0].strip()
+        user_content = parts[1].replace("#<<<END_ZONE4>>>", "").strip()
+        return (
+            f"<|im_start|>system\n{system_content}<|im_end|>\n"
+            f"<|im_start|>user\n{user_content}<|im_end|>\n"
+            "<|im_start|>assistant\n"
+        )
+    return prompt
 
 
 @dataclass(frozen=True)
@@ -66,7 +87,7 @@ class LlamaServerTransport:
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:8080",
+        base_url: str = "http://127.0.0.1:8081",
         *,
         endpoint: str = "/v1/completions",
         timeout_sec: float = 120.0,
@@ -287,7 +308,7 @@ class InferenceClient:
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:8080",
+        base_url: str = "http://127.0.0.1:8081",
         *,
         timeout_sec: float = 120.0,
         model: str | None = None,
@@ -341,7 +362,7 @@ class InferenceClient:
         if max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
         payload: dict[str, Any] = {
-            "prompt": prompt,
+            "prompt": format_chatml_prompt(prompt),
             "max_tokens": max_tokens,
             "temperature": temperature,
             "stream": True,

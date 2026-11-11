@@ -260,12 +260,12 @@ def test_server_command() -> None:
     required_pairs = [
         ("--model", "models/qwen2.5-14b-instruct-q4_k_m.gguf"),
         ("--ctx-size", "65536"),
-        ("--cache-type-k", "q4_0"),
-        ("--cache-type-v", "q4_0"),
+        ("--cache-type-k", "q8_0"),
+        ("--cache-type-v", "q8_0"),
         ("--threads", "16"),
         ("--n-gpu-layers", "99"),
         ("--host", "127.0.0.1"),
-        ("--port", "8080"),
+        ("--port", "8081"),
     ]
     for flag, value in required_pairs:
         check(flag in command, f"{flag} must be part of the argument vector")
@@ -273,10 +273,11 @@ def test_server_command() -> None:
             command[command.index(flag) + 1] == value,
             f"{flag} must be {value}",
         )
-    for flag in ("--flash-attn", "--paged-attention", "--cont-batching"):
+    for flag in ("--flash-attn", "--cont-batching"):
         check(flag in command, f"{flag} must be part of the argument vector")
+    check(command[command.index("--flash-attn") + 1] == "on", "--flash-attn must be followed by on")
     check("--model-draft" not in command, "no draft model may be passed when unconfigured")
-    check("--draft-max" not in command, "no speculative flags may be passed when unconfigured")
+    check("--spec-draft-n-max" not in command, "no speculative flags may be passed when unconfigured")
 
     with_draft = LlamaServerManager(
         model_path="models/main.gguf",
@@ -287,9 +288,9 @@ def test_server_command() -> None:
     ).build_command()
     for flag, value in [
         ("--model-draft", "models/draft.gguf"),
-        ("--draft-max", "5"),
-        ("--draft-min", "1"),
-        ("--draft-p-min", "0.75"),
+        ("--spec-draft-n-max", "5"),
+        ("--spec-draft-n-min", "1"),
+        ("--spec-draft-p-min", "0.75"),
     ]:
         check(flag in with_draft, f"{flag} must be part of the speculative argument vector")
         check(

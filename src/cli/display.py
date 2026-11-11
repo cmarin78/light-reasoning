@@ -42,7 +42,7 @@ BANNER_TEXT: Final[str] = r"""
 #: Hardware allocation summary rendered under the banner.
 HARDWARE_SUMMARY: Final[tuple[tuple[str, str], ...]] = (
     ("CPU", "AMD Ryzen 9 9950X (16C/32T)"),
-    ("GPU", "NVIDIA RTX 4060 Ti 16 GB (Q4_0 KV cache)"),
+    ("GPU", "NVIDIA RTX 4060 Ti 16 GB (Q8_0 KV cache)"),
     ("RAM", "128 GB DDR5 — 32 GB KùzuDB pool / 16 GB HNSW"),
     ("Graph", "KùzuDB in-process · USearch HNSW · DuckDB WAL"),
     ("Budget", "60,000 tokens (4,096 prefix / 16,384 subgraph / 31,520 buffer)"),
@@ -164,7 +164,7 @@ class MarkdownStreamer:
                 Group(self._renderable()),
                 console=self._console,
                 refresh_per_second=12,
-                transient=False,
+                transient=True,
             )
             self._live.start()
 

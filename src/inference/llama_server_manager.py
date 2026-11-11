@@ -28,8 +28,9 @@ class LlamaServerError(RuntimeError):
 
 
 #: Default KV cache quantisation required by the 16 GB VRAM envelope.
-CACHE_TYPE_K: Final[str] = "q4_0"
-CACHE_TYPE_V: Final[str] = "q4_0"
+#: Q8_0 is required for numerical stability on Qwen 2.5 (RoPE 1M) while fitting in 16 GB.
+CACHE_TYPE_K: Final[str] = "q8_0"
+CACHE_TYPE_V: Final[str] = "q8_0"
 
 #: Speculative decoding parameters of the architecture document.
 DRAFT_MAX: Final[int] = 5
@@ -37,7 +38,11 @@ DRAFT_MIN: Final[int] = 1
 DRAFT_P_MIN: Final[float] = 0.75
 
 #: Default executable lookup order.
-EXECUTABLE_CANDIDATES: Final[tuple[str, ...]] = ("./llama-server", "llama-server")
+EXECUTABLE_CANDIDATES: Final[tuple[str, ...]] = (
+    "./bin/llama-server",
+    "./llama-server",
+    "llama-server",
+)
 
 
 class LlamaServerManager:
@@ -48,7 +53,7 @@ class LlamaServerManager:
         model_path: str,
         draft_model_path: str | None = None,
         host: str = "127.0.0.1",
-        port: int = 8080,
+        port: int = 8081,
         ctx_size: int = 65536,
         threads: int = 16,
         *,
@@ -121,11 +126,11 @@ class LlamaServerManager:
             "--ctx-size",
             str(self.ctx_size),
             "--flash-attn",
+            "on",
             "--cache-type-k",
             CACHE_TYPE_K,
             "--cache-type-v",
             CACHE_TYPE_V,
-            "--paged-attention",
             "--cont-batching",
             "--threads",
             str(self.threads),
@@ -144,12 +149,14 @@ class LlamaServerManager:
                 [
                     "--model-draft",
                     self.draft_model_path,
-                    "--draft-max",
+                    "--spec-draft-n-max",
                     str(DRAFT_MAX),
-                    "--draft-min",
+                    "--spec-draft-n-min",
                     str(DRAFT_MIN),
-                    "--draft-p-min",
+                    "--spec-draft-p-min",
                     str(DRAFT_P_MIN),
+                    "--n-gpu-layers-draft",
+                    str(self.gpu_layers),
                 ]
             )
         command.extend(self.extra_args)
