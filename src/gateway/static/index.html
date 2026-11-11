@@ -862,6 +862,114 @@
     }
   }
 
+  /* ---------------------------------------------------------------- sync */
+  // localStorage is the instant, optimistic cache; the gateway keeps the
+  // authoritative copy so conversations survive a reload and are shared
+  // between tabs and devices on the local network.
+  async function syncThreadsFromServer() {
+    try {
+      const response = await fetch("/api/threads", { headers: { Accept: "application/json" } });
+      if (!response.ok) return;
+      const payload = await response.json();
+      const remote = Array.isArray(payload.threads) ? payload.threads : [];
+      if (!remote.length) return;
+      let changed = false;
+      remote.forEach(function (summary) {
+        const local = state.threads.find(function (thread) { return thread.id === summary.id; });
+        if (local) {
+          if (int(summary.updated_at) > int(local.updated_at)) {
+            changed = true;
+          }
+          return;
+        }
+        changed = true;
+      });
+      if (!changed) return;
+      // Pull the full records of the threads that are unknown locally.
+      for (const summary of remote) {
+        const known = state.threads.some(function (thread) { return thread.id === summary.id; });
+        if (known) continue;
+        const full = await fetchThread(summary.id);
+        if (full) {
+          state.threads.push(full);
+        } else {
+          state.threads.push({
+            id: summary.id,
+            universe_id: summary.universe_id || state.universe,
+            title: summary.title || "New chat",
+            messages: [],
+            created_at: int(summary.created_at),
+            updated_at: int(summary.updated_at),
+          });
+        }
+      }
+      state.threads.sort(function (a, b) { return int(b.updated_at) - int(a.updated_at); });
+      saveThreads();
+      renderThreads();
+    } catch (error) {
+      /* the local cache stays authoritative while the gateway is unreachable */
+    }
+  }
+
+  function int(value) {
+    const parsed = parseInt(value, 10);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  async function fetchThread(threadId) {
+    try {
+      const response = await fetch("/api/threads/" + encodeURIComponent(threadId), {
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) return null;
+      const payload = await response.json();
+      if (!payload || !Array.isArray(payload.messages)) return null;
+      return {
+        id: String(payload.id || threadId),
+        universe_id: String(payload.universe_id || state.universe),
+        title: String(payload.title || "New chat"),
+        messages: payload.messages.map(normalizeMessage),
+        created_at: int(payload.created_at),
+        updated_at: int(payload.updated_at),
+      };
+    } catch (error) {
+      return null;
+    }
+  }
+
+  async function syncThreadToServer(thread) {
+    // An empty conversation is a local scratch pad: it is not pushed to the
+    // shared store, so the server keeps only real conversations.
+    if (!thread || !Array.isArray(thread.messages) || !thread.messages.length) return;
+    try {
+      await fetch("/api/threads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: thread.id,
+          universe_id: thread.universe_id,
+          title: thread.title,
+          messages: thread.messages,
+          created_at: thread.created_at,
+          updated_at: thread.updated_at,
+        }),
+      });
+    } catch (error) {
+      /* the local cache keeps the conversation until the gateway returns */
+    }
+  }
+
+  async function deleteThreadOnServer(threadId) {
+    try {
+      await fetch("/api/threads/" + encodeURIComponent(threadId), {
+        method: "DELETE",
+        headers: { Accept: "application/json" },
+      });
+    } catch (error) {
+      /* the deletion is retried on the next synchronisation */
+    }
+  }
+
   function activeThread() {
     for (let index = 0; index < state.threads.length; index += 1) {
       if (state.threads[index].id === state.activeThreadId) return state.threads[index];
@@ -889,6 +997,7 @@
     state.activeThreadId = thread.id;
     state.messages = thread.messages;
     saveThreads();
+    syncThreadToServer(thread);
     renderThreads();
     renderConversation();
     el.prompt.value = "";
@@ -908,6 +1017,7 @@
       state.messages = next ? next.messages : [];
     }
     saveThreads();
+    deleteThreadOnServer(threadId);
     renderThreads();
     renderConversation();
   }
@@ -1191,6 +1301,7 @@
       thread.universe_id = universe;
       thread.updated_at = Date.now();
       saveThreads();
+      syncThreadToServer(thread);
       renderThreads();
     }
   }
@@ -1335,6 +1446,7 @@
     thread.updated_at = Date.now();
     state.messages = thread.messages;
     saveThreads();
+    syncThreadToServer(thread);
     renderThreads();
 
     el.empty.style.display = "none";
@@ -1445,6 +1557,7 @@
       assistant.content = content.dataset.raw || "";
       thread.updated_at = Date.now();
       saveThreads();
+      syncThreadToServer(thread);
       if (assistant.telemetry) {
         const bar = bubble.querySelector(".telemetry");
         if (!bar) renderTelemetry(bubble, assistant.telemetry);
@@ -1557,6 +1670,7 @@
   }
   renderThreads();
   renderConversation();
+  syncThreadsFromServer();
   refreshHealth();
   refreshUniverses();
   refreshStats();

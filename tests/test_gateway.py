@@ -344,6 +344,64 @@ def test_finish_reason_is_forwarded() -> None:
     assert final["synap"]["unbounded"] is False
 
 
+def test_thread_persistence_lifecycle() -> None:
+    """The thread API must create, list, read and delete a conversation."""
+    thread_id = "chat-test-thread"
+    payload = {
+        "id": thread_id,
+        "universe_id": "univ-default",
+        "title": "Persisted conversation",
+        "messages": [
+            {"role": "user", "content": "hello", "telemetry": None},
+            {"role": "assistant", "content": "hi", "telemetry": {"ttft_ms": 12.0}},
+        ],
+        "created_at": 1700000000000,
+        "updated_at": 1700000001000,
+    }
+
+    status, _headers, body = _request("POST", "/api/threads", payload=payload)
+    assert status == 200, f"thread upsert returned {status}"
+    created = json.loads(body)["thread"]
+    assert created["id"] == thread_id
+    assert len(created["messages"]) == 2
+
+    status, _headers, body = _request("GET", "/api/threads")
+    assert status == 200
+    threads = json.loads(body)["threads"]
+    summary = next((t for t in threads if t["id"] == thread_id), None)
+    assert summary is not None, "the thread must appear in the listing"
+    assert summary["message_count"] == 2
+    assert summary["universe_id"] == "univ-default"
+    assert summary["title"] == "Persisted conversation"
+
+    status, _headers, body = _request("GET", f"/api/threads/{thread_id}")
+    assert status == 200
+    record = json.loads(body)
+    assert record["messages"][1]["telemetry"]["ttft_ms"] == 12.0
+
+    status, _headers, _body = _request("DELETE", f"/api/threads/{thread_id}")
+    assert status == 200
+    status, _headers, _body = _request("GET", f"/api/threads/{thread_id}")
+    assert status == 404, "a deleted thread must not be readable"
+
+    status, _headers, _body = _request("DELETE", f"/api/threads/{thread_id}")
+    assert status == 404, "deleting an unknown thread must report 404"
+
+
+def test_thread_api_rejects_unsafe_ids() -> None:
+    """Thread identifiers must not escape the thread directory."""
+    status, _headers, _body = _request("GET", "/api/threads/..%2F..%2Fetc%2Fpasswd")
+    assert status in (400, 404), f"unsafe thread id returned {status}"
+
+
+def test_graph_dead_ends_endpoint() -> None:
+    """The dead-ends endpoint must answer with a list."""
+    status, _headers, body = _request("GET", "/api/graph/dead-ends")
+    assert status == 200
+    payload = json.loads(body)
+    assert isinstance(payload["dead_ends"], list)
+
+
 def test_empty_messages_are_rejected() -> None:
     """An empty message list must be refused."""
     status, _headers, _body = _request(
@@ -367,6 +425,9 @@ def main() -> int:
         test_universe_reset_endpoint,
         test_unbounded_generation_is_accepted,
         test_finish_reason_is_forwarded,
+        test_thread_persistence_lifecycle,
+        test_thread_api_rejects_unsafe_ids,
+        test_graph_dead_ends_endpoint,
         test_graph_stats_endpoint,
         test_chat_completions_streams_sse,
         test_chat_completions_non_streaming,

@@ -15,7 +15,12 @@ and the embedded single page application.
 | `GET /api/universes` | Universes the gateway can serve. |
 | `POST /api/universes` | Create a universe (`{"universe_id": "..."}`). |
 | `POST /api/universes/{universe_id}/reset` | Clear the rolling buffer of a universe (new conversation). |
+| `GET /api/threads` | Summaries of the persisted conversations. |
+| `POST /api/threads` | Create or update a conversation (upsert). |
+| `GET /api/threads/{thread_id}` | Full conversation with its messages and telemetry. |
+| `DELETE /api/threads/{thread_id}` | Remove a conversation. |
 | `GET /api/graph/stats` | Concept/edge/event/decision counters. |
+| `GET /api/graph/dead-ends` | Recorded dead ends with their origin universe. |
 | `POST /v1/chat/completions` | OpenAI chat completions (streaming and non-streaming). |
 | `GET /v1/models` | Model catalogue. |
 
@@ -59,6 +64,42 @@ the interface stays fully functional offline.
 * **Smart scroll lock** — the view follows the generation only while the user
   is already near the bottom; scrolling up to read earlier text is never
   interrupted.
+
+### Thread persistence and dual-sync
+
+The browser keeps the conversations in `localStorage` as an instant,
+optimistic cache, while the gateway owns the authoritative copy under
+`./data/threads/{id}.json` (atomic writes, identifiers validated against
+`[A-Za-z0-9_-]{1,128}` so a thread can never escape the directory).
+
+* On load the SPA fetches `/api/threads`, merges the remote conversations with
+  the local ones and pulls the full records it does not know yet.
+* On creation, update or deletion the change is pushed to
+  `POST /api/threads` / `DELETE /api/threads/{id}` in the background.
+* An empty conversation is a local scratch pad and is not pushed, so the
+  shared store only holds real conversations.
+
+The result is that a conversation survives a page reload, a cleared
+`localStorage` and a different browser or device on the local network.
+
+### CLI ↔ gateway fallback
+
+KùzuDB takes an exclusive `fcntl` lock on the database, so a read-only CLI
+command (`synap session list`, `synap graph stats`, `synap graph dead-ends`)
+would fail with *Could not set lock on file* while `synap api` serves the same
+database. The CLI therefore probes `http://127.0.0.1:8000/health` first and
+queries `/api/universes`, `/api/graph/stats` and `/api/graph/dead-ends` over
+HTTP when the gateway answers; only when no gateway is running does it open
+the database directly.
+
+### Pluggable embedder
+
+`src/cli/chat_session.py` defines the `BaseEmbedder` protocol
+(`embed(text) -> np.ndarray`). `LocalHashEmbedder` (384 dimensions, stopword
+filtered) is the offline default; `FastEmbedder` loads the optional
+`sentence-transformers` model lazily and raises an actionable error when the
+dependency or the weights are missing. `build_embedder("local" | "fast")`
+selects the implementation and `ChatSession(embedder=...)` injects it.
 
 ### Unbounded generation, loop guard and finish reasons
 

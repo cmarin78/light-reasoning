@@ -25,7 +25,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Final
+from typing import Any, AsyncGenerator, Final, Protocol
 
 import numpy as np
 
@@ -80,6 +80,14 @@ _STOPWORDS: Final[frozenset[str]] = frozenset({
 })
 
 
+class BaseEmbedder(Protocol):
+    """Protocol of the concept embedder used by the retrieval fast path."""
+
+    def embed(self, text: str) -> np.ndarray:
+        """Return the embedding of ``text`` as a 1-D float32 array."""
+        ...
+
+
 class LocalHashEmbedder:
     """Deterministic offline embedder (hashed bag of tokens).
 
@@ -107,6 +115,68 @@ class LocalHashEmbedder:
         if norm > 0.0:
             vector /= norm
         return vector
+
+
+class FastEmbedder:
+    """Neural embedder backed by ``sentence-transformers`` (optional).
+
+    The model is loaded lazily on the first call so that importing the CLI
+    never requires the optional dependency. When the dependency or the model
+    weights are unavailable, a :class:`RuntimeError` with an actionable
+    message is raised instead of silently degrading the retrieval quality.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-small-en-v1.5",
+        dimensions: int = EMBEDDING_DIMENSIONS,
+        device: str = "cpu",
+    ) -> None:
+        if dimensions <= 0:
+            raise ValueError("dimensions must be positive")
+        self.model_name = model_name
+        self.dimensions = dimensions
+        self.device = device
+        self._model: Any = None
+
+    def _load(self) -> Any:
+        if self._model is not None:
+            return self._model
+        try:
+            from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
+        except ImportError as error:
+            raise RuntimeError(
+                "FastEmbedder requires the optional 'sentence-transformers' package; "
+                "install it or use the default LocalHashEmbedder"
+            ) from error
+        self._model = SentenceTransformer(self.model_name, device=self.device)
+        return self._model
+
+    def embed(self, text: str) -> np.ndarray:
+        """Return the L2-normalised embedding of a text."""
+        model = self._load()
+        vector = model.encode(text, normalize_embeddings=True)
+        array = np.asarray(vector, dtype=np.float32).reshape(-1)
+        if array.shape[0] != self.dimensions:
+            raise RuntimeError(
+                f"model {self.model_name} produced {array.shape[0]} dimensions, "
+                f"expected {self.dimensions}"
+            )
+        return array
+
+
+def build_embedder(kind: str = "local", **kwargs: Any) -> BaseEmbedder:
+    """Return the embedder implementation identified by ``kind``."""
+    normalised = kind.strip().lower()
+    if normalised in {"local", "hash", "offline"}:
+        return LocalHashEmbedder(dimensions=int(kwargs.get("dimensions", EMBEDDING_DIMENSIONS)))
+    if normalised in {"fast", "onnx", "neural"}:
+        return FastEmbedder(
+            model_name=str(kwargs.get("model_name", "BAAI/bge-small-en-v1.5")),
+            dimensions=int(kwargs.get("dimensions", EMBEDDING_DIMENSIONS)),
+            device=str(kwargs.get("device", "cpu")),
+        )
+    raise ValueError(f"unknown embedder: {kind!r}")
 
 
 @dataclass(frozen=True)
@@ -144,6 +214,7 @@ class ChatSession:
         wal_path: str = "./data/episodic_wal.duckdb",
         server_url: str = "http://127.0.0.1:8081",
         offline_simulation: bool = False,
+        embedder: BaseEmbedder | None = None,
     ) -> None:
         if not universe_id:
             raise ValueError("universe_id must be a non-empty string")
@@ -153,7 +224,7 @@ class ChatSession:
         self.server_url = server_url
         self.offline_simulation = offline_simulation
 
-        self.embedder = LocalHashEmbedder()
+        self.embedder: BaseEmbedder = embedder if embedder is not None else LocalHashEmbedder()
         self.graph = KuzuGraphEngine(db_path)
         self.vector_index = VectorIndex(dimensions=EMBEDDING_DIMENSIONS, capacity=100_000)
         self.wal = EpisodicWAL(wal_path)

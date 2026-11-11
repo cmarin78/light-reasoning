@@ -15,6 +15,8 @@ import json
 import os
 import signal
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Final
 
@@ -48,6 +50,9 @@ DEFAULT_MODEL: Final[str] = (
 )
 DEFAULT_DRAFT_MODEL: Final[str] = "models/Qwen2.5-0.5B-Instruct-Q8_0.gguf"
 SERVER_STATE_PATH: Final[str] = "./data/synap_server.json"
+
+#: Default endpoint of the local Synap gateway (``synap api``).
+DEFAULT_GATEWAY_URL: Final[str] = "http://127.0.0.1:8000"
 
 app = typer.Typer(
     name="synap",
@@ -159,6 +164,48 @@ def _dead_end_entries(graph: KuzuGraphEngine) -> list[dict[str, Any]]:
 
 def _open_graph(db_path: str) -> KuzuGraphEngine:
     return KuzuGraphEngine(db_path)
+
+
+# ----------------------------------------------------------------------
+# Gateway fallback
+# ----------------------------------------------------------------------
+# KùzuDB takes an exclusive file lock, so a read-only CLI command would fail
+# with "Could not set lock on file" while ``synap api`` is serving the same
+# database. The CLI therefore asks the running gateway first and only opens
+# the database itself when no gateway answers.
+def _use_gateway(db_path: str, url: str = DEFAULT_GATEWAY_URL) -> bool:
+    """Return whether the gateway may answer for ``db_path``.
+
+    The gateway only serves the default database, so a command aimed at
+    another path must open it directly.
+    """
+    if os.path.abspath(db_path) != os.path.abspath(DEFAULT_DB_PATH):
+        return False
+    return _gateway_online(url)
+
+
+def _gateway_online(url: str = DEFAULT_GATEWAY_URL, timeout: float = 0.4) -> bool:
+    """Return whether the Synap gateway answers its health endpoint."""
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/health", timeout=timeout) as response:
+            return int(response.status) == 200
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def _gateway_json(path: str, url: str = DEFAULT_GATEWAY_URL, timeout: float = 2.0) -> Any:
+    """Fetch a JSON document from the gateway, or ``None`` when unreachable."""
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}{path}", timeout=timeout) as response:
+            if int(response.status) != 200:
+                return None
+            raw = response.read().decode("utf-8")
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
 
 
 # ----------------------------------------------------------------------
@@ -279,10 +326,14 @@ def session(
 ) -> None:
     """Inspect the universes or fork a branch."""
     console = get_console()
+    normalised = action.strip().lower()
+    if normalised == "list":
+        # Read-only: prefer the running gateway to avoid the KùzuDB file lock.
+        if _use_gateway(db_path) and _session_list_from_gateway(console):
+            return
     graph = _open_graph(db_path)
     wal = _open_wal(wal_path)
     try:
-        normalised = action.strip().lower()
         if normalised == "list":
             _session_list(graph, wal, console)
             return
@@ -311,6 +362,48 @@ def _open_wal(wal_path: str) -> EpisodicWAL:
     path = Path(wal_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     return EpisodicWAL(str(path))
+
+
+def _session_list_from_gateway(console: Console) -> bool:
+    """Render the universe table from the running gateway.
+
+    Returns ``False`` when no gateway answers, so the caller falls back to the
+    direct database access.
+    """
+    if not _gateway_online():
+        return False
+    payload = _gateway_json("/api/universes")
+    if not isinstance(payload, dict):
+        return False
+    universes = payload.get("universes")
+    if not isinstance(universes, list):
+        return False
+    details = payload.get("details")
+    records = details if isinstance(details, list) else []
+
+    table = Table(title="Synap universes", header_style="bold cyan", expand=False)
+    table.add_column("Universe", style="bold")
+    table.add_column("Name")
+    table.add_column("Parent", style="dim")
+    table.add_column("Events", justify="right")
+    table.add_column("Decisions", justify="right")
+    if records:
+        for record in records:
+            table.add_row(
+                str(record.get("id", "")),
+                str(record.get("name", "")),
+                str(record.get("parent_universe_id") or "—"),
+                str(record.get("events", 0)),
+                str(record.get("decisions", 0)),
+            )
+    else:
+        for universe in universes:
+            table.add_row(str(universe), str(universe), "—", "—", "—")
+    console.print(table)
+    console.print(
+        Text("served by the running Synap gateway", style="dim")
+    )
+    return True
 
 
 def _session_list(
@@ -400,9 +493,18 @@ def graph(
 ) -> None:
     """Inspect the reasoning graph."""
     console = get_console()
+    normalised = action.strip().lower()
+    # Read-only: prefer the running gateway to avoid the KùzuDB file lock.
+    if normalised == "stats" and _use_gateway(db_path) and _graph_stats_from_gateway(domain, console):
+        return
+    if (
+        normalised in {"dead-ends", "deadends"}
+        and _use_gateway(db_path)
+        and _graph_dead_ends_from_gateway(console)
+    ):
+        return
     engine = _open_graph(db_path)
     try:
-        normalised = action.strip().lower()
         if normalised == "stats":
             _graph_stats(engine, domain, console)
             return
@@ -413,6 +515,63 @@ def graph(
         raise typer.Exit(code=2)
     finally:
         engine.close()
+
+
+def _graph_stats_from_gateway(domain: str, console: Console) -> bool:
+    """Render the graph statistics served by the running gateway."""
+    if not _gateway_online():
+        return False
+    payload = _gateway_json("/api/graph/stats")
+    if not isinstance(payload, dict):
+        return False
+
+    table = Table(title="Synap graph", header_style="bold cyan", expand=False)
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+    for label, key in (
+        ("Concepts", "concepts"),
+        ("Correlation edges", "correlation_edges"),
+        ("Active universes", "universes"),
+        ("Episodic events", "episodic_events"),
+        ("Decisions", "decisions"),
+    ):
+        table.add_row(label, str(payload.get(key, 0)))
+    if domain:
+        table.add_row(f"Domain filter", domain)
+    console.print(table)
+    console.print(Text("served by the running Synap gateway", style="dim"))
+    return True
+
+
+def _graph_dead_ends_from_gateway(console: Console) -> bool:
+    """Render the dead ends served by the running gateway."""
+    if not _gateway_online():
+        return False
+    payload = _gateway_json("/api/graph/dead-ends")
+    if not isinstance(payload, dict):
+        return False
+    entries = payload.get("dead_ends")
+    if not isinstance(entries, list):
+        return False
+    if not entries:
+        console.print(Text("no dead ends recorded", style="dim"))
+        return True
+
+    table = Table(title="Known dead ends", header_style="bold red", expand=False)
+    table.add_column("Concept", style="bold yellow")
+    table.add_column("Origin", style="dim")
+    table.add_column("Penalty", justify="right", style="bold red")
+    table.add_column("Rationale", style="yellow")
+    for entry in entries:
+        table.add_row(
+            f"⚠ {entry.get('concept_id', '')}",
+            str(entry.get("origin_universe_id") or "—"),
+            f"{float(entry.get('penalty_weight', 0.0)):.2f}",
+            str(entry.get("rationale") or "—"),
+        )
+    console.print(table)
+    console.print(Text("served by the running Synap gateway", style="dim"))
+    return True
 
 
 def _graph_stats(engine: KuzuGraphEngine, domain: str, console: Console) -> None:

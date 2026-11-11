@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncGenerator, Final, Sequence
+from typing import Any, AsyncGenerator, Final, Mapping, Sequence
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,6 +43,12 @@ STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
 #: Entry document of the single page application.
 INDEX_FILE: Final[Path] = STATIC_DIR / "index.html"
 
+#: Directory holding the persisted conversation threads.
+DEFAULT_THREADS_DIR: Final[str] = "./data/threads"
+
+#: Identifiers accepted for a conversation thread (no path traversal).
+_THREAD_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
 
 class ChatMessage(BaseModel):
     """OpenAI chat message schema."""
@@ -58,6 +66,95 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int = Field(default=2048, ge=-1, le=131072)
     stream: bool = False
     user: str | None = None
+
+
+class ThreadStore:
+    """File-backed store for the conversation threads.
+
+    The browser keeps a copy in ``localStorage`` for an instant, optimistic UI;
+    this store is the authoritative copy that survives a page reload and is
+    shared between tabs and devices on the local network.
+    """
+
+    def __init__(self, directory: str = DEFAULT_THREADS_DIR) -> None:
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    def _path(self, thread_id: str) -> Path:
+        """Return the file of a thread, rejecting unsafe identifiers."""
+        if not _THREAD_ID_PATTERN.fullmatch(thread_id):
+            raise ValueError(f"invalid thread id: {thread_id!r}")
+        return self.directory / f"{thread_id}.json"
+
+    def list(self) -> list[dict[str, Any]]:
+        """Return the summary of every stored thread, newest first."""
+        threads: list[dict[str, Any]] = []
+        with self._lock:
+            files = sorted(self.directory.glob("*.json"))
+            for path in files:
+                payload = self._read(path)
+                if payload is None:
+                    continue
+                messages = payload.get("messages")
+                threads.append(
+                    {
+                        "id": str(payload.get("id", path.stem)),
+                        "universe_id": str(payload.get("universe_id", "")),
+                        "title": str(payload.get("title", "New chat")),
+                        "message_count": len(messages) if isinstance(messages, list) else 0,
+                        "created_at": int(payload.get("created_at", 0)),
+                        "updated_at": int(payload.get("updated_at", 0)),
+                    }
+                )
+        threads.sort(key=lambda item: int(item["updated_at"]), reverse=True)
+        return threads
+
+    def get(self, thread_id: str) -> dict[str, Any] | None:
+        """Return a full thread, or ``None`` when it is unknown."""
+        path = self._path(thread_id)
+        with self._lock:
+            return self._read(path)
+
+    def upsert(self, thread: Mapping[str, Any]) -> dict[str, Any]:
+        """Create or update a thread and return the stored record."""
+        thread_id = str(thread.get("id", "")).strip()
+        path = self._path(thread_id)
+        messages = thread.get("messages")
+        record: dict[str, Any] = {
+            "id": thread_id,
+            "universe_id": str(thread.get("universe_id", "")),
+            "title": str(thread.get("title", "New chat")),
+            "messages": list(messages) if isinstance(messages, list) else [],
+            "created_at": int(thread.get("created_at", 0) or int(time.time() * 1000)),
+            "updated_at": int(thread.get("updated_at", 0) or int(time.time() * 1000)),
+        }
+        with self._lock:
+            temporary = path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
+            os.replace(temporary, path)
+        return record
+
+    def delete(self, thread_id: str) -> bool:
+        """Delete a thread; returns ``False`` when it did not exist."""
+        path = self._path(thread_id)
+        with self._lock:
+            if not path.exists():
+                return False
+            path.unlink()
+            return True
+
+    @staticmethod
+    def _read(path: Path) -> dict[str, Any] | None:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
 
 class SessionManager:
@@ -132,6 +229,7 @@ def create_app(
     wal_path: str = "./data/episodic_wal.duckdb",
     server_url: str = "http://127.0.0.1:8081",
     offline_simulation: bool = False,
+    threads_dir: str = DEFAULT_THREADS_DIR,
 ) -> FastAPI:
     """Create and configure the FastAPI Gateway application."""
     session_manager = SessionManager(
@@ -140,6 +238,7 @@ def create_app(
         server_url=server_url,
         offline_simulation=offline_simulation,
     )
+    thread_store = ThreadStore(threads_dir)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -154,6 +253,7 @@ def create_app(
     )
     # Exposed so operators and tests can release the background workers.
     app.state.session_manager = session_manager
+    app.state.thread_store = thread_store
 
     app.add_middleware(
         CORSMiddleware,
@@ -187,9 +287,34 @@ def create_app(
     async def universes() -> dict[str, Any]:
         """List the universes the gateway can serve."""
         session = session_manager.session()
+        known = session.known_universes()
+        details: list[dict[str, Any]] = []
+        if known:
+            events = session.graph.fetch_query(
+                "MATCH (u:Universe)-[:CONTAINS]->(e:EpisodicEvent) "
+                "RETURN u.id, count(e)"
+            )
+            decisions = session.graph.fetch_query(
+                "MATCH (u:Universe)-[:CONTAINS]->(d:Decision) "
+                "RETURN u.id, count(d)"
+            )
+            event_counts = {str(row[0]): int(row[1]) for row in events}
+            decision_counts = {str(row[0]): int(row[1]) for row in decisions}
+            for universe_id in known:
+                metadata = session.graph.fetch_universe_metadata(universe_id) or {}
+                details.append(
+                    {
+                        "id": universe_id,
+                        "name": str(metadata.get("name", universe_id)),
+                        "parent_universe_id": metadata.get("parent_universe_id"),
+                        "events": event_counts.get(universe_id, 0),
+                        "decisions": decision_counts.get(universe_id, 0),
+                    }
+                )
         return {
-            "universes": session.known_universes(),
+            "universes": known,
             "active": session.universe_id,
+            "details": details,
         }
 
     @app.post("/api/universes")
@@ -220,6 +345,48 @@ def create_app(
         session.reset_universe(universe_id)
         return {"status": "ok", "universe_id": universe_id}
 
+    @app.get("/api/threads")
+    async def list_threads() -> dict[str, Any]:
+        """List the persisted conversation threads."""
+        return {"threads": thread_store.list()}
+
+    @app.post("/api/threads")
+    async def upsert_thread(request: Request) -> dict[str, Any]:
+        """Create or update a conversation thread."""
+        try:
+            payload = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="invalid JSON body") from None
+        if not isinstance(payload, Mapping):
+            raise HTTPException(status_code=400, detail="the thread must be a JSON object")
+        try:
+            record = thread_store.upsert(payload)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return {"status": "ok", "thread": record}
+
+    @app.get("/api/threads/{thread_id}")
+    async def get_thread(thread_id: str) -> dict[str, Any]:
+        """Return a full conversation thread."""
+        try:
+            record = thread_store.get(thread_id)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if record is None:
+            raise HTTPException(status_code=404, detail="unknown thread")
+        return record
+
+    @app.delete("/api/threads/{thread_id}")
+    async def delete_thread(thread_id: str) -> dict[str, Any]:
+        """Delete a conversation thread."""
+        try:
+            deleted = thread_store.delete(thread_id)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        if not deleted:
+            raise HTTPException(status_code=404, detail="unknown thread")
+        return {"status": "ok", "thread_id": thread_id}
+
     @app.get("/api/graph/stats")
     async def graph_stats() -> dict[str, Any]:
         """Report the counters of the reasoning graph."""
@@ -230,10 +397,35 @@ def create_app(
             "correlation_edges": stats["correlation_edges"],
             "episodic_events": stats["episodic_events"],
             "decisions": stats["decisions"],
-            "universes": stats["universes"] if "universes" in stats else 0,
+            "universes": len(session.known_universes()),
             "indexed_concepts": stats["indexed_concepts"],
             "pipeline_processed": stats["pipeline_processed"],
         }
+
+    @app.get("/api/graph/dead-ends")
+    async def graph_dead_ends() -> dict[str, Any]:
+        """List the recorded dead ends with their origin universe."""
+        session = session_manager.session()
+        entries: list[dict[str, Any]] = []
+        rows = session.graph.fetch_query(
+            "MATCH (c:Concept) WHERE c.state = $state "
+            "RETURN c.id, c.name, c.penalty_weight",
+            {"state": "FAILED_DEAD_END"},
+        )
+        for row in rows:
+            concept_id = str(row[0])
+            origins = session.graph.fetch_dead_end_origins([concept_id])
+            entries.append(
+                {
+                    "concept_id": concept_id,
+                    "name": str(row[1]),
+                    "penalty_weight": float(row[2] or 0.0),
+                    "origin_universe_id": origins[0]["origin_universe_id"] if origins else "",
+                    "rationale": origins[0]["rationale"] if origins else "",
+                }
+            )
+        entries.sort(key=lambda entry: -float(entry["penalty_weight"]))
+        return {"dead_ends": entries}
 
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
