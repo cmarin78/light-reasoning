@@ -583,6 +583,36 @@ def _server_status(console: Console) -> None:
     console.print(table)
 
 
+@app.command(name="api")
+def api(
+    host: str = typer.Option("127.0.0.1", help="Bind host."),
+    port: int = typer.Option(8000, help="Bind port."),
+    db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
+    wal_path: str = typer.Option(DEFAULT_WAL_PATH, help="DuckDB episodic log path."),
+    server_url: str = typer.Option(DEFAULT_SERVER_URL, help="llama-server base URL."),
+) -> None:
+    """Launch the OpenAI-compatible Synap Cognitive API Gateway."""
+    import uvicorn
+    from gateway.server import create_app
+
+    console = get_console()
+    console.print(
+        Panel(
+            Text(
+                f"Synap OpenAI-compatible Cognitive Gateway\n"
+                f"Listening on: http://{host}:{port}\n"
+                f"Forwarding cognitive context to: {server_url}\n"
+                f"OpenAI endpoint: http://{host}:{port}/v1/chat/completions",
+                style="bold green",
+            ),
+            title="Synap Gateway",
+            border_style="green",
+        )
+    )
+    gateway_app = create_app(db_path=db_path, wal_path=wal_path, server_url=server_url)
+    uvicorn.run(gateway_app, host=host, port=port, log_level="info")
+
+
 def main() -> None:
     """Entry point of the ``synap`` console script."""
     app()
