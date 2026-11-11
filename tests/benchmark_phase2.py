@@ -147,6 +147,7 @@ def _run() -> dict[str, Any]:
                 "turns_processed": stats["turns_processed"],
                 "batches_processed": stats["batches_processed"],
                 "batches_failed": stats["batches_failed"],
+                "batches_retried": stats["batches_retried"],
                 "concepts_ingested": stats["concepts_ingested"],
                 "decisions_ingested": stats["decisions_ingested"],
                 "relations_ingested": stats["relations_ingested"],
