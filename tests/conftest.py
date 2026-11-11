@@ -13,6 +13,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from storage.kuzu_graph import KuzuGraphEngine
 from storage.episodic_log import EpisodicWAL
+from storage.vector_index import VectorIndex
+from multiverse.engine import MultiverseEngine
 
 @pytest.fixture
 def workdir(tmp_path: Path) -> str:
@@ -34,3 +36,13 @@ def wal(tmp_path: Path) -> Generator[EpisodicWAL, None, None]:
     wal_instance = EpisodicWAL(db_path=db_path)
     yield wal_instance
     wal_instance.close()
+
+@pytest.fixture
+def vector_index() -> VectorIndex:
+    """Provide an in-memory vector index instance for tests."""
+    return VectorIndex(dimensions=16, capacity=1_000)
+
+@pytest.fixture
+def engine(graph: KuzuGraphEngine, vector_index: VectorIndex) -> MultiverseEngine:
+    """Provide a MultiverseEngine instance bound to the test graph and vector index."""
+    return MultiverseEngine(graph, vector_index)

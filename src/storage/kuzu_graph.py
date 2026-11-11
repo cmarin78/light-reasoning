@@ -128,6 +128,7 @@ SCHEMA_DDL: Final[tuple[str, ...]] = (
     CREATE REL TABLE IF NOT EXISTS ACTIVATES (
         FROM EpisodicEvent TO Concept,
         FROM Decision TO Concept,
+        FROM Universe TO Concept,
         weight DOUBLE,
         last_reinforced INT64,
         co_occurrences INT32
@@ -148,6 +149,13 @@ SCHEMA_DDL: Final[tuple[str, ...]] = (
         FROM Decision TO Decision,
         impact_score DOUBLE,
         outcome_status STRING
+    )
+    """,
+    """
+    CREATE REL TABLE IF NOT EXISTS SUPERSEDES (
+        FROM Decision TO Decision,
+        impact_score DOUBLE,
+        resolved_at INT64
     )
     """,
 )
@@ -230,6 +238,77 @@ class KuzuGraphEngine:
             self._conn.execute(
                 f"CREATE NODE TABLE IF NOT EXISTS {table} ({columns})"
             )
+        self._migrate_activates_pairs()
+
+    def _migrate_activates_pairs(self) -> None:
+        """Add the ``Universe -> Concept`` pair to an existing ACTIVATES table.
+
+        The cross-session multiverse (architecture doc 03, section 3.1) links a
+        universe to the canonical concepts it activates. KùzuDB cannot add a
+        FROM/TO pair to an existing rel table, so the table is rebuilt and the
+        existing edges are copied over.
+        """
+        try:
+            self._conn.execute(
+                "MATCH (u:Universe)-[r:ACTIVATES]->(c:Concept) RETURN count(r)"
+            )
+            return
+        except Exception:
+            pass
+
+        edges: list[tuple[str, str, str, float, int, int]] = []
+        for source_table in ("EpisodicEvent", "Decision"):
+            for row in self._fetch(
+                f"""
+                MATCH (s:{source_table})-[r:ACTIVATES]->(t:Concept)
+                RETURN s.id, t.id,
+                       coalesce(r.weight, 0.5),
+                       coalesce(r.last_reinforced, 0),
+                       coalesce(r.co_occurrences, 1)
+                """
+            ):
+                edges.append(
+                    (
+                        source_table,
+                        str(row[0]),
+                        str(row[1]),
+                        float(row[2]),
+                        int(row[3]),
+                        int(row[4]),
+                    )
+                )
+
+        self._conn.execute("ALTER TABLE ACTIVATES RENAME TO __agy_activates_old")
+        self._conn.execute(
+            """
+            CREATE REL TABLE ACTIVATES (
+                FROM EpisodicEvent TO Concept,
+                FROM Decision TO Concept,
+                FROM Universe TO Concept,
+                weight DOUBLE,
+                last_reinforced INT64,
+                co_occurrences INT32
+            )
+            """
+        )
+        for source_table, source_id, target_id, weight, reinforced, occurrences in edges:
+            self._conn.execute(
+                f"""
+                MATCH (s:{source_table} {{id: $source_id}}), (t:Concept {{id: $target_id}})
+                MERGE (s)-[r:ACTIVATES]->(t)
+                ON CREATE SET r.weight = $weight,
+                                r.last_reinforced = $reinforced,
+                                r.co_occurrences = $occurrences
+                """,
+                {
+                    "source_id": source_id,
+                    "target_id": target_id,
+                    "weight": weight,
+                    "reinforced": reinforced,
+                    "occurrences": occurrences,
+                },
+            )
+        self._conn.execute("DROP TABLE __agy_activates_old")
 
     # ------------------------------------------------------------------
     # Low level helpers
@@ -251,8 +330,19 @@ class KuzuGraphEngine:
             rows.append(tuple(result.get_next()))
         return rows
 
+    def fetch_query(
+        self,
+        query: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> list[tuple[Any, ...]]:
+        """Run a read query and return its rows.
+
+        Read-only escape hatch for the multiverse layer, which needs
+        projections the typed helpers do not cover.
+        """
+        return self._fetch(query, params)
+
     def _read_connection(self) -> Any:
-        """Return (and lazily create) the calling thread's read connection."""
         connection = getattr(self._local, "connection", None)
         if connection is None:
             connection = kuzu.Connection(self._db)
@@ -838,6 +928,216 @@ class KuzuGraphEngine:
                 {"rows": rows, "timestamp": timestamp},
             )
         return len(rows)
+
+    # ------------------------------------------------------------------
+    # Multiverse helpers (Phase 4: canonical bridging, dead ends, conflicts)
+    # ------------------------------------------------------------------
+    def link_universe_activates(
+        self,
+        universe_id: str,
+        concept_id: str,
+        weight: float = 0.5,
+    ) -> None:
+        """Link a universe to a canonical concept it activates.
+
+        This is the cross-universe entity bridge of the multiverse
+        architecture doc (section 3.1).
+        """
+        self._execute(
+            """
+            MATCH (u:Universe {id: $universe_id}), (c:Concept {id: $concept_id})
+            MERGE (u)-[r:ACTIVATES]->(c)
+            ON CREATE SET r.weight = $weight,
+                            r.last_reinforced = $timestamp,
+                            r.co_occurrences = 1
+            ON MATCH SET r.weight = CASE WHEN (r.weight + $reinforcement) > 1.0
+                                        THEN 1.0 ELSE (r.weight + $reinforcement) END,
+                            r.last_reinforced = $timestamp,
+                            r.co_occurrences = r.co_occurrences + 1
+            """,
+            {
+                "universe_id": universe_id,
+                "concept_id": concept_id,
+                "weight": float(weight),
+                "reinforcement": 0.1,
+                "timestamp": self._now_ms(),
+            },
+        )
+
+    def set_concept_state(
+        self,
+        concept_id: str,
+        state: str,
+        penalty_weight: float | None = None,
+    ) -> bool:
+        """Update the lifecycle state (and penalty) of a concept."""
+        if penalty_weight is None:
+            self._execute(
+                """
+                MATCH (c:Concept {id: $concept_id})
+                SET c.state = $state, c.last_activated = $timestamp
+                """,
+                {"concept_id": concept_id, "state": state, "timestamp": self._now_ms()},
+            )
+        else:
+            self._execute(
+                """
+                MATCH (c:Concept {id: $concept_id})
+                SET c.state = $state,
+                    c.penalty_weight = $penalty_weight,
+                    c.last_activated = $timestamp
+                """,
+                {
+                    "concept_id": concept_id,
+                    "state": state,
+                    "penalty_weight": float(penalty_weight),
+                    "timestamp": self._now_ms(),
+                },
+            )
+        return self.get_concept(concept_id) is not None
+
+    def fetch_concept_neighbours(self, concept_ids: Sequence[str]) -> list[str]:
+        """Return the 1-hop ``CORRELATES_WITH`` neighbours of the concepts.
+
+        The undirected pattern scans the rel table once instead of twice.
+        """
+        if not concept_ids:
+            return []
+        rows = self._fetch(
+            """
+            MATCH (c:Concept)-[r:CORRELATES_WITH]-(n:Concept)
+            WHERE c.id IN $ids
+            RETURN DISTINCT n.id
+            """,
+            {"ids": list(concept_ids)},
+        )
+        return [str(row[0]) for row in rows]
+
+    def fetch_dead_end_origins(
+        self,
+        concept_ids: Sequence[str],
+    ) -> list[dict[str, Any]]:
+        """Return the failure provenance of the dead-end concepts.
+
+        Each entry describes the universe that proved the path fatal, the
+        rationale of the rejected decision and the applied penalty. The dead
+        ends are resolved first and their provenance second, so the rel
+        tables are only joined for the concepts that actually failed.
+        """
+        if not concept_ids:
+            return []
+        dead_ends = self._fetch(
+            """
+            MATCH (c:Concept)
+            WHERE c.id IN $ids AND c.state = $dead_end_state
+            RETURN c.id, c.name, c.penalty_weight
+            """,
+            {"ids": list(concept_ids), "dead_end_state": "FAILED_DEAD_END"},
+        )
+        if not dead_ends:
+            return []
+        dead_ids = [str(row[0]) for row in dead_ends]
+        names = {str(row[0]): str(row[1]) for row in dead_ends}
+        penalties = {str(row[0]): float(row[2] or 0.0) for row in dead_ends}
+
+        rows = self._fetch(
+            """
+            MATCH (d:Decision)-[r:ACTIVATES]->(c:Concept)
+            WHERE c.id IN $ids
+            RETURN c.id, d.universe_id, d.summary, d.rationale
+            """,
+            {"ids": dead_ids},
+        )
+        origins: list[dict[str, Any]] = []
+        for row in rows:
+            concept_id = str(row[0])
+            origins.append(
+                {
+                    "concept_id": concept_id,
+                    "concept_name": names.get(concept_id, concept_id),
+                    "origin_universe_id": str(row[1]),
+                    "summary": str(row[2]),
+                    "rationale": str(row[3]),
+                    "penalty_weight": penalties.get(concept_id, 0.0),
+                    "outcome_status": "FAILED_DEAD_END",
+                }
+            )
+        return origins
+
+    def link_supersedes(
+        self,
+        winning_decision_id: str,
+        losing_decision_id: str,
+        impact_score: float = 1.0,
+    ) -> None:
+        """Draw the causal invalidation edge between two decisions."""
+        self._execute(
+            """
+            MATCH (w:Decision {id: $winning_id}), (l:Decision {id: $losing_id})
+            MERGE (w)-[r:SUPERSEDES]->(l)
+            ON CREATE SET r.impact_score = $impact_score,
+                            r.resolved_at = $timestamp
+            ON MATCH SET r.impact_score = $impact_score,
+                            r.resolved_at = $timestamp
+            """,
+            {
+                "winning_id": winning_decision_id,
+                "losing_id": losing_decision_id,
+                "impact_score": float(impact_score),
+                "timestamp": self._now_ms(),
+            },
+        )
+
+    def fetch_decisions(self, universe_id: str) -> list[dict[str, Any]]:
+        """Return the decisions recorded in a universe."""
+        rows = self._fetch(
+            """
+            MATCH (d:Decision)
+            WHERE d.universe_id = $universe_id
+            RETURN d.id, d.summary, d.rationale, d.state,
+                   coalesce(d.confidence, 0.0), d.timestamp
+            """,
+            {"universe_id": universe_id},
+        )
+        return [
+            {
+                "id": str(row[0]),
+                "summary": str(row[1]),
+                "rationale": str(row[2]),
+                "state": str(row[3]),
+                "confidence": float(row[4]),
+                "timestamp": int(row[5]) if row[5] is not None else 0,
+            }
+            for row in rows
+        ]
+
+    def fetch_universe_metadata(self, universe_id: str) -> dict[str, Any] | None:
+        """Return the metadata of a universe (``None`` when it is unknown)."""
+        rows = self._fetch(
+            """
+            MATCH (u:Universe {id: $universe_id})
+            RETURN u.name, u.active_branch, u.metadata, u.created_at
+            """,
+            {"universe_id": universe_id},
+        )
+        if not rows:
+            return None
+        metadata: dict[str, Any] = {}
+        raw_metadata = rows[0][2]
+        if isinstance(raw_metadata, str) and raw_metadata.strip():
+            try:
+                parsed = json.loads(raw_metadata)
+            except json.JSONDecodeError:
+                parsed = {}
+            if isinstance(parsed, dict):
+                metadata.update(parsed)
+        return {
+            "id": universe_id,
+            "name": str(rows[0][0]),
+            "active_branch": str(rows[0][1]),
+            "created_at": int(rows[0][3]) if rows[0][3] is not None else 0,
+            **metadata,
+        }
 
     # ------------------------------------------------------------------
     # Edge maintenance (Phase 2: Hebbian decay & compaction)

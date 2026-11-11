@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Unit tests for the Agy Phase 4 multiverse engine.
+
+Run with ``python tests/test_phase4_multiverse.py`` (no test runner required).
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+from typing import Any
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
+from multiverse.conflict_arbitration import EvidenceTier  # noqa: E402
+from multiverse.cross_universe_bridge import canonical_key  # noqa: E402
+from multiverse.engine import MultiverseEngine  # noqa: E402
+from storage.episodic_log import EpisodicWAL  # noqa: E402
+from storage.kuzu_graph import STATE_FAILED_DEAD_END, KuzuGraphEngine  # noqa: E402
+from storage.vector_index import VectorIndex  # noqa: E402
+
+_FAILURES: list[str] = []
+
+
+def check(condition: bool, message: str) -> None:
+    if not condition:
+        _FAILURES.append(message)
+
+
+def _embedding(seed: int, dim: int = 16) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    vector = rng.standard_normal(dim).astype(np.float32)
+    norm = float(np.linalg.norm(vector))
+    return vector / norm if norm else vector
+
+
+# ----------------------------------------------------------------------
+# Universe isolation
+# ----------------------------------------------------------------------
+def test_universe_isolation(
+    graph: KuzuGraphEngine,
+    wal: EpisodicWAL,
+    engine: MultiverseEngine,
+) -> None:
+    engine.start_session("univ-alpha", "Alpha")
+    engine.start_session("univ-beta", "Beta")
+
+    alpha_hash = wal.append_event("alpha-1", "univ-alpha", 0, "USER", "alpha secret plan")
+    beta_hash = wal.append_event("beta-1", "univ-beta", 0, "USER", "beta secret plan")
+    check(alpha_hash != beta_hash, "the WAL must hash the contents independently")
+
+    alpha_events = [
+        {
+            "id": "alpha-1",
+            "universe_id": "univ-alpha",
+            "turn_index": 0,
+            "role": "USER",
+            "content_hash": alpha_hash,
+            "raw_ref": "wal://univ-alpha/0",
+        }
+    ]
+    graph.upsert_episodic_events_bulk(alpha_events)
+    graph.link_universe_contains_bulk("univ-alpha", "EpisodicEvent", ["alpha-1"])
+
+    alpha_visible = engine.episodic_events("univ-alpha")
+    beta_visible = engine.episodic_events("univ-beta")
+    check(len(alpha_visible) == 1, "Universe Alpha must see its own event")
+    check(len(beta_visible) == 0, "Universe Beta must not see Universe Alpha's events")
+
+    beta_turns = wal.fetch_turns("univ-beta", limit=50)
+    check(len(beta_turns) == 1, "the WAL must return the universe's own turns")
+    check(
+        beta_turns[0]["content"] == "beta secret plan",
+        "Universe Beta must never read Universe Alpha's transcript",
+    )
+    check(
+        "alpha secret plan" not in [turn["content"] for turn in beta_turns],
+        "episodic content must never leak across universes",
+    )
+
+    alpha_turns = wal.fetch_turns("univ-alpha", limit=50)
+    check(
+        [turn["content"] for turn in alpha_turns] == ["alpha secret plan"],
+        "Universe Alpha must only read its own transcript",
+    )
+
+
+# ----------------------------------------------------------------------
+# Canonical concept bridging
+# ----------------------------------------------------------------------
+def test_canonical_bridging(engine: MultiverseEngine) -> None:
+    engine.start_session("univ-alpha", "Alpha")
+    engine.start_session("univ-beta", "Beta")
+
+    check(canonical_key("KV-Cache Quantization") == "kv_cache_quantization", "symbols are stripped")
+    check(canonical_key("KV-Cache") == "kv_cache_management", "the alias table is applied")
+    check(canonical_key("key-value cache") == "kv_cache_management", "aliases are case insensitive")
+
+    base = _embedding(1)
+    alpha_id = engine.resolve_concept(
+        "univ-alpha", "FlashAttention-2", "inference", base
+    )
+    check(alpha_id == "concept:flash_attention_2", "the canonical id follows the ontology key")
+
+    # Same embedding, different spelling and universe: the vector similarity
+    # (1.0) must alias to the existing canonical concept.
+    beta_id = engine.resolve_concept(
+        "univ-beta", "flash attention 2", "inference", base.copy()
+    )
+    check(beta_id == alpha_id, "a vector-identical concept must not be duplicated")
+
+    # A different embedding must create a new canonical concept.
+    other_id = engine.resolve_concept(
+        "univ-beta", "Totally Different Concept", "misc", _embedding(99)
+    )
+    check(other_id != alpha_id, "an unrelated concept must get its own canonical id")
+    check(
+        other_id.startswith("concept:"),
+        "every canonical concept must use the canonical prefix",
+    )
+
+    activated = engine.kuzu_engine.fetch_query(
+        """
+        MATCH (u:Universe {id: $universe_id})-[r:ACTIVATES]->(c:Concept)
+        RETURN c.id
+        """,
+        {"universe_id": "univ-beta"},
+    )
+    activated_ids = {str(row[0]) for row in activated}
+    check(alpha_id in activated_ids, "the canonical bridge must link the universe")
+    check(other_id in activated_ids, "the new canonical concept must be linked too")
+
+
+# ----------------------------------------------------------------------
+# Dead-end transfer
+# ----------------------------------------------------------------------
+def test_dead_end_transfer(
+    graph: KuzuGraphEngine,
+    wal: EpisodicWAL,
+    engine: MultiverseEngine,
+) -> None:
+    engine.start_session("univ-alpha", "Alpha")
+    engine.start_session("univ-beta", "Beta")
+
+    concept_id = engine.resolve_concept(
+        "univ-alpha", "Quantization Q2_K on 14B", "inference", _embedding(7)
+    )
+    engine.record_failure(
+        "univ-alpha",
+        concept_id,
+        "Apply Quantization Q2_K to the main model",
+        "Severe perplexity explosion (>15.4) observed on coding benchmarks.",
+        penalty_weight=1.8,
+    )
+
+    concept = graph.get_concept(concept_id)
+    check(concept is not None, "the concept must exist")
+    assert concept is not None
+    check(
+        concept["state"] == STATE_FAILED_DEAD_END,
+        "the failed concept must be marked FAILED_DEAD_END",
+    )
+    check(
+        abs(float(concept["penalty_weight"]) - 1.8) < 1e-9,
+        "the penalty weight must be recorded",
+    )
+
+    decisions = graph.fetch_decisions("univ-alpha")
+    rejected = [d for d in decisions if d["state"] == "REJECTED"]
+    check(len(rejected) == 1, "the failure must create a REJECTED decision")
+    check(
+        "perplexity explosion" in rejected[0]["rationale"],
+        "the rejected decision must carry the verified rationale",
+    )
+
+    resulted = graph.fetch_query(
+        """
+        MATCH (d:Decision)-[r:RESULTED_IN]->(e:EpisodicEvent)
+        WHERE r.outcome_status = $status
+        RETURN d.id, e.id
+        """,
+        {"status": "DEAD_END"},
+    )
+    check(len(resulted) == 1, "the failure must be linked with a DEAD_END outcome")
+
+    # Universe Beta approaches the same concept: it must receive the warning.
+    transfer = engine.transfer_context("univ-beta", [concept_id])
+    check(len(transfer.warnings) == 1, "Universe Beta must receive the dead-end warning")
+    warning = transfer.warnings[0]
+    check(warning["origin_universe_id"] == "univ-alpha", "the warning names its origin universe")
+    check(warning["cross_universe"] is True, "the warning must be flagged as cross-universe")
+    check(
+        "perplexity explosion" in warning["rationale"],
+        "the warning must carry the verified rationale",
+    )
+    check(
+        "⚠️ KNOWN DEAD-ENDS" in transfer.warning_block,
+        "the warning block must be ready for Zone 2 injection",
+    )
+    check(
+        "univ-alpha" in transfer.warning_block,
+        "the warning block must name the origin universe",
+    )
+
+    # The transfer must not pollute the episodic history of Universe Beta.
+    check(
+        engine.episodic_events("univ-beta") == [],
+        "the transfer must not copy episodic events into the target universe",
+    )
+    beta_turns = wal.fetch_turns("univ-beta", limit=50)
+    check(
+        all("perplexity explosion" not in turn["content"] for turn in beta_turns),
+        "the transfer must not write the origin's rationale into the target transcript",
+    )
+    alpha_events = engine.episodic_events("univ-alpha")
+    check(
+        any(event["id"] == f"univ-alpha:dead_end:{concept_id}" for event in alpha_events),
+        "the failure event must stay inside the origin universe",
+    )
+
+    # A universe never warns about its own failures (they are not transfers).
+    local = engine.transfer_context("univ-alpha", [concept_id])
+    check(local.warnings == [], "a universe must not receive its own failures as transfers")
+    local_with_flag = engine.transfer_context(
+        "univ-alpha", [concept_id], include_local=True
+    )
+    check(len(local_with_flag.warnings) == 1, "local warnings are available on request")
+
+
+# ----------------------------------------------------------------------
+# Conflict arbitration
+# ----------------------------------------------------------------------
+def test_conflict_arbitration(graph: KuzuGraphEngine, engine: MultiverseEngine) -> None:
+    engine.start_session("univ-alpha", "Alpha")
+    engine.start_session("univ-beta", "Beta")
+
+    concept_id = engine.resolve_concept(
+        "univ-alpha", "Library X AVX support", "inference", _embedding(3)
+    )
+    graph.upsert_decision(
+        "dec-alpha", "univ-alpha", "Library X supports AVX-512", "model reasoning", "PROPOSED", 0.5
+    )
+    graph.upsert_decision(
+        "dec-beta", "univ-beta", "Library X lacks AVX-512", "compiler output", "PROPOSED", 0.9
+    )
+
+    resolution = engine.arbitrate(
+        concept_id,
+        {
+            "universe_id": "univ-alpha",
+            "decision_id": "dec-alpha",
+            "evidence_tier": EvidenceTier.TIER_4_GENERATION,
+            "assertion": "Library X supports AVX-512",
+            "confidence": 1.0,
+            "timestamp": 1,
+        },
+        {
+            "universe_id": "univ-beta",
+            "decision_id": "dec-beta",
+            "evidence_tier": EvidenceTier.TIER_1_EXECUTION,
+            "assertion": "Library X lacks AVX-512",
+            "confidence": 1.0,
+            "timestamp": 2,
+        },
+    )
+    check(
+        resolution["winner"]["decision_id"] == "dec-beta",
+        "the execution evidence must win over a pure generation",
+    )
+    check(
+        abs(float(resolution["winner"]["authority_weight"]) - 1.0) < 1e-9,
+        "Tier 1 carries an authority weight of 1.0",
+    )
+    check(
+        abs(float(resolution["loser"]["authority_weight"]) - 0.3) < 1e-9,
+        "Tier 4 carries an authority weight of 0.3",
+    )
+
+    supersedes = graph.fetch_query(
+        """
+        MATCH (w:Decision)-[r:SUPERSEDES]->(l:Decision)
+        RETURN w.id, l.id
+        """
+    )
+    check(
+        len(supersedes) == 1
+        and str(supersedes[0][0]) == "dec-beta"
+        and str(supersedes[0][1]) == "dec-alpha",
+        "the winning decision must supersede the losing one",
+    )
+
+    alpha_decisions = {
+        decision["id"]: decision for decision in graph.fetch_decisions("univ-alpha")
+    }
+    check(
+        alpha_decisions["dec-alpha"]["state"] == "SUPERSEDED",
+        "the stale assumption must be flagged as superseded",
+    )
+
+    concept = graph.get_concept(concept_id)
+    assert concept is not None
+    check(
+        concept["state"] == "VALIDATED",
+        "the canonical concept must be updated to the winning state",
+    )
+
+    # Equal authority: the older claim stays in force (deterministic).
+    tie = engine.arbitrate(
+        concept_id,
+        {
+            "universe_id": "univ-alpha",
+            "decision_id": "dec-alpha",
+            "evidence_tier": EvidenceTier.TIER_3_USER_INPUT,
+            "assertion": "older claim",
+            "timestamp": 10,
+        },
+        {
+            "universe_id": "univ-beta",
+            "decision_id": "dec-beta",
+            "evidence_tier": EvidenceTier.TIER_3_USER_INPUT,
+            "assertion": "newer claim",
+            "timestamp": 20,
+        },
+    )
+    check(
+        tie["winner"]["decision_id"] == "dec-alpha",
+        "an equal-authority conflict must keep the older claim",
+    )
+
+    raised = False
+    try:
+        engine.arbitrate(concept_id, {"universe_id": "univ-alpha"}, {})
+    except ValueError:
+        raised = True
+    check(raised, "an incomplete assertion must be rejected")
+
+
+# ----------------------------------------------------------------------
+# Branching
+# ----------------------------------------------------------------------
+def test_universe_branching(graph: KuzuGraphEngine, engine: MultiverseEngine) -> None:
+    parent = engine.start_session("univ-parent", "Parent")
+    graph.upsert_decision(
+        "dec-parent", "univ-parent", "adopt kuzu", "columnar scans", "COMMITTED", 0.9
+    )
+
+    child = parent.fork("univ-child", "Child")
+    check(child.parent_universe_id == "univ-parent", "the child must record its parent")
+    check(child.is_descendant_of("univ-parent"), "the child descends from the parent")
+    check(
+        not parent.is_descendant_of("univ-child"),
+        "the parent does not descend from its child",
+    )
+    check(
+        not parent.is_descendant_of("univ-parent"),
+        "a universe is not a descendant of itself",
+    )
+
+    child_decisions = graph.fetch_decisions("univ-child")
+    check(len(child_decisions) == 1, "the child must inherit the historical decisions")
+    check(
+        child_decisions[0]["summary"] == "adopt kuzu",
+        "the inherited decision must keep its content",
+    )
+    check(
+        child_decisions[0]["id"] != "dec-parent",
+        "the inherited decision must be scoped to the child",
+    )
+
+    # Mutations after the fork stay inside the child.
+    graph.upsert_decision(
+        "dec-child", "univ-child", "explore alternative", "fork experiment", "PROPOSED", 0.4
+    )
+    parent_decisions = graph.fetch_decisions("univ-parent")
+    check(
+        all(decision["id"] != "dec-child" for decision in parent_decisions),
+        "post-fork mutations must not leak into the parent",
+    )
+
+    snapshot = child.export_snapshot()
+    check(snapshot["universe_id"] == "univ-child", "the snapshot identifies the universe")
+    check(snapshot["parent_universe_id"] == "univ-parent", "the snapshot records the lineage")
+    check(len(snapshot["decisions"]) >= 1, "the snapshot carries the decisions")
+
+
+def main() -> int:
+    workdir = tempfile.mkdtemp(prefix="agy_phase4_tests_")
+    graph = KuzuGraphEngine(os.path.join(workdir, "graph"), buffer_pool_gb=1, num_threads=4)
+    wal = EpisodicWAL(os.path.join(workdir, "wal.duckdb"))
+    vector_index = VectorIndex(dimensions=16, capacity=1_000)
+    engine = MultiverseEngine(graph, vector_index)
+    try:
+        test_universe_isolation(graph, wal, engine)
+        test_canonical_bridging(engine)
+        test_dead_end_transfer(graph, wal, engine)
+        test_conflict_arbitration(graph, engine)
+        test_universe_branching(graph, engine)
+    finally:
+        wal.close()
+        graph.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    if _FAILURES:
+        print("FAILED:")
+        for failure in _FAILURES:
+            print(f"  - {failure}")
+        return 1
+    print("all phase 4 multiverse checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

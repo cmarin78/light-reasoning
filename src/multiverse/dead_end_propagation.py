@@ -1,0 +1,202 @@
+"""Negative knowledge transfer across universes (Agy, Phase 4).
+
+The most valuable cross-session capability is preventing repeated
+catastrophes. When a path is proven fatal in one universe, the failure is
+recorded on the global ontology — concept state, penalty weight, rejected
+decision and the ``RESULTED_IN`` edge with outcome ``DEAD_END`` — and other
+universes receive a high-priority warning marker when the activation
+traversal approaches the same concept.
+
+The transfer carries *negative heuristics only*: no episodic turn of the
+origin universe is ever read or copied.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from typing import Any, Final
+
+from storage.kuzu_graph import KuzuGraphEngine
+
+__all__ = ["DeadEndPropagator", "DEAD_END_MARKER", "DEAD_END_STATE"]
+
+#: Lifecycle state of a disproven concept.
+DEAD_END_STATE: Final[str] = "FAILED_DEAD_END"
+
+#: Marker injected into the Zone 2 context compiler.
+DEAD_END_MARKER: Final[str] = "⚠️ KNOWN DEAD-END"
+
+
+class DeadEndPropagator:
+    """Records failures globally and warns other universes about them."""
+
+    def __init__(self, kuzu_engine: KuzuGraphEngine) -> None:
+        self.kuzu_engine = kuzu_engine
+
+    # ------------------------------------------------------------------
+    # Recording
+    # ------------------------------------------------------------------
+    def record_failure(
+        self,
+        origin_universe_id: str,
+        concept_id: str,
+        failed_decision_summary: str,
+        rationale: str,
+        penalty_weight: float = 1.8,
+    ) -> None:
+        """Record a proven dead end on the global ontology.
+
+        The concept is marked ``FAILED_DEAD_END`` with the penalty weight, a
+        ``REJECTED`` decision carries the rationale and an episodic event in
+        the *origin* universe records the failure; the decision is linked to
+        that event with ``RESULTED_IN`` / ``DEAD_END``.
+        """
+        if not origin_universe_id:
+            raise ValueError("origin_universe_id must be a non-empty string")
+        if not concept_id:
+            raise ValueError("concept_id must be a non-empty string")
+        if not failed_decision_summary.strip():
+            raise ValueError("failed_decision_summary must be a non-empty string")
+        if penalty_weight < 0.0:
+            raise ValueError("penalty_weight must be non-negative")
+
+        concept = self.kuzu_engine.get_concept(concept_id)
+        if concept is None:
+            raise ValueError(f"unknown concept: {concept_id}")
+
+        effective_penalty = max(float(concept["penalty_weight"]), float(penalty_weight))
+        self.kuzu_engine.set_concept_state(
+            concept_id, DEAD_END_STATE, effective_penalty
+        )
+
+        timestamp = int(time.time() * 1000)
+        decision_id = f"{origin_universe_id}:failure:{concept_id}"
+        self.kuzu_engine.upsert_decision(
+            decision_id,
+            origin_universe_id,
+            failed_decision_summary,
+            rationale,
+            "REJECTED",
+            0.0,
+        )
+
+        content_hash = hashlib.sha256(
+            f"{failed_decision_summary}\n{rationale}".encode("utf-8")
+        ).hexdigest()
+        event_id = f"{origin_universe_id}:dead_end:{concept_id}"
+        self.kuzu_engine.upsert_episodic_event(
+            event_id,
+            origin_universe_id,
+            -1,
+            "SYSTEM",
+            content_hash,
+            f"dead_end://{origin_universe_id}/{concept_id}",
+        )
+
+        self.kuzu_engine.link_activates(
+            "Decision", decision_id, concept_id, weight=effective_penalty
+        )
+        self.kuzu_engine.link_resulted_in(
+            decision_id,
+            "EpisodicEvent",
+            event_id,
+            impact_score=-effective_penalty,
+            outcome_status="DEAD_END",
+        )
+        self.kuzu_engine.link_universe_contains_bulk(
+            origin_universe_id, "Decision", [decision_id]
+        )
+        self.kuzu_engine.link_universe_contains_bulk(
+            origin_universe_id, "EpisodicEvent", [event_id]
+        )
+
+    # ------------------------------------------------------------------
+    # Warning retrieval
+    # ------------------------------------------------------------------
+    def get_transferable_warnings(
+        self,
+        target_universe_id: str,
+        candidate_concept_ids: list[str],
+        *,
+        include_local: bool = False,
+        include_neighbours: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Return the dead-end warnings that apply to a universe.
+
+        A warning is raised when a candidate concept — or one of its 1-hop
+        neighbours — is a proven dead end. Warnings originating in the target
+        universe itself are excluded unless ``include_local`` is set: they are
+        not transfers, the universe already knows them.
+        """
+        if not target_universe_id:
+            raise ValueError("target_universe_id must be a non-empty string")
+        if not candidate_concept_ids:
+            return []
+
+        candidates = list(dict.fromkeys(candidate_concept_ids))
+        checked = set(candidates)
+        if include_neighbours:
+            for neighbour in self.kuzu_engine.fetch_concept_neighbours(candidates):
+                if neighbour not in checked:
+                    checked.add(neighbour)
+                    candidates.append(neighbour)
+
+        origins = self.kuzu_engine.fetch_dead_end_origins(candidates)
+        warnings: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for origin in origins:
+            origin_universe = str(origin["origin_universe_id"])
+            cross_universe = origin_universe != target_universe_id
+            if not cross_universe and not include_local:
+                continue
+            key = (str(origin["concept_id"]), origin_universe)
+            if key in seen:
+                continue
+            seen.add(key)
+            warnings.append(
+                {
+                    "concept_id": str(origin["concept_id"]),
+                    "concept_name": str(origin["concept_name"]),
+                    "origin_universe_id": origin_universe,
+                    "outcome_status": str(origin["outcome_status"]),
+                    "penalty_weight": float(origin["penalty_weight"]),
+                    "summary": str(origin["summary"]),
+                    "rationale": str(origin["rationale"]),
+                    "cross_universe": cross_universe,
+                    "marker": DEAD_END_MARKER,
+                    "direct_hit": str(origin["concept_id"]) in set(candidate_concept_ids),
+                }
+            )
+        warnings.sort(
+            key=lambda warning: (
+                not bool(warning["direct_hit"]),
+                -float(warning["penalty_weight"]),
+                str(warning["concept_id"]),
+            )
+        )
+        return warnings
+
+    # ------------------------------------------------------------------
+    # Rendering
+    # ------------------------------------------------------------------
+    @staticmethod
+    def render_warning_block(warnings: list[dict[str, Any]]) -> str:
+        """Render the Zone 2 warning block of the multiverse architecture doc."""
+        if not warnings:
+            return ""
+        lines = [
+            "### ⚠️ KNOWN DEAD-ENDS & NEGATIVE HEURISTICS (CROSS-UNIVERSE TRANSFER)"
+        ]
+        for warning in warnings:
+            lines.append(f"- **Concept:** `{warning['concept_id']}`")
+            lines.append(f"- **Origin Universe:** `{warning['origin_universe_id']}`")
+            lines.append(
+                f"- **Outcome Status:** `{warning['outcome_status']}` "
+                f"(Penalty: {float(warning['penalty_weight']):.2f})"
+            )
+            lines.append(
+                f"- **Verified Rationale:** {warning['rationale']} "
+                "Do not propose or re-attempt."
+            )
+        return "\n".join(lines)

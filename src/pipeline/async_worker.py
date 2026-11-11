@@ -322,6 +322,11 @@ class AsyncExtractionPipeline:
             )
         if rows:
             self.kuzu_engine.upsert_episodic_events_bulk(rows)
+            # Scope the events to their universe so that the isolation query
+            # of the multiverse architecture doc returns them exclusively.
+            self.kuzu_engine.link_universe_contains_bulk(
+                universe_id, "EpisodicEvent", [str(row["id"]) for row in rows]
+            )
         return rows
 
     def _next_turn_index(self, universe_id: str) -> int:
