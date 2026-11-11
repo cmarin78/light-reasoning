@@ -216,15 +216,31 @@ class ChatSession:
         activation_ms = (time.perf_counter() - activation_started) * 1000.0
 
         transfer_started = time.perf_counter()
-        candidates = [str(item["node_id"]) for item in activated]
+        seed_candidates = list(seed_scores.keys())
+        activated_candidates = [str(item["node_id"]) for item in activated]
+        candidates = list(dict.fromkeys(seed_candidates + activated_candidates))
         transfer = self.multiverse.transfer_context(self.universe_id, candidates)
         transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
 
         context_started = time.perf_counter()
         buffer_turns = self.eviction.get_active_buffer()
+        active_ids = {str(item["node_id"]) for item in activated}
+        warning_rows: list[dict[str, Any]] = [
+            {
+                "id": str(w.get("concept_id", "")),
+                "name": str(w.get("concept_name", w.get("concept_id", ""))),
+                "domain": "failure",
+                "state": "FAILED_DEAD_END",
+                "score": 0.0,
+                "hops": 0,
+                "penalty": float(w.get("penalty_weight", 1.8)),
+            }
+            for w in transfer.warnings
+            if str(w.get("concept_id", "")) not in active_ids
+        ]
         prompt = self.assembler.assemble_context(
             SYSTEM_MANIFEST,
-            activated,
+            activated + warning_rows,
             buffer_turns,
             user_text,
         )
@@ -250,16 +266,11 @@ class ChatSession:
     # ------------------------------------------------------------------
     # Conversation
     # ------------------------------------------------------------------
-    async def send_message(self, user_text: str) -> AsyncGenerator[str, None]:
-        """Run one full turn: fast path, streamed completion, background ingest.
-
-        The streamed chunks are yielded as they arrive; the turn is recorded
-        in the rolling buffer afterwards and evicted turns are dispatched to
-        the background extraction pipeline without blocking.
-        """
-        prepared = self.prepare_turn(user_text)
+    async def stream_prepared(
+        self, prepared: PreparedTurn
+    ) -> AsyncGenerator[str, None]:
+        """Stream a completion for a prepared turn and record the conversation."""
         self.last_prepared = prepared
-
         reply_parts: list[str] = []
         async for chunk in self.client.stream_completion(
             prepared.prompt, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.2
@@ -268,9 +279,20 @@ class ChatSession:
             yield chunk
 
         reply = "".join(reply_parts)
-        self._record_turn("USER", user_text)
+        self._record_turn("USER", prepared.user_text)
         self._record_turn("ASSISTANT", reply)
         self._sync_index()
+
+    async def send_message(self, user_text: str) -> AsyncGenerator[str, None]:
+        """Run one full turn: fast path, streamed completion, background ingest.
+
+        The streamed chunks are yielded as they arrive; the turn is recorded
+        in the rolling buffer afterwards and evicted turns are dispatched to
+        the background extraction pipeline without blocking.
+        """
+        prepared = self.prepare_turn(user_text)
+        async for chunk in self.stream_prepared(prepared):
+            yield chunk
 
     def _record_turn(self, role: str, content: str) -> None:
         """Record a turn in the rolling buffer and dispatch evicted turns."""

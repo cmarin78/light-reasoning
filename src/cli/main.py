@@ -206,19 +206,19 @@ def chat(
 
 def _run_single_turn(session: ChatSession, message: str, console: Console) -> None:
     """Send one message and print the streamed reply with its telemetry."""
+    prepared = session.prepare_turn(message)
+    if prepared.warnings:
+        render_warning_banner(prepared.warnings, console)
 
     async def _stream() -> None:
         with render_markdown_stream(console) as streamer:
-            async for chunk in session.send_message(message):
+            async for chunk in session.stream_prepared(prepared):
                 streamer.write(chunk)
 
     asyncio.run(_stream())
-    prepared = session.last_prepared
-    if prepared is not None:
-        render_warning_banner(prepared.warnings, console)
-        metrics = session.client.last_metrics
-        if metrics is not None:
-            print_metrics(metrics, prepared.zone_counts, session.universe_id, console)
+    metrics = session.client.last_metrics
+    if metrics is not None:
+        print_metrics(metrics, prepared.zone_counts, session.universe_id, console)
 
 
 def _run_repl(session: ChatSession, console: Console) -> None:
