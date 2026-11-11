@@ -31,8 +31,8 @@ def run_agentic_orchestration() -> None:
     print("AGENTIC MULTI-MODEL INTEROPERABILITY & LOAD BALANCING BENCHMARK")
     print("=" * 70)
     print("Topology:")
-    print("  • Master Model (GPU/VRAM): Qwen 2.5 7B Instruct (Port 8000/8081)")
-    print("  • Worker Model (CPU/DDR5): Qwen 2.5 0.5B Instruct (Port 8082, 8 threads)")
+    print("  • Master Model (GPU/VRAM): Qwen 2.5 14B Instruct (Port 8000/8081)")
+    print("  • Worker Model (CPU/DDR5): Qwen 2.5 3B Instruct (Port 8082, 8 threads)")
     print("=" * 70)
 
     user_problem = (

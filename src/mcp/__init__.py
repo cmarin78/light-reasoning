@@ -3,6 +3,7 @@
 from .registry import MCPRegistry, default_registry
 from .tools.docker_sandbox import docker_sandbox
 from .tools.host_cli import host_cli
+from .tools.ocr import ocr
 from .tools.web_search import web_search
 
 __all__ = [
@@ -11,4 +12,5 @@ __all__ = [
     "web_search",
     "host_cli",
     "docker_sandbox",
+    "ocr",
 ]

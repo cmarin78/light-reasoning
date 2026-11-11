@@ -10,6 +10,7 @@ from typing import Any, Callable, Final
 
 from .tools.docker_sandbox import DOCKER_SANDBOX_SCHEMA, docker_sandbox
 from .tools.host_cli import HOST_CLI_SCHEMA, host_cli
+from .tools.ocr import OCR_SCHEMA, ocr
 from .tools.web_search import WEB_SEARCH_SCHEMA, web_search
 
 logger = logging.getLogger("synap.mcp.registry")
@@ -34,6 +35,7 @@ class MCPRegistry:
         self.register("web_search", web_search, WEB_SEARCH_SCHEMA)
         self.register("host_cli", host_cli, HOST_CLI_SCHEMA)
         self.register("docker_sandbox", docker_sandbox, DOCKER_SANDBOX_SCHEMA)
+        self.register("ocr", ocr, OCR_SCHEMA)
 
     def register(
         self,

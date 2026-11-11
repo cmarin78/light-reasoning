@@ -25,7 +25,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from gateway.server import create_app  # noqa: E402
-from mcp import default_registry, docker_sandbox, host_cli, web_search  # noqa: E402
+from mcp import default_registry, docker_sandbox, host_cli, ocr, web_search  # noqa: E402
 from mcp.registry import MCPRegistry  # noqa: E402
 
 
@@ -147,6 +147,31 @@ def test_docker_sandbox_timeout() -> None:
 
 
 # =========================================================================
+# OCR Tool Tests
+# =========================================================================
+
+def test_ocr_missing_file() -> None:
+    """ocr returns error on non-existent file."""
+    res = ocr("/tmp/non_existent_image_12345.png")
+    assert res["status"] == "error"
+    assert "not found" in res["error"].lower()
+
+
+def test_ocr_unsupported_extension() -> None:
+    """ocr rejects unsupported file types."""
+    res = ocr("/tmp/document.txt")
+    assert res["status"] == "error"
+    assert "unsupported" in res["error"].lower()
+
+
+def test_ocr_empty_path() -> None:
+    """ocr rejects empty input path."""
+    res = ocr("   ")
+    assert res["status"] == "error"
+    assert "cannot be empty" in res["error"].lower()
+
+
+# =========================================================================
 # Registry & Cognitive Graph Integration Tests
 # =========================================================================
 
@@ -157,6 +182,7 @@ def test_registry_schemas() -> None:
     assert "web_search" in names
     assert "host_cli" in names
     assert "docker_sandbox" in names
+    assert "ocr" in names
 
     for s in schemas:
         assert s["type"] == "function"
@@ -289,6 +315,7 @@ def test_gateway_api_tools_list() -> None:
     assert "web_search" in names
     assert "host_cli" in names
     assert "docker_sandbox" in names
+    assert "ocr" in names
 
 
 def test_gateway_api_tools_execute_host_cli() -> None:
