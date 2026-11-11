@@ -626,10 +626,10 @@
         link(token) {
           const href = (token && token.href) || "";
           const title = (token && token.title) || "";
-          const inner = this.parser.parseInline((token && token.tokens) || []);
+          const text = (token && (token.text || token.raw)) || href;
           const safe = /^(https?:|mailto:|#|\/)/i.test(href) ? href : "#";
           return '<a href="' + escapeHtml(safe) + '" target="_blank" rel="noopener noreferrer"' +
-            (title ? ' title="' + escapeHtml(title) + '"' : "") + ">" + inner + "</a>";
+            (title ? ' title="' + escapeHtml(title) + '"' : "") + ">" + escapeHtml(text) + "</a>";
         },
       },
     });

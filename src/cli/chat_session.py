@@ -65,6 +65,20 @@ DEFAULT_MAX_TOKENS: Final[int] = 2048
 
 _TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
 
+#: Common Spanish and English stop-words that produce spurious hash overlaps.
+_STOPWORDS: Final[frozenset[str]] = frozenset({
+    "a", "an", "the", "in", "on", "at", "by", "for", "with", "about", "against",
+    "between", "into", "through", "during", "before", "after", "above", "below",
+    "to", "from", "up", "down", "of", "off", "over", "under", "again", "further",
+    "then", "once", "here", "there", "when", "where", "why", "how", "all", "any",
+    "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor",
+    "not", "only", "own", "same", "so", "than", "too", "very", "s", "t", "can",
+    "will", "just", "don", "should", "now", "de", "la", "el", "en", "un", "una",
+    "unos", "unas", "con", "por", "para", "como", "que", "los", "las", "y", "o",
+    "pero", "si", "su", "sus", "al", "del", "lo", "me", "te", "se", "nos", "mi",
+    "tu", "es", "son", "fue", "era", "das", "dame", "quiero",
+})
+
 
 class LocalHashEmbedder:
     """Deterministic offline embedder (hashed bag of tokens).
@@ -83,6 +97,8 @@ class LocalHashEmbedder:
         """Return the L2-normalised embedding of a text."""
         vector = np.zeros(self.dimensions, dtype=np.float32)
         for token in _TOKEN_PATTERN.findall(text.lower()):
+            if len(token) <= 1 or token in _STOPWORDS:
+                continue
             digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
             index = int.from_bytes(digest[:4], "little") % self.dimensions
             sign = 1.0 if digest[4] & 1 else -1.0
