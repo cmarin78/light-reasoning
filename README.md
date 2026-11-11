@@ -1,8 +1,12 @@
-# Agy: Universal Reasoning Graph & Infinite Context Orchestrator
+<div align="center">
+  <img src="assets/banner.jpg" alt="Agy: Universal Reasoning Graph & Infinite Context Orchestrator" width="100%" />
 
-[![Architecture: Cognitive Memory](https://img.shields.io/badge/Architecture-Cognitive%20Graph-blue.svg)](docs/architecture/01_memory_and_graph_topology.md)
-[![Storage: Embedded KùzuDB](https://img.shields.io/badge/Storage-Embedded%20KùzuDB-green.svg)](docs/architecture/01_memory_and_graph_topology.md)
-[![Hardware: Asymmetric Hybrid](https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-orange.svg)](PROJECT_CHARTER.md)
+  # Agy: Universal Reasoning Graph & Infinite Context Orchestrator
+  
+  [![Architecture: Cognitive Memory](https://img.shields.io/badge/Architecture-Cognitive%20Graph-blue.svg)](docs/architecture/01_memory_and_graph_topology.md)
+  [![Storage: Embedded KùzuDB](https://img.shields.io/badge/Storage-Embedded%20KùzuDB-green.svg)](docs/architecture/01_memory_and_graph_topology.md)
+  [![Hardware: Asymmetric Hybrid](https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-orange.svg)](PROJECT_CHARTER.md)
+</div>
 
 **Agy** is a locally hosted, high-throughput cognitive engine and infinite-context orchestrator. Rather than relying on brute-force context expansion (lossy, high-latency token stuffing), Agy implements a biological, dual-memory model: a high-speed prefrontal working buffer (60k tokens) decoupled from a persistent, structured, cross-universe knowledge graph executed entirely in embedded, in-process databases.
 
