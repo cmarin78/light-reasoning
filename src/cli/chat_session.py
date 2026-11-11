@@ -56,8 +56,12 @@ EMBEDDING_DIMENSIONS: Final[int] = 384
 #: Number of seed concepts retrieved for the spreading activation.
 RETRIEVAL_TOP_K: Final[int] = 10
 
-#: Default generation length of a reply.
-DEFAULT_MAX_TOKENS: Final[int] = 512
+#: Minimum cosine similarity required to seed spreading activation.
+#: Filters out lexical hash collisions and stopwords (e.g. "en", "de").
+RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.25
+
+#: Default generation length of a reply (2048 tokens allows full scripts/explanations).
+DEFAULT_MAX_TOKENS: Final[int] = 2048
 
 _TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
 
@@ -95,6 +99,7 @@ class PreparedTurn:
 
     user_text: str
     prompt: str
+    universe_id: str = ""
     seed_scores: dict[str, float] = field(default_factory=dict)
     activated: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[dict[str, Any]] = field(default_factory=list)
@@ -108,7 +113,13 @@ class PreparedTurn:
 
 
 class ChatSession:
-    """One interactive Synap session bound to a universe."""
+    """One interactive Synap session bound to a universe.
+
+    A session owns the shared engines (graph, vector index, episodic log,
+    pipeline) and keeps the per-universe state — the rolling episodic buffer
+    and the turn counter — apart, so several universes can be served from a
+    single process without opening the database twice.
+    """
 
     def __init__(
         self,
@@ -136,6 +147,8 @@ class ChatSession:
         self.pipeline = AsyncExtractionPipeline(self.graph, self.wal, max_workers=4)
         self.pipeline.start()
 
+        self._monitors: dict[str, EvictionMonitor] = {universe_id: self.eviction}
+        self._turn_counts: dict[str, int] = {universe_id: 0}
         self.multiverse.start_session(universe_id, f"Session {universe_id}")
         self._indexed_concepts = 0
         self.reindex_concepts()
@@ -144,6 +157,50 @@ class ChatSession:
         self.turn_count = 0
         self.last_prepared: PreparedTurn | None = None
         self._closed = False
+
+    # ------------------------------------------------------------------
+    # Universe routing
+    # ------------------------------------------------------------------
+    def monitor_for(self, universe_id: str) -> EvictionMonitor:
+        """Return (and create on demand) the rolling buffer of a universe."""
+        monitor = self._monitors.get(universe_id)
+        if monitor is None:
+            monitor = EvictionMonitor(token_limit=31_520)
+            self._monitors[universe_id] = monitor
+            self._turn_counts.setdefault(universe_id, 0)
+        return monitor
+
+    def use_universe(self, universe_id: str) -> str:
+        """Make a universe active, creating it when it is unknown."""
+        if not universe_id:
+            raise ValueError("universe_id must be a non-empty string")
+        if universe_id not in self._monitors:
+            self.monitor_for(universe_id)
+            self.multiverse.start_session(universe_id, f"Session {universe_id}")
+        self.universe_id = universe_id
+        self.eviction = self._monitors[universe_id]
+        self.turn_count = self._turn_counts.get(universe_id, 0)
+        return universe_id
+
+    def known_universes(self) -> list[str]:
+        """Return the universes this session can serve."""
+        return sorted(set(self._monitors) | set(self.multiverse.list_universes()))
+
+    def reset_universe(self, universe_id: str) -> str:
+        """Clear the rolling buffer and the turn counter of a universe.
+
+        Used when the user starts a new conversation: the working context of
+        the universe starts empty while the persistent graph keeps its history.
+        """
+        if not universe_id:
+            raise ValueError("universe_id must be a non-empty string")
+        monitor = self.monitor_for(universe_id)
+        monitor.clear()
+        self._turn_counts[universe_id] = 0
+        if universe_id == self.universe_id:
+            self.turn_count = 0
+            self.eviction = monitor
+        return universe_id
 
     # ------------------------------------------------------------------
     # Construction helpers
@@ -195,16 +252,26 @@ class ChatSession:
     # ------------------------------------------------------------------
     # Fast path
     # ------------------------------------------------------------------
-    def prepare_turn(self, user_text: str) -> PreparedTurn:
+    def prepare_turn(
+        self,
+        user_text: str,
+        universe_id: str | None = None,
+    ) -> PreparedTurn:
         """Run the synchronous fast path of a turn (< 50 ms budget)."""
         if self._closed:
             raise RuntimeError("the session is closed")
+        target = universe_id or self.universe_id
+        monitor = self.monitor_for(target)
         started = time.perf_counter()
 
         embedding = self.embedder.embed(user_text)
         retrieval_started = time.perf_counter()
         hits = self.vector_index.search(embedding, top_k=RETRIEVAL_TOP_K)
-        seed_scores = {key: float(score) for key, score in hits if score > 0.0}
+        seed_scores = {
+            key: float(score)
+            for key, score in hits
+            if score >= RETRIEVAL_MIN_SIMILARITY
+        }
         retrieval_ms = (time.perf_counter() - retrieval_started) * 1000.0
 
         activation_started = time.perf_counter()
@@ -219,11 +286,11 @@ class ChatSession:
         seed_candidates = list(seed_scores.keys())
         activated_candidates = [str(item["node_id"]) for item in activated]
         candidates = list(dict.fromkeys(seed_candidates + activated_candidates))
-        transfer = self.multiverse.transfer_context(self.universe_id, candidates)
+        transfer = self.multiverse.transfer_context(target, candidates)
         transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
 
         context_started = time.perf_counter()
-        buffer_turns = self.eviction.get_active_buffer()
+        buffer_turns = monitor.get_active_buffer()
         active_ids = {str(item["node_id"]) for item in activated}
         warning_rows: list[dict[str, Any]] = [
             {
@@ -251,6 +318,7 @@ class ChatSession:
         return PreparedTurn(
             user_text=user_text,
             prompt=prompt,
+            universe_id=target,
             seed_scores=seed_scores,
             activated=activated,
             warnings=list(transfer.warnings),
@@ -267,44 +335,57 @@ class ChatSession:
     # Conversation
     # ------------------------------------------------------------------
     async def stream_prepared(
-        self, prepared: PreparedTurn
+        self,
+        prepared: PreparedTurn,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.2,
     ) -> AsyncGenerator[str, None]:
         """Stream a completion for a prepared turn and record the conversation."""
         self.last_prepared = prepared
         reply_parts: list[str] = []
         async for chunk in self.client.stream_completion(
-            prepared.prompt, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.2
+            prepared.prompt, max_tokens=max_tokens, temperature=temperature
         ):
             reply_parts.append(chunk)
             yield chunk
 
         reply = "".join(reply_parts)
-        self._record_turn("USER", prepared.user_text)
-        self._record_turn("ASSISTANT", reply)
+        target = prepared.universe_id or self.universe_id
+        self._record_turn("USER", prepared.user_text, target)
+        self._record_turn("ASSISTANT", reply, target)
         self._sync_index()
 
-    async def send_message(self, user_text: str) -> AsyncGenerator[str, None]:
+    async def send_message(
+        self,
+        user_text: str,
+        universe_id: str | None = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+    ) -> AsyncGenerator[str, None]:
         """Run one full turn: fast path, streamed completion, background ingest.
 
         The streamed chunks are yielded as they arrive; the turn is recorded
         in the rolling buffer afterwards and evicted turns are dispatched to
         the background extraction pipeline without blocking.
         """
-        prepared = self.prepare_turn(user_text)
-        async for chunk in self.stream_prepared(prepared):
+        prepared = self.prepare_turn(user_text, universe_id)
+        async for chunk in self.stream_prepared(prepared, max_tokens=max_tokens):
             yield chunk
 
-    def _record_turn(self, role: str, content: str) -> None:
+    def _record_turn(self, role: str, content: str, universe_id: str) -> None:
         """Record a turn in the rolling buffer and dispatch evicted turns."""
-        turn_id = f"{self.universe_id}:turn-{self.turn_count:04d}"
-        self.turn_count += 1
-        evicted = self.eviction.add_turn(
+        monitor = self.monitor_for(universe_id)
+        count = self._turn_counts.get(universe_id, 0)
+        turn_id = f"{universe_id}:turn-{count:04d}"
+        self._turn_counts[universe_id] = count + 1
+        if universe_id == self.universe_id:
+            self.turn_count = count + 1
+        evicted = monitor.add_turn(
             turn_id, role, content, int(time.time() * 1000)
         )
         if evicted:
             # Non-blocking hand-off: the pipeline digests the turns in the
             # background while the user keeps typing.
-            self.pipeline.enqueue_evicted_turns(self.universe_id, evicted)
+            self.pipeline.enqueue_evicted_turns(universe_id, evicted)
 
     # ------------------------------------------------------------------
     # Universe management

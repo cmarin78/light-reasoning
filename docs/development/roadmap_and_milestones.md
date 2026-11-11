@@ -99,6 +99,16 @@ gantt
   `tests/benchmark_cli.py` measures a 14.5 ms worst-case fast path over a
   2,000-concept graph (budget 50 ms).
 
+### Gateway Layer: Embedded Cognitive UI
+- **Deliverables:**
+  - `src/gateway/server.py` — OpenAI-compatible `/v1/chat/completions` with SSE streaming and `X-Synap-Universe` routing.
+  - `src/gateway/static/index.html` — zero-build ChatGPT-style SPA with universe switcher, dead-end panels and live telemetry.
+- **Verification Gates:**
+  - `GET /` returns HTTP 200 with `text/html`.
+  - `pytest tests/` passes 100 %; `mypy --strict src tests` reports no error.
+- **Status:** implemented — see [10_synap_gateway_ui_implementation.md](../architecture/10_synap_gateway_ui_implementation.md).
+  `pytest tests/` collects 37 tests, all passing.
+
 ---
 
 ## 3. Key Performance Indicators (KPIs) and Target Envelopes

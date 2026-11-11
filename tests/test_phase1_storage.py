@@ -33,8 +33,9 @@ _FAILURES: list[str] = []
 
 
 def check(condition: bool, message: str) -> None:
+    """Assert a check; failures surface both in pytest and in script mode."""
     if not condition:
-        _FAILURES.append(message)
+        raise AssertionError(message)
 
 
 def test_schema(graph: KuzuGraphEngine) -> None:
@@ -287,21 +288,30 @@ def test_episodic_wal(workdir: str) -> None:
         wal.close()
 
 
+def _run_checks(checks: "list[Callable[[], None]]") -> None:
+    """Run the checks, collecting the failures for the script-mode summary."""
+    for check_call in checks:
+        try:
+            check_call()
+        except AssertionError as error:
+            _FAILURES.append(str(error))
+
+
 def main() -> int:
     workdir = tempfile.mkdtemp(prefix="synap_phase1_tests_")
     graph = KuzuGraphEngine(os.path.join(workdir, "graph"), buffer_pool_gb=1, num_threads=4)
     try:
-        for test in (
-            lambda: test_schema(graph),
-            lambda: test_node_upserts(graph),
-            lambda: test_relation_upserts(graph),
-            lambda: test_edge_upsert_semantics(graph),
-            lambda: test_spreading_activation(graph),
-        ):
-            runner: Callable[[], None] = test
-            runner()
-        test_vector_index(workdir)
-        test_episodic_wal(workdir)
+        _run_checks(
+            [
+                lambda: test_schema(graph),
+                lambda: test_node_upserts(graph),
+                lambda: test_relation_upserts(graph),
+                lambda: test_edge_upsert_semantics(graph),
+                lambda: test_spreading_activation(graph),
+                lambda: test_vector_index(workdir),
+                lambda: test_episodic_wal(workdir),
+            ]
+        )
     finally:
         graph.close()
         shutil.rmtree(workdir, ignore_errors=True)

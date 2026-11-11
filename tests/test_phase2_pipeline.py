@@ -31,8 +31,9 @@ _FAILURES: list[str] = []
 
 
 def check(condition: bool, message: str) -> None:
+    """Assert a check; failures surface both in pytest and in script mode."""
     if not condition:
-        _FAILURES.append(message)
+        raise AssertionError(message)
 
 
 def check_raises(callable_: Callable[[], Any], message: str) -> None:
@@ -456,16 +457,29 @@ def test_pipeline_queue_overflow(graph: KuzuGraphEngine, wal: EpisodicWAL) -> No
     pipeline.shutdown(wait=True)
 
 
+def _run_checks(checks: "list[Callable[[], None]]") -> None:
+    """Run the checks, collecting the failures for the script-mode summary."""
+    for check_call in checks:
+        try:
+            check_call()
+        except AssertionError as error:
+            _FAILURES.append(str(error))
+
+
 def main() -> int:
     workdir = tempfile.mkdtemp(prefix="synap_phase2_tests_")
     graph = KuzuGraphEngine(os.path.join(workdir, "graph"), buffer_pool_gb=1, num_threads=4)
     wal = EpisodicWAL(os.path.join(workdir, "wal.duckdb"))
     try:
-        test_eviction_monitor()
-        test_triple_extractor()
-        test_hebbian_decay(graph)
-        test_async_pipeline(graph, wal)
-        test_pipeline_queue_overflow(graph, wal)
+        _run_checks(
+            [
+                test_eviction_monitor,
+                test_triple_extractor,
+                lambda: test_hebbian_decay(graph),
+                lambda: test_async_pipeline(graph, wal),
+                lambda: test_pipeline_queue_overflow(graph, wal),
+            ]
+        )
     finally:
         wal.close()
         graph.close()

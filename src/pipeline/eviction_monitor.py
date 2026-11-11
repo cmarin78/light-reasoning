@@ -171,6 +171,14 @@ class EvictionMonitor:
         """Expose the configured token counter (useful for prompt budgeting)."""
         return self._counter.count(text)
 
+    def clear(self) -> None:
+        """Empty the rolling buffer and reset the eviction counters."""
+        with self._lock:
+            self._buffer.clear()
+            self._token_count = 0
+            self._evicted_turns = 0
+            self._evicted_tokens = 0
+
     def estimate_turn_tokens(self, turns: Sequence[Mapping[str, Any]]) -> int:
         """Estimate the token footprint of a batch of turns."""
         return sum(int(turn.get("tokens", 0)) for turn in turns)

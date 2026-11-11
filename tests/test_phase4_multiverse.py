@@ -10,7 +10,7 @@ import os
 import shutil
 import sys
 import tempfile
-from typing import Any
+from typing import Callable, Any
 
 import numpy as np
 
@@ -27,8 +27,9 @@ _FAILURES: list[str] = []
 
 
 def check(condition: bool, message: str) -> None:
+    """Assert a check; failures surface both in pytest and in script mode."""
     if not condition:
-        _FAILURES.append(message)
+        raise AssertionError(message)
 
 
 def _embedding(seed: int, dim: int = 16) -> np.ndarray:
@@ -387,6 +388,15 @@ def test_universe_branching(graph: KuzuGraphEngine, engine: MultiverseEngine) ->
     check(len(snapshot["decisions"]) >= 1, "the snapshot carries the decisions")
 
 
+def _run_checks(checks: "list[Callable[[], None]]") -> None:
+    """Run the checks, collecting the failures for the script-mode summary."""
+    for check_call in checks:
+        try:
+            check_call()
+        except AssertionError as error:
+            _FAILURES.append(str(error))
+
+
 def main() -> int:
     workdir = tempfile.mkdtemp(prefix="synap_phase4_tests_")
     graph = KuzuGraphEngine(os.path.join(workdir, "graph"), buffer_pool_gb=1, num_threads=4)
@@ -394,11 +404,15 @@ def main() -> int:
     vector_index = VectorIndex(dimensions=16, capacity=1_000)
     engine = MultiverseEngine(graph, vector_index)
     try:
-        test_universe_isolation(graph, wal, engine)
-        test_canonical_bridging(engine)
-        test_dead_end_transfer(graph, wal, engine)
-        test_conflict_arbitration(graph, engine)
-        test_universe_branching(graph, engine)
+        _run_checks(
+            [
+                lambda: test_universe_isolation(graph, wal, engine),
+                lambda: test_canonical_bridging(engine),
+                lambda: test_dead_end_transfer(graph, wal, engine),
+                lambda: test_conflict_arbitration(graph, engine),
+                lambda: test_universe_branching(graph, engine),
+            ]
+        )
     finally:
         wal.close()
         graph.close()

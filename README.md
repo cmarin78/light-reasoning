@@ -10,6 +10,7 @@
   [![Phase 3: Implemented](https://img.shields.io/badge/Phase%203-Context%20Engine%20%26%20Inference%20Implemented-blue.svg)](docs/architecture/07_phase3_context_engine_implementation.md)
   [![Phase 4: Implemented](https://img.shields.io/badge/Phase%204-Multiverse%20%26%20Cross-Session%20Transfer%20Implemented-blue.svg)](docs/architecture/08_phase4_multiverse_implementation.md)
   [![CLI: Implemented](https://img.shields.io/badge/CLI-Synap%20Interactive%20Console%20Implemented-green.svg)](docs/architecture/09_synap_cli_implementation.md)
+  [![Gateway: Implemented](https://img.shields.io/badge/Gateway-Embedded%20Chat%20UI%20Implemented-green.svg)](docs/architecture/10_synap_gateway_ui_implementation.md)
   [![Hardware: Asymmetric Hybrid](https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-orange.svg)](PROJECT_CHARTER.md)
 </div>
 
@@ -29,6 +30,9 @@ python -m venv .venv
 .venv/bin/synap graph stats          # concepts, edges, universes, dead ends
 .venv/bin/synap session list         # universes and lineage
 .venv/bin/synap server start         # supervise llama-server
+
+PYTHONPATH=src .venv/bin/python -m uvicorn gateway.server:create_app --factory --port 8000
+                                  # embedded web UI on http://127.0.0.1:8000/
 ```
 
 The CLI falls back to the offline simulator automatically when no
@@ -168,5 +172,6 @@ Explore the complete foundational architecture and development guides:
 - [07. Phase 3 Context Engine](docs/architecture/07_phase3_context_engine_implementation.md) - 4-zone prompt assembler, llama-server manager, streaming client.
 - [08. Phase 4 Multiverse Engine](docs/architecture/08_phase4_multiverse_implementation.md) - Universe branching, canonical concept bridging, dead-end propagation.
 - [09. Synap CLI & Runtime Orchestrator](docs/architecture/09_synap_cli_implementation.md) - Interactive REPL, session/graph/server commands, offline fallback.
+- [10. Synap Cognitive Gateway UI](docs/architecture/10_synap_gateway_ui_implementation.md) - Embedded ChatGPT-style SPA, OpenAI streaming protocol, universe routing.
 - [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - Phased rollout and KPI metrics.
 - [QA & Stress Testing Framework](docs/testing/01_stress_and_quality_framework.md) - Cognitive NIAH, VRAM saturation, latency benchmarks.

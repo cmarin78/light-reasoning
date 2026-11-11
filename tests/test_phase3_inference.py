@@ -10,7 +10,7 @@ import asyncio
 import os
 import sys
 import time
-from typing import Any
+from typing import Callable, Any
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -38,8 +38,9 @@ MANIFEST = (
 
 
 def check(condition: bool, message: str) -> None:
+    """Assert a check; failures surface both in pytest and in script mode."""
     if not condition:
-        _FAILURES.append(message)
+        raise AssertionError(message)
 
 
 def _subgraph(count: int = 12) -> list[dict[str, Any]]:
@@ -299,7 +300,10 @@ def test_server_command() -> None:
         )
 
     check(manager.is_running() is False, "a manager without a process must not be running")
-    check(manager.health_url == "http://127.0.0.1:8080/health", "the health URL is derived")
+    check(
+        manager.health_url == f"http://{manager.host}:{manager.port}/health",
+        "the health URL is derived from the host and port",
+    )
 
 
 # ----------------------------------------------------------------------
@@ -344,12 +348,25 @@ def test_inference_client() -> None:
     check(client.last_metrics is not None, "the client must expose the last metrics")
 
 
+def _run_checks(checks: "list[Callable[[], None]]") -> None:
+    """Run the checks, collecting the failures for the script-mode summary."""
+    for check_call in checks:
+        try:
+            check_call()
+        except AssertionError as error:
+            _FAILURES.append(str(error))
+
+
 def main() -> int:
-    test_prefix_invariance()
-    test_subgraph_ordering_and_markers()
-    test_budget_compliance()
-    test_server_command()
-    test_inference_client()
+    _run_checks(
+        [
+            test_prefix_invariance,
+            test_subgraph_ordering_and_markers,
+            test_budget_compliance,
+            test_server_command,
+            test_inference_client,
+        ]
+    )
 
     if _FAILURES:
         print("FAILED:")

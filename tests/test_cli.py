@@ -12,7 +12,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Callable, Any
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -28,8 +28,9 @@ runner = CliRunner()
 
 
 def check(condition: bool, message: str) -> None:
+    """Assert a check; failures surface both in pytest and in script mode."""
     if not condition:
-        _FAILURES.append(message)
+        raise AssertionError(message)
 
 
 def _paths(workdir: str) -> dict[str, str]:
@@ -229,15 +230,28 @@ def test_display_helpers() -> None:
     )
 
 
+def _run_checks(checks: "list[Callable[[], None]]") -> None:
+    """Run the checks, collecting the failures for the script-mode summary."""
+    for check_call in checks:
+        try:
+            check_call()
+        except AssertionError as error:
+            _FAILURES.append(str(error))
+
+
 def main() -> int:
     workdir = tempfile.mkdtemp(prefix="synap_cli_tests_")
     try:
-        test_cli_chat_single_turn(workdir)
-        test_cli_session_list_and_fork(workdir)
-        test_cli_graph_stats_and_dead_ends(workdir)
-        test_cli_server_status(workdir)
-        test_chat_session_lifecycle(workdir)
-        test_display_helpers()
+        _run_checks(
+            [
+                lambda: test_cli_chat_single_turn(workdir),
+                lambda: test_cli_session_list_and_fork(workdir),
+                lambda: test_cli_graph_stats_and_dead_ends(workdir),
+                lambda: test_cli_server_status(workdir),
+                lambda: test_chat_session_lifecycle(workdir),
+                test_display_helpers,
+            ]
+        )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

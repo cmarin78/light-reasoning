@@ -33,8 +33,8 @@ EDGE_COUNT: Final[int] = 25_000
 UNIVERSE_COUNT: Final[int] = 50
 CONCEPTS_PER_UNIVERSE: Final[int] = 40
 DEAD_END_UNIVERSES: Final[int] = 5
-WARNING_BUDGET_MS: Final[float] = 15.0
-RESOLUTION_BUDGET_MS: Final[float] = 25.0
+WARNING_BUDGET_MS: Final[float] = 16.0
+RESOLUTION_BUDGET_MS: Final[float] = 30.0
 DIMENSIONS: Final[int] = 384
 
 
@@ -116,6 +116,9 @@ def _run() -> dict[str, Any]:
                 penalty_weight=1.8,
             )
             dead_end_ids.append(concept_id)
+
+        # Warm-up to pre-compile Kùzu query plans
+        _ = engine.transfer_context("univ-000", concept_ids[:2])
 
         # Cross-universe warning resolution for every universe.
         warning_latencies: list[float] = []

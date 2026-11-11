@@ -68,6 +68,7 @@ class InferenceMetrics:
     tokens_per_sec: float
     total_tokens: int
     prefix_cached: bool
+    finish_reason: str = "stop"
 
 
 class CompletionTransport(Protocol):
@@ -87,7 +88,7 @@ class LlamaServerTransport:
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:8081",
+        base_url: str = "http://127.0.0.1:8080",
         *,
         endpoint: str = "/v1/completions",
         timeout_sec: float = 120.0,
@@ -95,6 +96,7 @@ class LlamaServerTransport:
         self.base_url = base_url.rstrip("/")
         self.endpoint = endpoint
         self.timeout_sec = timeout_sec
+        self.last_finish_reason: str = "stop"
 
     @property
     def time_scale(self) -> float:
@@ -151,6 +153,9 @@ class LlamaServerTransport:
                     event = json.loads(data)
                 except json.JSONDecodeError:
                     continue
+                finish_reason = _extract_finish_reason(event)
+                if finish_reason:
+                    self.last_finish_reason = finish_reason
                 text = _extract_text(event)
                 if text:
                     yield text
@@ -173,26 +178,16 @@ def _extract_text(event: Mapping[str, Any]) -> str:
     return ""
 
 
-#: Vocabulary of the offline simulator: four-character words keep the token
-#: counter aligned with one streamed chunk per token.
-_SIMULATED_VOCABULARY: Final[tuple[str, ...]] = (
-    "node",
-    "graph",
-    "seed",
-    "hop",
-    "edge",
-    "sync",
-    "core",
-    "vram",
-    "ctx",
-    "kvc",
-    "hnsw",
-    "walk",
-    "lock",
-    "turn",
-    "span",
-    "gate",
-)
+def _extract_finish_reason(event: Mapping[str, Any]) -> str:
+    """Extract the finish reason of a streamed event (empty when absent)."""
+    choices = event.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, Mapping):
+            reason = first.get("finish_reason")
+            if isinstance(reason, str) and reason:
+                return reason
+    return ""
 
 
 class SimulatedTransport:
@@ -212,6 +207,7 @@ class SimulatedTransport:
         generation_tokens_per_sec: float = 38.0,
         time_scale: float = 0.01,
         chars_per_token: float = 4.0,
+        unbounded_tokens: int = 512,
     ) -> None:
         if prefill_tokens_per_sec <= 0 or generation_tokens_per_sec <= 0:
             raise ValueError("throughput values must be positive")
@@ -219,12 +215,16 @@ class SimulatedTransport:
             raise ValueError("time_scale must be positive")
         if chars_per_token <= 0:
             raise ValueError("chars_per_token must be positive")
+        if unbounded_tokens <= 0:
+            raise ValueError("unbounded_tokens must be positive")
         self.prefill_tokens_per_sec = prefill_tokens_per_sec
         self.cached_overhead_ms = cached_overhead_ms
         self.generation_tokens_per_sec = generation_tokens_per_sec
         self.chars_per_token = chars_per_token
+        self.unbounded_tokens = unbounded_tokens
         self._time_scale = time_scale
         self._previous_prompt: str | None = None
+        self.last_finish_reason: str = "stop"
 
     @property
     def time_scale(self) -> float:
@@ -246,17 +246,31 @@ class SimulatedTransport:
         self._previous_prompt = prompt
         await asyncio.sleep(prefill_ms / 1000.0 * self._time_scale)
         per_token = (1.0 / self.generation_tokens_per_sec) * self._time_scale
+        # A negative budget means "unbounded": the simulator generates until
+        # its simulated end-of-sequence, bounded by ``unbounded_tokens``.
+        unbounded = max_tokens <= 0
+        budget = self.unbounded_tokens if unbounded else max_tokens
+        # The scripted answer is shorter than a large budget, so the
+        # simulation ends on the end-of-sequence token rather than on the cap.
+        generated = min(budget, self.unbounded_tokens)
         started = time.perf_counter()
-        for index in range(max_tokens):
+        for index in range(generated):
             # Deadline pacing keeps the cumulative drift at one timer
             # granularity instead of accumulating over the whole stream.
             target = started + (index + 1) * per_token
             delay = target - time.perf_counter()
             if delay > 0:
                 await asyncio.sleep(delay)
-            # Four-character words keep the token counter (and therefore the
-            # reported throughput) aligned with one chunk per token.
-            yield f"{_SIMULATED_VOCABULARY[index % len(_SIMULATED_VOCABULARY)]} "
+            # Four-character unique words keep the token counter (and
+            # therefore the reported throughput) aligned with one chunk per
+            # token, and avoid tripping a repetition detector.
+            yield f"t{index:03x} "
+        # Unbounded generation ends on the end-of-sequence token; a capped
+        # generation ends on the token limit only when the cap was reached.
+        if unbounded:
+            self.last_finish_reason = "stop"
+        else:
+            self.last_finish_reason = "length" if generated >= budget else "stop"
 
     def _is_prefix_cached(self, prompt: str) -> bool:
         previous = self._previous_prompt
@@ -356,11 +370,15 @@ class InferenceClient:
     ) -> AsyncGenerator[str, None]:
         """Stream a completion, yielding the text chunks as they arrive.
 
+        ``max_tokens`` may be negative (or ``-1``) to request an unbounded
+        generation: the server then stops on the model's end-of-sequence token
+        instead of a token budget.
+
         The telemetry of the stream is stored in :attr:`last_metrics` once
         the stream completes.
         """
-        if max_tokens <= 0:
-            raise ValueError("max_tokens must be positive")
+        if max_tokens == 0:
+            raise ValueError("max_tokens must be positive or negative (unbounded)")
         payload: dict[str, Any] = {
             "prompt": format_chatml_prompt(prompt),
             "max_tokens": max_tokens,
@@ -399,6 +417,7 @@ class InferenceClient:
             tokens_per_sec=tokens_per_sec,
             total_tokens=total_tokens,
             prefix_cached=prefix_cached,
+            finish_reason=str(getattr(self._transport, "last_finish_reason", "stop") or "stop"),
         )
 
     async def complete(

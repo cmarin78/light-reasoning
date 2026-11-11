@@ -1,109 +1,394 @@
 #!/usr/bin/env python3
-"""Unit tests for the Synap OpenAI-compatible HTTP Gateway.
+"""Tests for the Synap cognitive gateway.
 
-Run with ``pytest tests/test_gateway.py``.
+Run with ``pytest tests/test_gateway.py`` or ``python tests/test_gateway.py``.
+
+The suite drives the ASGI application directly through a minimal harness, so
+it needs no HTTP client dependency (``httpx`` / ``requests``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
+import sys
 import tempfile
-from typing import Generator
+from typing import Any, Mapping
 
-import pytest
-from fastapi.testclient import TestClient
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from gateway.server import create_app
+from gateway.server import create_app  # noqa: E402
 
-
-@pytest.fixture
-def temp_env() -> Generator[dict[str, str], None, None]:
-    temp_dir = tempfile.mkdtemp()
-    paths = {
-        "db": os.path.join(temp_dir, "graph"),
-        "wal": os.path.join(temp_dir, "wal.duckdb"),
-    }
-    yield paths
-    shutil.rmtree(temp_dir, ignore_errors=True)
+_APP: Any = None
+_WORKDIR: str = ""
 
 
-def test_gateway_health_and_models(temp_env: dict[str, str]) -> None:
-    app = create_app(db_path=temp_env["db"], wal_path=temp_env["wal"])
-    client = TestClient(app)
-
-    # Health
-    res_health = client.get("/health")
-    assert res_health.status_code == 200
-    data_health = res_health.json()
-    assert data_health["status"] == "ok"
-    assert data_health["service"] == "synap-gateway"
-
-    # Models
-    res_models = client.get("/v1/models")
-    assert res_models.status_code == 200
-    data_models = res_models.json()
-    assert data_models["object"] == "list"
-    ids = [m["id"] for m in data_models["data"]]
-    assert "synap-reasoning-engine" in ids
+def setup_module() -> None:
+    """Create the gateway application for the whole module."""
+    global _APP, _WORKDIR
+    _WORKDIR = tempfile.mkdtemp(prefix="synap_gateway_tests_")
+    _APP = _build_app(_WORKDIR)
 
 
-def test_gateway_chat_completion_non_streaming(temp_env: dict[str, str]) -> None:
-    app = create_app(db_path=temp_env["db"], wal_path=temp_env["wal"])
-    client = TestClient(app)
+def teardown_module() -> None:
+    """Release the background workers and the temporary database."""
+    global _APP
+    if _APP is not None:
+        _APP.state.session_manager.close_all()
+        _APP = None
+    if _WORKDIR:
+        shutil.rmtree(_WORKDIR, ignore_errors=True)
 
-    payload = {
-        "model": "synap-reasoning-engine",
-        "messages": [
-            {"role": "user", "content": "Explain associative neural networks in two sentences."}
-        ],
-        "stream": False,
-        "temperature": 0.2,
-    }
 
-    response = client.post(
-        "/v1/chat/completions",
-        json=payload,
-        headers={"X-Synap-Universe": "univ-test"},
+def _build_app(workdir: str) -> Any:
+    """Create the gateway application bound to a temporary database."""
+    return create_app(
+        db_path=os.path.join(workdir, "graph"),
+        wal_path=os.path.join(workdir, "wal.duckdb"),
+        server_url="http://127.0.0.1:9",
+        offline_simulation=True,
     )
-    assert response.status_code == 200
-    data = response.json()
-    assert data["object"] == "chat.completion"
-    assert len(data["choices"]) == 1
-    assert data["choices"][0]["finish_reason"] == "stop"
-    assert data["choices"][0]["message"]["role"] == "assistant"
-    assert len(data["choices"][0]["message"]["content"]) > 0
 
 
-def test_gateway_chat_completion_streaming(temp_env: dict[str, str]) -> None:
-    app = create_app(db_path=temp_env["db"], wal_path=temp_env["wal"])
-    client = TestClient(app)
-
-    payload = {
-        "model": "synap-reasoning-engine",
-        "messages": [
-            {"role": "system", "content": "You are Synap."},
-            {"role": "user", "content": "What is spreading activation?"},
+async def _call(
+    method: str,
+    path: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    body: bytes = b"",
+) -> tuple[int, dict[str, str], bytes]:
+    """Invoke the ASGI application and collect the response."""
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("utf-8"),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (key.lower().encode("latin-1"), value.encode("latin-1"))
+            for key, value in (headers or {}).items()
         ],
-        "stream": True,
-        "temperature": 0.2,
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8000),
     }
+    sent = False
+    status = 0
+    response_headers: dict[str, str] = {}
+    chunks: list[bytes] = []
 
-    response = client.post(
-        "/v1/chat/completions",
-        json=payload,
-        headers={"X-Synap-Universe": "univ-streaming"},
+    async def receive() -> dict[str, Any]:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        # No client disconnect during the test: block instead of aborting the
+        # response (a disconnect would truncate streamed bodies).
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async def send(message: Mapping[str, Any]) -> None:
+        nonlocal status, response_headers
+        if message["type"] == "http.response.start":
+            status = int(message["status"])
+            response_headers = {
+                key.decode("latin-1"): value.decode("latin-1")
+                for key, value in message["headers"]
+            }
+        elif message["type"] == "http.response.body":
+            chunks.append(bytes(message.get("body", b"")))
+
+    await _APP(scope, receive, send)
+    return status, response_headers, b"".join(chunks)
+
+
+def _request(
+    method: str,
+    path: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    payload: Mapping[str, Any] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    request_headers = dict(headers or {})
+    if payload is not None:
+        request_headers.setdefault("Content-Type", "application/json")
+    return asyncio.run(_call(method, path, headers=request_headers, body=body))
+
+
+# ----------------------------------------------------------------------
+# Tests
+# ----------------------------------------------------------------------
+def test_index_serves_the_spa() -> None:
+    """GET / must return the single page application."""
+    status, headers, body = _request("GET", "/")
+    assert status == 200, f"GET / returned {status}"
+    assert "text/html" in headers.get("content-type", ""), (
+        f"GET / must return text/html, got {headers.get('content-type')!r}"
     )
-    assert response.status_code == 200
-    assert "text/event-stream" in response.headers["content-type"]
+    text = body.decode("utf-8")
+    assert "Synap" in text, "the index page must carry the Synap brand"
+    assert "universe-list" in text, "the index page must expose the universe switcher"
+    assert "/v1/chat/completions" in text, "the index page must call the OpenAI endpoint"
+    assert "X-Synap-Universe" in text, "the index page must route turns by universe"
 
-    lines = [line.strip() for line in response.text.split("\n") if line.strip()]
-    data_lines = [line for line in lines if line.startswith("data:")]
-    assert len(data_lines) >= 3
-    assert data_lines[-1] == "data: [DONE]"
 
-    # Verify first chunk schema
-    first_chunk = json.loads(data_lines[0][len("data:"):].strip())
-    assert first_chunk["object"] == "chat.completion.chunk"
-    assert "choices" in first_chunk
+def test_static_assets_are_served() -> None:
+    """The static mount must expose the SPA document."""
+    status, headers, body = _request("GET", "/static/index.html")
+    assert status == 200, f"GET /static/index.html returned {status}"
+    assert "text/html" in headers.get("content-type", "")
+    assert b"Synap" in body
+
+
+def test_health_endpoint() -> None:
+    """GET /health must report the gateway status."""
+    status, _headers, body = _request("GET", "/health")
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["status"] == "ok"
+    assert payload["model"] == "synap-reasoning-engine"
+
+
+def test_universes_endpoint() -> None:
+    """GET /api/universes must list the servable universes."""
+    status, _headers, body = _request("GET", "/api/universes")
+    assert status == 200
+    payload = json.loads(body)
+    assert isinstance(payload["universes"], list)
+    assert "univ-default" in payload["universes"]
+
+
+def test_universe_creation_endpoint() -> None:
+    """POST /api/universes must create a universe and return the new list."""
+    status, _headers, body = _request(
+        "POST",
+        "/api/universes",
+        payload={"universe_id": "univ-created"},
+    )
+    assert status == 200, f"universe creation returned {status}"
+    payload = json.loads(body)
+    assert payload["created"] == "univ-created"
+    assert "univ-created" in payload["universes"]
+
+    # A bare name is normalised to the ``univ-`` namespace.
+    status, _headers, body = _request(
+        "POST", "/api/universes", payload={"universe_id": "gamma-lab"}
+    )
+    assert status == 200
+    assert json.loads(body)["created"] == "univ-gamma-lab"
+
+    status, _headers, _body = _request("POST", "/api/universes", payload={})
+    assert status == 400
+
+
+def test_universe_reset_endpoint() -> None:
+    """POST /api/universes/{id}/reset must clear the rolling buffer."""
+    session = _APP.state.session_manager.session()
+    universe_id = "univ-reset"
+    session.use_universe(universe_id)
+
+    # A turn fills the rolling buffer of the universe.
+    _request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"X-Synap-Universe": universe_id},
+        payload={
+            "messages": [{"role": "user", "content": "buffer me"}],
+            "stream": False,
+        },
+    )
+    monitor = session.monitor_for(universe_id)
+    assert monitor.current_token_count() > 0, "the turn must land in the rolling buffer"
+
+    status, _headers, body = _request(
+        "POST", f"/api/universes/{universe_id}/reset", payload={}
+    )
+    assert status == 200, f"reset returned {status}"
+    payload = json.loads(body)
+    assert payload == {"status": "ok", "universe_id": universe_id}
+    assert monitor.current_token_count() == 0, "the rolling buffer must be empty"
+    assert len(monitor.get_active_buffer()) == 0, "the buffer must hold no turn"
+
+
+def test_graph_stats_endpoint() -> None:
+    """GET /api/graph/stats must report the graph counters."""
+    status, _headers, body = _request("GET", "/api/graph/stats")
+    assert status == 200
+    payload = json.loads(body)
+    assert "concepts" in payload
+    assert "correlation_edges" in payload
+
+
+def test_chat_completions_streams_sse() -> None:
+    """POST /v1/chat/completions must stream the OpenAI SSE protocol."""
+    status, headers, body = _request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"X-Synap-Universe": "univ-gateway"},
+        payload={
+            "model": "synap-reasoning-engine",
+            "messages": [{"role": "user", "content": "Explain the dead-end policy."}],
+            "stream": True,
+        },
+    )
+    assert status == 200, f"chat completions returned {status}"
+    assert "text/event-stream" in headers.get("content-type", "")
+    text = body.decode("utf-8")
+    assert "data: " in text, "the response must be a server-sent event stream"
+    assert "data: [DONE]" in text, "the stream must terminate with [DONE]"
+    assert '"role": "assistant"' in text or '"role":"assistant"' in text
+
+    frames = [
+        line[len("data:") :].strip()
+        for line in text.splitlines()
+        if line.startswith("data:") and not line.endswith("[DONE]")
+    ]
+    assert frames, "the stream must contain at least one event"
+    events = [json.loads(frame) for frame in frames]
+    assert any(
+        (event.get("choices") or [{}])[0].get("delta", {}).get("content")
+        for event in events
+    ), "the stream must deliver content deltas"
+
+    # The Synap extension carries the cognitive telemetry of the turn.
+    synap_events = [event["synap"] for event in events if "synap" in event]
+    assert synap_events, "the chunks must carry the synap telemetry"
+    assert synap_events[0]["universe_id"] == "univ-gateway"
+    final = synap_events[-1]
+    assert final["universe_id"] == "univ-gateway"
+    assert final["ttft_ms"] >= 0.0
+    assert "tokens_per_sec" in final
+    assert "prefix_cached" in final
+
+
+def test_chat_completions_non_streaming() -> None:
+    """The non-streaming mode must return a complete OpenAI response."""
+    status, _headers, body = _request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"X-Synap-Universe": "univ-gateway"},
+        payload={
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": False,
+        },
+    )
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["object"] == "chat.completion"
+    assert payload["choices"][0]["message"]["content"]
+    assert payload["usage"]["total_tokens"] > 0
+    assert payload["synap"]["universe_id"] == "univ-gateway"
+
+
+def test_unbounded_generation_is_accepted() -> None:
+    """A negative token budget must request an unbounded generation."""
+    status, _headers, body = _request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"X-Synap-Universe": "univ-unbounded"},
+        payload={
+            "messages": [{"role": "user", "content": "write a long script"}],
+            "stream": True,
+            "max_tokens": -1,
+        },
+    )
+    assert status == 200, f"unbounded request returned {status}"
+    text = body.decode("utf-8")
+    assert "data: [DONE]" in text
+    frames = [
+        line[len("data:") :].strip()
+        for line in text.splitlines()
+        if line.startswith("data:") and not line.endswith("[DONE]")
+    ]
+    events = [json.loads(frame) for frame in frames]
+    synap = [event["synap"] for event in events if "synap" in event]
+    assert synap, "the chunks must carry the synap telemetry"
+    assert synap[-1]["unbounded"] is True, "the request must be flagged as unbounded"
+    assert synap[-1]["finish_reason"] == "stop", (
+        "an unbounded generation ends on the end-of-sequence token"
+    )
+    assert synap[-1]["total_tokens"] > 0, "the unbounded generation must produce tokens"
+
+
+def test_finish_reason_is_forwarded() -> None:
+    """A capped generation must report the ``length`` finish reason."""
+    status, _headers, body = _request(
+        "POST",
+        "/v1/chat/completions",
+        headers={"X-Synap-Universe": "univ-finish"},
+        payload={
+            "messages": [{"role": "user", "content": "count"}],
+            "stream": True,
+            "max_tokens": 16,
+        },
+    )
+    assert status == 200
+    text = body.decode("utf-8")
+    frames = [
+        line[len("data:") :].strip()
+        for line in text.splitlines()
+        if line.startswith("data:") and not line.endswith("[DONE]")
+    ]
+    events = [json.loads(frame) for frame in frames]
+    final = events[-1]
+    assert final["choices"][0]["finish_reason"] == "length", (
+        "a capped generation must report the length finish reason"
+    )
+    assert final["synap"]["finish_reason"] == "length"
+    assert final["synap"]["unbounded"] is False
+
+
+def test_empty_messages_are_rejected() -> None:
+    """An empty message list must be refused."""
+    status, _headers, _body = _request(
+        "POST",
+        "/v1/chat/completions",
+        payload={"messages": [], "stream": True},
+    )
+    assert status == 400
+
+
+def main() -> int:
+    """Run the gateway checks without a test runner."""
+    setup_module()
+    failures: list[str] = []
+    checks = (
+        test_index_serves_the_spa,
+        test_static_assets_are_served,
+        test_health_endpoint,
+        test_universes_endpoint,
+        test_universe_creation_endpoint,
+        test_universe_reset_endpoint,
+        test_unbounded_generation_is_accepted,
+        test_finish_reason_is_forwarded,
+        test_graph_stats_endpoint,
+        test_chat_completions_streams_sse,
+        test_chat_completions_non_streaming,
+        test_empty_messages_are_rejected,
+    )
+    try:
+        for check in checks:
+            try:
+                check()
+            except AssertionError as error:
+                failures.append(f"{check.__name__}: {error}")
+    finally:
+        teardown_module()
+
+    if failures:
+        print("FAILED:")
+        for failure in failures:
+            print(f"  - {failure}")
+        return 1
+    print("all synap gateway checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
