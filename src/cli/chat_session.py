@@ -34,6 +34,7 @@ from inference.context_assembler import ContextAssembler
 from multiverse.engine import MultiverseEngine
 from pipeline.async_worker import AsyncExtractionPipeline
 from pipeline.eviction_monitor import EvictionMonitor
+from retrieval.reranker import CognitiveReranker
 from storage.episodic_log import EpisodicWAL
 from storage.kuzu_graph import KuzuGraphEngine
 from storage.vector_index import VectorIndex
@@ -225,6 +226,7 @@ class ChatSession:
         self.offline_simulation = offline_simulation
 
         self.embedder: BaseEmbedder = embedder if embedder is not None else LocalHashEmbedder()
+        self.reranker = CognitiveReranker()
         self.graph = KuzuGraphEngine(db_path)
         self.vector_index = VectorIndex(dimensions=EMBEDDING_DIMENSIONS, capacity=100_000)
         self.wal = EpisodicWAL(wal_path)
@@ -337,6 +339,48 @@ class ChatSession:
         self.reindex_concepts()
 
     # ------------------------------------------------------------------
+    # Reranking (CPU cross-encoder)
+    # ------------------------------------------------------------------
+    def _rerank_concepts(
+        self,
+        query: str,
+        candidates: list[tuple[str, float]],
+    ) -> list[tuple[str, float]]:
+        """Re-score the retrieved concepts against the question."""
+        if len(candidates) <= 1:
+            return candidates
+        ids = [key for key, _ in candidates]
+        texts: dict[str, str] = {}
+        try:
+            rows = self.graph.fetch_query(
+                "MATCH (c:Concept) WHERE c.id IN $ids RETURN c.id, c.name, c.domain",
+                {"ids": ids},
+            )
+            texts = {
+                str(row[0]): f"{row[1]} {row[2]} {row[0]}".strip() for row in rows
+            }
+        except Exception:  # pragma: no cover - the graph is optional here
+            texts = {}
+        documents = [texts.get(key, key) for key, _ in candidates]
+        order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
+        return [candidates[index] for index in order]
+
+    def _rerank_turns(
+        self,
+        query: str,
+        turns: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Keep the rolling-buffer turns that are relevant to the question."""
+        if len(turns) <= 1:
+            return turns
+        documents = [str(turn.get("content", "")) for turn in turns]
+        order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
+        selected = [turns[index] for index in order[:RETRIEVAL_TOP_K]]
+        # The rolling buffer stays chronological for the model.
+        selected.sort(key=lambda turn: int(turn.get("timestamp", 0)))
+        return selected
+
+    # ------------------------------------------------------------------
     # Fast path
     # ------------------------------------------------------------------
     def prepare_turn(
@@ -354,11 +398,15 @@ class ChatSession:
         embedding = self.embedder.embed(user_text)
         retrieval_started = time.perf_counter()
         hits = self.vector_index.search(embedding, top_k=RETRIEVAL_TOP_K)
-        seed_scores = {
-            key: float(score)
+        retrieved = [
+            (key, float(score))
             for key, score in hits
             if score >= RETRIEVAL_MIN_SIMILARITY
-        }
+        ]
+        # The cross-encoder re-scores the retrieved concepts against the
+        # question, so the spurious nodes never reach the 14B context.
+        ranked = self._rerank_concepts(user_text, retrieved)
+        seed_scores = {key: score for key, score in ranked}
         retrieval_ms = (time.perf_counter() - retrieval_started) * 1000.0
 
         activation_started = time.perf_counter()
@@ -377,7 +425,7 @@ class ChatSession:
         transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
 
         context_started = time.perf_counter()
-        buffer_turns = monitor.get_active_buffer()
+        buffer_turns = self._rerank_turns(user_text, monitor.get_active_buffer())
         active_ids = {str(item["node_id"]) for item in activated}
         warning_rows: list[dict[str, Any]] = [
             {

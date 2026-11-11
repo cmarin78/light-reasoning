@@ -109,6 +109,19 @@ gantt
 - **Status:** implemented — see [10_synap_gateway_ui_implementation.md](../architecture/10_synap_gateway_ui_implementation.md).
   `pytest tests/` collects 37 tests, all passing.
 
+### Retrieval Layer: CPU Cross-Encoder Reranker
+- **Deliverables:**
+  - `src/retrieval/reranker.py` — quantised ONNX cross-encoder on the CPU execution provider with a deterministic lexical fallback.
+  - Wider SearXNG pool reranked before the results reach the model.
+  - Associative retrieval (concepts and rolling buffer turns) reranked against the last user turn.
+- **Verification Gates:**
+  - Reranking latency $< 30$ ms for a batch of ten candidates; 0 MB of VRAM.
+  - `mypy --strict src tests` reports no error.
+- **Status:** implemented — see [11_cpu_reranker_implementation.md](../architecture/11_cpu_reranker_implementation.md).
+  The lexical backend scores ten candidates in under a millisecond and the
+  fast path stays at 1.5 ms; the ONNX backend activates with the optional
+  `synap[rerank]` extra.
+
 ---
 
 ## 3. Key Performance Indicators (KPIs) and Target Envelopes

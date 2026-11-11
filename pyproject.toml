@@ -18,6 +18,14 @@ dependencies = [
     "uvicorn>=0.28.0",
 ]
 
+[project.optional-dependencies]
+# The CPU cross-encoder reranker. Without these the deterministic lexical
+# backend is used, so the system never fails in a minimal environment.
+rerank = [
+    "onnxruntime>=1.17",
+    "tokenizers>=0.15",
+]
+
 [project.scripts]
 synap = "cli.main:app"
 
