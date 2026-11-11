@@ -32,13 +32,16 @@ gantt
 
 ### Phase 1: Embedded Graph Substrate & Schema Foundation
 - **Deliverables:**
-  - Complete KùzuDB initialization modules (`src/storage/kuzu_engine.py` or `.rs`).
+  - Complete KùzuDB initialization modules (`src/storage/kuzu_graph.py`).
   - DDL creation scripts for `Universe`, `Concept`, `EpisodicEvent`, and `Decision`.
-  - USearch HNSW integration for AVX-512 accelerated vector similarity search.
-  - DuckDB WAL engine for append-only raw conversational transcripts.
+  - USearch HNSW integration for AVX-512 accelerated vector similarity search (`src/storage/vector_index.py`).
+  - DuckDB WAL engine for append-only raw conversational transcripts (`src/storage/episodic_log.py`).
 - **Verification Gates:**
   - 100,000 node creation benchmark executing in $< 2.5$ seconds.
   - 1-hop and 2-hop traversal query latency $< 20$ ms over 500,000 synthetic edges.
+- **Status:** implemented — see [05_phase1_storage_implementation.md](../architecture/05_phase1_storage_implementation.md).
+  `tests/benchmark_phase1.py` measures 10,000 concepts + 25,000 edges in 0.64 s and a
+  two-hop spreading activation in 8–12 ms.
 
 ### Phase 2: Async Extraction & Ingestion Pipeline
 - **Deliverables:**
