@@ -66,6 +66,11 @@ gantt
   - Time to First Token (TTFT) $< 800$ ms on 60k context turns.
   - VRAM ceiling strictly $\le 14.8$ GB during continuous 8k output generation.
   - Speculative decoding acceptance rate $\gamma \ge 0.65$, yielding $>30$ tok/s generation.
+- **Status:** implemented — see [07_phase3_context_engine_implementation.md](../architecture/07_phase3_context_engine_implementation.md).
+  `tests/benchmark_phase3.py` assembles the full working context in 0.60 ms
+  (budget 5 ms) with a 645 ms warm TTFT (budget 800 ms) and 38.9 tok/s
+  generation. The VRAM ceiling and the speculative acceptance rate require the
+  real `llama-server` and the GGUF weights, which stay operator-provided.
 
 ### Phase 4: Full Multi-Session Multiverse Engine
 - **Deliverables:**

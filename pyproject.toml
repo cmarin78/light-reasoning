@@ -24,7 +24,7 @@ warn_redundant_casts = true
 disallow_untyped_defs = true
 disallow_any_generics = true
 no_implicit_reexport = true
-files = ["src/storage", "src/pipeline", "tests"]
+files = ["src/storage", "src/pipeline", "src/inference", "tests"]
 
 [[tool.mypy.overrides]]
 module = ["kuzu", "kuzu.*", "usearch", "usearch.*", "duckdb", "duckdb.*", "tiktoken", "tiktoken.*"]

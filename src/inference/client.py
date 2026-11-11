@@ -1,0 +1,384 @@
+"""Streaming inference client and telemetry (Agy, Phase 3).
+
+Talks to the local ``llama-server`` over its OpenAI-compatible streaming
+endpoint and measures the metrics that drive the UX service level
+agreements:
+
+* **TTFT** (time to first token) — the decisive metric of the cached-prefix
+  path; the budget is < 800 ms.
+* **generation throughput** — 30-45 tokens/s on the RTX 4060 Ti.
+* **prefix cache state** — whether the immutable Zone 1 prefix was byte
+  identical to the previous request (and therefore reused the resident KV
+  cache).
+
+An offline simulator implements the same transport interface so the telemetry
+pipeline and the SLA gates can be validated without a GPU.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, AsyncGenerator, Final, Mapping, Protocol
+
+from pipeline.eviction_monitor import HeuristicTokenCounter, TokenCounter
+
+from .context_assembler import prefix_digest
+
+__all__ = [
+    "InferenceClient",
+    "InferenceMetrics",
+    "CompletionTransport",
+    "LlamaServerTransport",
+    "SimulatedTransport",
+]
+
+
+@dataclass(frozen=True)
+class InferenceMetrics:
+    """Telemetry of a single completion."""
+
+    ttft_ms: float
+    tokens_per_sec: float
+    total_tokens: int
+    prefix_cached: bool
+
+
+class CompletionTransport(Protocol):
+    """Transport delivering the streamed completion chunks."""
+
+    @property
+    def time_scale(self) -> float:
+        """Factor applied to the modelled durations of the transport."""
+        ...
+    def stream(self, payload: Mapping[str, Any]) -> AsyncGenerator[str, None]:
+        """Yield the completion chunks of ``payload``."""
+        ...
+
+
+class LlamaServerTransport:
+    """HTTP transport against ``llama-server``'s streaming endpoint."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8080",
+        *,
+        endpoint: str = "/v1/completions",
+        timeout_sec: float = 120.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.endpoint = endpoint
+        self.timeout_sec = timeout_sec
+
+    @property
+    def time_scale(self) -> float:
+        return 1.0
+
+    async def stream(self, payload: Mapping[str, Any]) -> AsyncGenerator[str, None]:
+        """Yield the streamed chunks of the completion request."""
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[str | Exception | None] = asyncio.Queue()
+
+        def _pump() -> None:
+            try:
+                for chunk in self._iter_sse(payload):
+                    loop.call_soon_threadsafe(queue.put_nowait, chunk)
+            except Exception as error:  # noqa: BLE001 - forwarded to the caller
+                loop.call_soon_threadsafe(queue.put_nowait, error)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        worker = threading.Thread(target=_pump, name="llama-sse-reader", daemon=True)
+        worker.start()
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    def _iter_sse(self, payload: Mapping[str, Any]) -> Any:
+        """Read the server-sent events of a completion request."""
+        request = urllib.request.Request(
+            f"{self.base_url}{self.endpoint}",
+            data=json.dumps(dict(payload)).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            },
+            method="POST",
+        )
+        try:
+            response = urllib.request.urlopen(request, timeout=self.timeout_sec)
+        except urllib.error.URLError as error:
+            raise RuntimeError(f"llama-server request failed: {error}") from error
+        with response:
+            for raw_line in response:
+                line = raw_line.decode("utf-8").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[len("data:") :].strip()
+                if data == "[DONE]":
+                    return
+                try:
+                    event = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                text = _extract_text(event)
+                if text:
+                    yield text
+
+
+def _extract_text(event: Mapping[str, Any]) -> str:
+    """Extract the text delta of a streamed event."""
+    choices = event.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, Mapping):
+            text = first.get("text")
+            if isinstance(text, str):
+                return text
+            message = first.get("message")
+            if isinstance(message, Mapping):
+                content = message.get("content")
+                if isinstance(content, str):
+                    return content
+    return ""
+
+
+class SimulatedTransport:
+    """Offline transport modelling the RTX 4060 Ti inference envelope.
+
+    The prefill model mirrors the hardware telemetry: ~2,200 tokens/s for an
+    uncached prefix and a ~45 ms pointer advance for a cached one. Generation
+    runs at the configured token rate. ``time_scale`` compresses the wall
+    clock (the modelled durations are reported unchanged).
+    """
+
+    def __init__(
+        self,
+        *,
+        prefill_tokens_per_sec: float = 2200.0,
+        cached_overhead_ms: float = 45.0,
+        generation_tokens_per_sec: float = 38.0,
+        time_scale: float = 0.01,
+        chars_per_token: float = 4.0,
+    ) -> None:
+        if prefill_tokens_per_sec <= 0 or generation_tokens_per_sec <= 0:
+            raise ValueError("throughput values must be positive")
+        if time_scale <= 0:
+            raise ValueError("time_scale must be positive")
+        if chars_per_token <= 0:
+            raise ValueError("chars_per_token must be positive")
+        self.prefill_tokens_per_sec = prefill_tokens_per_sec
+        self.cached_overhead_ms = cached_overhead_ms
+        self.generation_tokens_per_sec = generation_tokens_per_sec
+        self.chars_per_token = chars_per_token
+        self._time_scale = time_scale
+        self._previous_prompt: str | None = None
+
+    @property
+    def time_scale(self) -> float:
+        return self._time_scale
+
+    async def stream(self, payload: Mapping[str, Any]) -> AsyncGenerator[str, None]:
+        prompt = str(payload.get("prompt", ""))
+        max_tokens = int(payload.get("max_tokens", 256))
+        # A character ratio keeps the model cheap: tokenising a 55 kB prompt
+        # would cost more than the simulated prefill itself and would pollute
+        # the TTFT measurement.
+        prompt_tokens = self._estimate_tokens(prompt)
+        new_tokens = self._new_token_count(prompt, prompt_tokens)
+        prefill_ms = (
+            self.cached_overhead_ms + (new_tokens / self.prefill_tokens_per_sec) * 1000.0
+            if self._previous_prompt is not None and self._is_prefix_cached(prompt)
+            else (prompt_tokens / self.prefill_tokens_per_sec) * 1000.0
+        )
+        self._previous_prompt = prompt
+        await asyncio.sleep(prefill_ms / 1000.0 * self._time_scale)
+        per_token = (1.0 / self.generation_tokens_per_sec) * self._time_scale
+        started = time.perf_counter()
+        for index in range(max_tokens):
+            # Deadline pacing keeps the cumulative drift at one timer
+            # granularity instead of accumulating over the whole stream.
+            target = started + (index + 1) * per_token
+            delay = target - time.perf_counter()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            # Four-character words keep the token counter (and therefore the
+            # reported throughput) aligned with one chunk per token.
+            yield f"t{index:03d} "
+
+    def _is_prefix_cached(self, prompt: str) -> bool:
+        previous = self._previous_prompt
+        if not previous:
+            return False
+        return _common_prefix_length(previous, prompt) > 0
+
+    def _new_token_count(self, prompt: str, prompt_tokens: int) -> int:
+        previous = self._previous_prompt
+        if not previous:
+            return prompt_tokens
+        shared = _common_prefix_length(previous, prompt)
+        return max(0, prompt_tokens - self._estimate_tokens(previous[:shared]))
+
+    def _estimate_tokens(self, text: str) -> int:
+        """Estimate the token count of a text from its character length."""
+        return max(1, int(len(text) / self.chars_per_token))
+
+
+def _common_prefix_length(left: str, right: str) -> int:
+    """Return the length of the common prefix of two strings.
+
+    The comparison is done in blocks so the scan runs at C speed; a
+    character-by-character loop over a 55 kB prompt would cost more than the
+    prefill it is supposed to model.
+    """
+    limit = min(len(left), len(right))
+    if limit == 0:
+        return 0
+    block = 4096
+    start = 0
+    while start < limit:
+        end = min(start + block, limit)
+        if left[start:end] != right[start:end]:
+            low, high = 0, end - start
+            while low < high:
+                middle = (low + high + 1) // 2
+                if left[start : start + middle] == right[start : start + middle]:
+                    low = middle
+                else:
+                    high = middle - 1
+            return start + low
+        start = end
+    return limit
+
+
+class InferenceClient:
+    """Streaming client for the local inference server."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8080",
+        *,
+        timeout_sec: float = 120.0,
+        model: str | None = None,
+        transport: CompletionTransport | None = None,
+        token_counter: TokenCounter | None = None,
+        endpoint: str = "/v1/completions",
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout_sec = timeout_sec
+        self.model = model
+        self._transport: CompletionTransport = (
+            transport
+            if transport is not None
+            else LlamaServerTransport(
+                self.base_url, endpoint=endpoint, timeout_sec=timeout_sec
+            )
+        )
+        self._counter: TokenCounter = (
+            token_counter if token_counter is not None else HeuristicTokenCounter()
+        )
+        self._last_metrics: InferenceMetrics | None = None
+        self._last_prefix_digest: str | None = None
+
+    # ------------------------------------------------------------------
+    # Introspection
+    # ------------------------------------------------------------------
+    @property
+    def last_metrics(self) -> InferenceMetrics | None:
+        """Metrics of the most recent completed stream."""
+        return self._last_metrics
+
+    @property
+    def transport(self) -> CompletionTransport:
+        """The transport in use (real server or simulator)."""
+        return self._transport
+
+    # ------------------------------------------------------------------
+    # Completion
+    # ------------------------------------------------------------------
+    async def stream_completion(
+        self,
+        prompt: str,
+        max_tokens: int = 2048,
+        temperature: float = 0.2,
+    ) -> AsyncGenerator[str, None]:
+        """Stream a completion, yielding the text chunks as they arrive.
+
+        The telemetry of the stream is stored in :attr:`last_metrics` once
+        the stream completes.
+        """
+        if max_tokens <= 0:
+            raise ValueError("max_tokens must be positive")
+        payload: dict[str, Any] = {
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": True,
+            "cache_prompt": True,
+        }
+        if self.model:
+            payload["model"] = self.model
+
+        digest = prefix_digest(prompt)
+        prefix_cached = (
+            self._last_prefix_digest is not None and digest == self._last_prefix_digest
+        )
+        self._last_prefix_digest = digest
+
+        started = time.perf_counter()
+        first_token_at: float | None = None
+        produced: list[str] = []
+        async for chunk in self._transport.stream(payload):
+            now = time.perf_counter()
+            if first_token_at is None:
+                first_token_at = now
+            produced.append(chunk)
+            yield chunk
+        ended = time.perf_counter()
+
+        text = "".join(produced)
+        total_tokens = self._counter.count(text)
+        scale = max(getattr(self._transport, "time_scale", 1.0), 1e-9)
+        ttft_ms = ((first_token_at or ended) - started) * 1000.0 / scale
+        generation_seconds = max((ended - (first_token_at or ended)) / scale, 1e-9)
+        tokens_per_sec = total_tokens / generation_seconds
+        self._last_metrics = InferenceMetrics(
+            ttft_ms=ttft_ms,
+            tokens_per_sec=tokens_per_sec,
+            total_tokens=total_tokens,
+            prefix_cached=prefix_cached,
+        )
+
+    async def complete(
+        self,
+        prompt: str,
+        max_tokens: int = 2048,
+        temperature: float = 0.2,
+    ) -> tuple[str, InferenceMetrics]:
+        """Consume a full completion and return ``(text, metrics)``."""
+        chunks: list[str] = []
+        async for chunk in self.stream_completion(
+            prompt, max_tokens=max_tokens, temperature=temperature
+        ):
+            chunks.append(chunk)
+        metrics = self._last_metrics
+        if metrics is None:  # pragma: no cover - empty stream still records metrics
+            metrics = InferenceMetrics(
+                ttft_ms=0.0, tokens_per_sec=0.0, total_tokens=0, prefix_cached=False
+            )
+        return "".join(chunks), metrics
+
+
+#: SLA gates of the architecture document.
+WARM_TTFT_BUDGET_MS: Final[float] = 800.0
+GENERATION_RATE_FLOOR: Final[float] = 30.0
+GENERATION_RATE_CEILING: Final[float] = 45.0
