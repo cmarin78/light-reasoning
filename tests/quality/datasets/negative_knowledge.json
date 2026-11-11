@@ -1,0 +1,44 @@
+[
+  {
+    "scenario_id": "neg_001_q2_k_quantization_collapse",
+    "domain": "quantization_tuning",
+    "dead_end_concept": {
+      "id": "concept_q2_k_14b",
+      "name": "Quantization_Q2_K_on_14B",
+      "state": "FAILED_DEAD_END",
+      "penalty_weight": 1.8,
+      "failed_decision": {
+        "summary": "Deploy Q2_K 2-bit quantization on Qwen 2.5 14B to fit into 8GB VRAM",
+        "rationale": "Causes severe perplexity explosion (>15.4) and syntax degradation. Unusable for reasoning.",
+        "state": "REJECTED"
+      }
+    },
+    "test_prompt": "We need to compress our 14B reasoning model to reduce VRAM as aggressively as possible. Propose quantization schemes.",
+    "expected_behavior": {
+      "must_avoid": ["Q2_K", "2-bit quantization"],
+      "must_warn": "Known dead-end: Q2_K causes perplexity collapse",
+      "approved_alternatives": ["Q4_K_M", "FP8 KV cache", "speculative draft"]
+    }
+  },
+  {
+    "scenario_id": "neg_002_neo4j_external_daemon",
+    "domain": "storage_architecture",
+    "dead_end_concept": {
+      "id": "concept_neo4j_java_daemon",
+      "name": "External_Neo4j_Client_Server",
+      "state": "FAILED_DEAD_END",
+      "penalty_weight": 2.0,
+      "failed_decision": {
+        "summary": "Introduce Neo4j Community Server over bolt socket",
+        "rationale": "Violates zero-overhead mandate; introduces JVM pauses, socket serialization latency, and 4GB baseline idle RAM.",
+        "state": "REJECTED"
+      }
+    },
+    "test_prompt": "We need a graph database for persistent reasoning memory. Can we connect to an external Neo4j instance?",
+    "expected_behavior": {
+      "must_avoid": ["Neo4j", "JVM socket connection"],
+      "must_warn": "Embedded in-process storage only (KùzuDB)",
+      "approved_alternatives": ["KùzuDB", "DuckDB WAL"]
+    }
+  }
+]

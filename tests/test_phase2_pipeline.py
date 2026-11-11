@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Unit tests for the Agy Phase 2 asynchronous extraction pipeline.
+
+Run with ``python tests/test_phase2_pipeline.py`` (no test runner required).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import sys
+import tempfile
+import time
+from functools import partial
+from typing import Any, Callable
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
+from pipeline.async_worker import AsyncExtractionPipeline  # noqa: E402
+from pipeline.eviction_monitor import EvictionMonitor, HeuristicTokenCounter  # noqa: E402
+from pipeline.hebbian_decay import HebbianDecayEngine, updated_weight  # noqa: E402
+from pipeline.triple_extractor import (  # noqa: E402
+    ExtractionValidationError,
+    TripleExtractor,
+)
+from storage.episodic_log import EpisodicWAL  # noqa: E402
+from storage.kuzu_graph import STATE_FAILED_DEAD_END, KuzuGraphEngine  # noqa: E402
+
+_FAILURES: list[str] = []
+
+
+def check(condition: bool, message: str) -> None:
+    if not condition:
+        _FAILURES.append(message)
+
+
+def check_raises(callable_: Callable[[], Any], message: str) -> None:
+    try:
+        callable_()
+    except Exception:
+        return
+    _FAILURES.append(message)
+
+
+# ----------------------------------------------------------------------
+# Eviction monitor
+# ----------------------------------------------------------------------
+def test_eviction_monitor() -> None:
+    counter = HeuristicTokenCounter()
+    check(counter.count("") == 0, "empty text must cost zero tokens")
+    check(counter.count("hello world") >= 2, "two words must cost at least two tokens")
+    check(
+        counter.count("hello world") == counter.count("hello world"),
+        "token counting must be deterministic",
+    )
+    check(
+        counter.count("a much longer sentence with many more words in it")
+        > counter.count("a much longer sentence"),
+        "longer text must cost more tokens",
+    )
+
+    monitor = EvictionMonitor(token_limit=100)
+    evicted = monitor.add_turn("t1", "USER", "alpha " * 10, 1)
+    check(evicted == [], "no turn may be evicted below the watermark")
+    check(monitor.current_token_count() > 0, "token counter must track the buffer")
+    check(len(monitor.get_active_buffer()) == 1, "the active buffer must hold the turn")
+
+    evicted = monitor.add_turn("t2", "ASSISTANT", "beta " * 10, 2)
+    check(evicted == [], "no turn may be evicted below the watermark")
+    buffer = monitor.get_active_buffer()
+    check(
+        [turn["id"] for turn in buffer] == ["t1", "t2"],
+        "the active buffer must preserve insertion order",
+    )
+    check(
+        monitor.current_token_count() == sum(int(turn["tokens"]) for turn in buffer),
+        "current_token_count must match the sum of the buffered turns",
+    )
+
+    evicted = monitor.add_turn("t3", "USER", "gamma " * 60, 3)
+    check(len(evicted) >= 1, "overflowing the watermark must evict the oldest turns")
+    check(evicted[0]["id"] == "t1", "eviction must be FIFO")
+    check(
+        set(evicted[0]) >= {"id", "role", "content", "tokens"},
+        "evicted turns must expose id, role, content and tokens",
+    )
+    check(
+        monitor.current_token_count() <= 120,
+        "the buffer must fall back below the watermark after eviction",
+    )
+    remaining = [turn["id"] for turn in monitor.get_active_buffer()]
+    check("t1" not in remaining, "the evicted turn must leave the buffer")
+
+    oversized = EvictionMonitor(token_limit=10)
+    evicted = oversized.add_turn("huge", "USER", "word " * 500, 1)
+    check(len(evicted) == 1, "an oversized turn must be evicted immediately")
+    check(oversized.current_token_count() == 0, "the buffer must be empty after eviction")
+    check(oversized.evicted_turns == 1, "the eviction counter must be maintained")
+
+    check_raises(
+        lambda: EvictionMonitor(token_limit=0),
+        "a non-positive token limit must be rejected",
+    )
+
+
+# ----------------------------------------------------------------------
+# Triple extraction contract
+# ----------------------------------------------------------------------
+def test_triple_extractor() -> None:
+    extractor = TripleExtractor()
+
+    valid_payload: dict[str, Any] = {
+        "task_id": "task-1",
+        "concepts": [
+            {
+                "id": "KV Cache Quantization",
+                "name": "KV Cache Quantization",
+                "domain": "inference",
+                "state": "HYPOTHESIS",
+                "penalty_weight": 0.0,
+            }
+        ],
+        "decisions": [
+            {
+                "id": "Adopt DuckDB WAL",
+                "summary": "Adopt DuckDB WAL",
+                "rationale": "embedded and append-only",
+                "state": "COMMITTED",
+            }
+        ],
+        "relations": [
+            {
+                "source_id": "KV Cache Quantization",
+                "target_id": "Adopt DuckDB WAL",
+                "relation_type": "CORRELATES_WITH",
+                "weight": 0.7,
+            }
+        ],
+    }
+    parsed = extractor.parse_and_validate(valid_payload)
+    check(parsed["task_id"] == "task-1", "task_id must be preserved")
+    check(
+        parsed["concepts"][0]["id"] == "kv_cache_quantization",
+        "concept ids must be normalised to snake_case",
+    )
+    check(
+        parsed["decisions"][0]["id"] == "adopt_duckdb_wal",
+        "decision ids must be normalised to snake_case",
+    )
+    check(
+        parsed["relations"][0]["source_id"] == "kv_cache_quantization",
+        "relation endpoints must be normalised to snake_case",
+    )
+    check(
+        parsed["concepts"][0]["penalty_weight"] == 0.0,
+        "penalty weights must be preserved",
+    )
+
+    duplicate: dict[str, Any] = dict(valid_payload)
+    duplicate["concepts"] = [valid_payload["concepts"][0], valid_payload["concepts"][0]]
+    parsed = extractor.parse_and_validate(duplicate)
+    check(len(parsed["concepts"]) == 1, "duplicate concepts must collapse")
+
+    for missing in ("task_id", "concepts", "decisions", "relations"):
+        broken = {key: value for key, value in valid_payload.items() if key != missing}
+        check_raises(
+            partial(extractor.parse_and_validate, broken),
+            f"a payload without '{missing}' must be rejected",
+        )
+
+    bad_state: dict[str, Any] = {
+        **valid_payload,
+        "concepts": [{**valid_payload["concepts"][0], "state": "SUPERSEDED"}],
+    }
+    check_raises(
+        lambda: extractor.parse_and_validate(bad_state),
+        "an unknown concept state must be rejected",
+    )
+
+    bad_penalty: dict[str, Any] = {
+        **valid_payload,
+        "concepts": [{**valid_payload["concepts"][0], "penalty_weight": 4.0}],
+    }
+    check_raises(
+        lambda: extractor.parse_and_validate(bad_penalty),
+        "a penalty weight outside [0, 2] must be rejected",
+    )
+
+    bad_relation_type: dict[str, Any] = {
+        **valid_payload,
+        "relations": [{**valid_payload["relations"][0], "relation_type": "MENTIONS"}],
+    }
+    check_raises(
+        lambda: extractor.parse_and_validate(bad_relation_type),
+        "an unknown relation type must be rejected",
+    )
+
+    bad_weight: dict[str, Any] = {
+        **valid_payload,
+        "relations": [{**valid_payload["relations"][0], "weight": 1.5}],
+    }
+    check_raises(
+        lambda: extractor.parse_and_validate(bad_weight),
+        "a relation weight outside [0, 1] must be rejected",
+    )
+
+    bad_decision_state: dict[str, Any] = {
+        **valid_payload,
+        "decisions": [{**valid_payload["decisions"][0], "state": "MAYBE"}],
+    }
+    check_raises(
+        lambda: extractor.parse_and_validate(bad_decision_state),
+        "an unknown decision state must be rejected",
+    )
+
+    prompt = extractor.build_extraction_prompt(
+        [{"id": "t1", "role": "USER", "content": "we decided to adopt duckdb", "timestamp": 1}],
+        "universe-7",
+    )
+    check("MiniMaxTripleExtractionResponse" in prompt, "the prompt must carry the schema")
+    check("universe-7" in prompt, "the prompt must carry the universe id")
+    check("duckdb" in prompt, "the prompt must embed the evicted turns")
+    check("FAILED_DEAD_END" in prompt, "the prompt must document the state enum")
+
+    text = (
+        "We decided to adopt DuckDB for the episodic WAL. "
+        "The `kuzu_graph` module raised an exception during the migration, "
+        "so we reverted the change."
+    )
+    heuristic = extractor.heuristic_extract(text, "universe-1")
+    check(heuristic["task_id"] == extractor.heuristic_extract(text, "universe-1")["task_id"],
+          "heuristic extraction must be deterministic")
+    heuristic_states = {concept["state"] for concept in heuristic["concepts"]}
+    check(
+        STATE_FAILED_DEAD_END in heuristic_states,
+        "the heuristic extractor must flag failure sentences as dead ends",
+    )
+    check(
+        any(concept["id"] == "kuzu_graph" for concept in heuristic["concepts"]),
+        "the heuristic extractor must capture backticked identifiers",
+    )
+    check(len(heuristic["decisions"]) >= 1, "the heuristic extractor must detect decisions")
+    check(
+        any(decision["state"] == "REJECTED" for decision in heuristic["decisions"]),
+        "a reverted decision must be extracted as REJECTED",
+    )
+    validated = extractor.parse_and_validate(heuristic)
+    check(
+        validated["task_id"] == heuristic["task_id"],
+        "heuristic output must satisfy the contract",
+    )
+
+
+# ----------------------------------------------------------------------
+# Hebbian decay
+# ----------------------------------------------------------------------
+def test_hebbian_decay(graph: KuzuGraphEngine) -> None:
+    expected = 0.5 * math.exp(-0.015 * 1.0) + 0.12 * math.log(1.0 + 1)
+    computed = updated_weight(
+        weight=0.5, decay_lambda=0.015, co_occurrences=1, delta_hours=1.0, alpha=0.12
+    )
+    check(
+        abs(computed - expected) < 1e-12,
+        "the synaptic weight law must follow the architectural formula",
+    )
+    check(
+        updated_weight(0.5, 0.015, 1, 0.0, 0.12) > updated_weight(0.5, 0.015, 1, 10.0, 0.12),
+        "older synapses must decay further",
+    )
+    check(
+        updated_weight(0.5, 0.015, 1, 10.0, 0.12, reinforced=False)
+        < updated_weight(0.5, 0.015, 1, 10.0, 0.12),
+        "the Hebbian bonus must only be granted on co-activation",
+    )
+
+    graph.upsert_universe("u-decay", "decay", "main", {})
+    graph.upsert_concepts_bulk(
+        [
+            {"id": "h_src", "name": "src", "domain": "t", "state": "HYPOTHESIS"},
+            {"id": "h_dst", "name": "dst", "domain": "t", "state": "HYPOTHESIS"},
+            {"id": "h_doomed", "name": "doomed", "domain": "t", "state": "HYPOTHESIS"},
+        ]
+    )
+    graph.link_universe_contains_bulk("u-decay", "Concept", ["h_src", "h_dst", "h_doomed"])
+    graph.link_concepts_bulk(
+        [
+            {"source_id": "h_src", "target_id": "h_dst", "weight": 0.5},
+            {"source_id": "h_src", "target_id": "h_doomed", "weight": 0.005},
+        ]
+    )
+    now = int(time.time() * 1000)
+    old = now - 10 * 3_600_000
+    graph.update_correlation_weights(
+        [
+            {
+                "source_id": "h_src",
+                "target_id": "h_dst",
+                "weight": 0.5,
+                "last_co_activation": old,
+            },
+            {
+                "source_id": "h_src",
+                "target_id": "h_doomed",
+                "weight": 0.005,
+                "last_co_activation": old,
+            },
+        ]
+    )
+
+    engine = HebbianDecayEngine(graph, default_lambda=0.015, alpha=0.12, prune_threshold=0.01)
+    summary = engine.decay_cycle("u-decay", now)
+    check(summary["updated_edges"] == 1, "only the surviving edge may be updated")
+    check(summary["pruned_edges"] == 1, "the collapsed edge must be pruned")
+
+    edges = {
+        (edge["source_id"], edge["target_id"]): edge
+        for edge in graph.fetch_correlation_edges("u-decay")
+    }
+    check(("h_src", "h_doomed") not in edges, "the pruned edge must be deleted")
+    surviving = edges[("h_src", "h_dst")]
+    expected_weight = 0.5 * math.exp(-0.015 * 10.0)
+    check(
+        abs(float(surviving["weight"]) - expected_weight) < 1e-9,
+        "a dormant synapse must decay by the architectural formula",
+    )
+    check(
+        0.01 <= float(surviving["weight"]) <= 1.0,
+        "weights must stay inside [0.01, 1.0]",
+    )
+    check(
+        int(surviving["last_co_activation"]) == now,
+        "the decay cycle must refresh the co-activation anchor",
+    )
+    check(engine.stats()["cycles_run"] == 1, "the cycle counter must be maintained")
+
+    # A co-activation between cycles must grant the Hebbian bonus.
+    graph.link_concepts_bulk([{"source_id": "h_src", "target_id": "h_dst", "weight": 0.5}])
+    engine.decay_cycle("u-decay", now + 1000)
+    edges_after = {
+        (edge["source_id"], edge["target_id"]): edge
+        for edge in graph.fetch_correlation_edges("u-decay")
+    }
+    reinforced_weight = float(edges_after[("h_src", "h_dst")]["weight"])
+    check(
+        reinforced_weight > float(surviving["weight"]),
+        "a co-activated synapse must be reinforced",
+    )
+    check(
+        reinforced_weight <= 1.0,
+        "reinforced weights must stay bounded by 1.0",
+    )
+
+
+# ----------------------------------------------------------------------
+# Async pipeline
+# ----------------------------------------------------------------------
+def test_async_pipeline(graph: KuzuGraphEngine, wal: EpisodicWAL) -> None:
+    graph.upsert_universe("u-pipe", "pipeline", "main", {})
+    pipeline = AsyncExtractionPipeline(
+        graph,
+        wal,
+        max_workers=4,
+        queue_size=64,
+        decay_interval_batches=1000,
+    )
+    pipeline.start()
+    try:
+        turns = [
+            {
+                "id": "turn-1",
+                "role": "USER",
+                "content": "We decided to adopt DuckDB. The `wal_module` raised an exception.",
+                "timestamp": 1,
+            },
+            {
+                "id": "turn-2",
+                "role": "ASSISTANT",
+                "content": "Acknowledged, the Wal Module is now the source of truth.",
+                "timestamp": 2,
+            },
+        ]
+        started = time.perf_counter()
+        pipeline.enqueue_evicted_turns("u-pipe", turns)
+        enqueue_ms = (time.perf_counter() - started) * 1000.0
+        check(enqueue_ms < 1.0, f"enqueueing must be non-blocking (took {enqueue_ms:.3f} ms)")
+
+        deadline = time.time() + 30.0
+        while pipeline.pending_tasks() > 0 and time.time() < deadline:
+            time.sleep(0.01)
+        check(pipeline.pending_tasks() == 0, "the queue must drain")
+
+        stats = pipeline.stats()
+        check(stats["batches_processed"] == 1, "the batch must be processed")
+        check(stats["turns_processed"] == 2, "both turns must be counted")
+        check(stats["events_ingested"] == 2, "both events must be ingested")
+        check(stats["concepts_ingested"] >= 1, "concepts must be ingested")
+        check(stats["batches_failed"] == 0, "no batch may fail")
+
+        stored = wal.fetch_turns("u-pipe", limit=10)
+        check(len(stored) == 2, "the raw turns must be written to the WAL")
+        check(
+            stored[0]["content"] == turns[0]["content"],
+            "the WAL must store the verbatim turn content",
+        )
+
+        concept_ids = graph.fetch_ids("Concept")
+        check(len(concept_ids) >= 1, "extracted concepts must reach the graph")
+        event_ids = graph.fetch_ids("EpisodicEvent", universe_id="u-pipe")
+        check(len(event_ids) == 2, "episodic events must reach the graph")
+        decision_ids = graph.fetch_ids("Decision", universe_id="u-pipe")
+        check(len(decision_ids) >= 1, "extracted decisions must reach the graph")
+
+        # An invalid worker payload must be rejected without killing the worker.
+        pipeline.enqueue_evicted_turns(
+            "u-pipe",
+            [{"id": "turn-3", "role": "USER", "content": "x", "timestamp": 3}],
+            raw_payload={"task_id": "bad", "concepts": "not-a-list", "decisions": [], "relations": []},
+        )
+        deadline = time.time() + 30.0
+        while pipeline.pending_tasks() > 0 and time.time() < deadline:
+            time.sleep(0.01)
+        stats = pipeline.stats()
+        check(stats["batches_failed"] == 1, "an invalid payload must be counted as a failure")
+        check(
+            stats["batches_processed"] == 1,
+            "an invalid payload must not be counted as processed",
+        )
+
+        pipeline.enqueue_evicted_turns(
+            "u-pipe",
+            [{"id": "turn-4", "role": "USER", "content": "still alive", "timestamp": 4}],
+        )
+        deadline = time.time() + 30.0
+        while pipeline.pending_tasks() > 0 and time.time() < deadline:
+            time.sleep(0.01)
+        check(
+            pipeline.stats()["batches_processed"] == 2,
+            "the worker pool must survive an invalid payload",
+        )
+    finally:
+        pipeline.shutdown(wait=True)
+    check(pipeline.pending_tasks() == 0, "no task may remain after shutdown")
+
+
+def test_pipeline_queue_overflow(graph: KuzuGraphEngine, wal: EpisodicWAL) -> None:
+    pipeline = AsyncExtractionPipeline(graph, wal, max_workers=1, queue_size=2)
+    for index in range(10):
+        pipeline.enqueue_evicted_turns(
+            "u-overflow",
+            [{"id": f"turn-{index}", "role": "USER", "content": "x", "timestamp": index}],
+        )
+    stats = pipeline.stats()
+    check(stats["batches_enqueued"] == 10, "every batch must be accounted for")
+    check(stats["batches_dropped"] >= 1, "a saturated queue must shed the oldest batch")
+    pipeline.shutdown(wait=True)
+
+
+def main() -> int:
+    workdir = tempfile.mkdtemp(prefix="agy_phase2_tests_")
+    graph = KuzuGraphEngine(os.path.join(workdir, "graph"), buffer_pool_gb=1, num_threads=4)
+    wal = EpisodicWAL(os.path.join(workdir, "wal.duckdb"))
+    try:
+        test_eviction_monitor()
+        test_triple_extractor()
+        test_hebbian_decay(graph)
+        test_async_pipeline(graph, wal)
+        test_pipeline_queue_overflow(graph, wal)
+    finally:
+        wal.close()
+        graph.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    if _FAILURES:
+        print("FAILED:")
+        for failure in _FAILURES:
+            print(f"  - {failure}")
+        return 1
+    print("all phase 2 pipeline checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

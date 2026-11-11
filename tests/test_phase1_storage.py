@@ -88,6 +88,8 @@ def test_node_upserts(graph: KuzuGraphEngine) -> None:
 
 
 def test_relation_upserts(graph: KuzuGraphEngine) -> None:
+    graph.upsert_universe("u1", "univ-1", "main", {})
+    graph.upsert_decision("d1", "u1", "first", "why", "COMMITTED", 0.9)
     graph.upsert_concept("c2", "second", "core", STATE_HYPOTHESIS)
     graph.upsert_decision("d2", "u1", "activate", "why", "PROPOSED", 0.5)
     graph.link_universe_contains("u1", "Concept", "c2")

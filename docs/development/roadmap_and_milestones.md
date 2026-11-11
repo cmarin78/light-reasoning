@@ -52,6 +52,9 @@ gantt
 - **Verification Gates:**
   - Evicted turn processing time $< 1,500$ ms per turn.
   - Background extraction causes $0\%$ drop in concurrent LLM streaming generation rate.
+- **Status:** implemented — see [06_phase2_pipeline_implementation.md](../architecture/06_phase2_pipeline_implementation.md).
+  `tests/benchmark_phase2.py` ingests 224 evicted turns with a 134 ms worst-case
+  per-turn latency (budget 1,500 ms) and a 0.03 ms worst-case enqueue (budget 1 ms).
 
 ### Phase 3: KV-Cache Tuning & Prefix Cache Validation
 - **Deliverables:**

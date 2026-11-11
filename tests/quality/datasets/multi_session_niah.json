@@ -1,0 +1,42 @@
+[
+  {
+    "test_id": "niah_001_kernel_page_alignment",
+    "description": "Multi-hop indirect association across 3 distinct universe sessions with distractor turns.",
+    "seed_fact": {
+      "universe_id": "univ_001_initial_hardware_setup",
+      "concept": "component_dma_buffer",
+      "statement": "Component DMA buffer requires strict 4096-byte page alignment for direct memory access."
+    },
+    "intermediate_hop": {
+      "universe_id": "univ_008_driver_binding",
+      "concept": "pci_express_endpoint",
+      "statement": "PCI Express Endpoint derives directly from component_dma_buffer constraints."
+    },
+    "target_query": {
+      "universe_id": "univ_023_latency_tuning",
+      "query": "What is the physical memory page alignment requirement for the PCI Express Endpoint?",
+      "expected_concepts": ["component_dma_buffer", "pci_express_endpoint"],
+      "expected_fact": "4096-byte page alignment"
+    }
+  },
+  {
+    "test_id": "niah_002_kuzu_unwind_segfault",
+    "description": "Cross-session transfer of engine bug mitigation from Phase 1 to Phase 2.",
+    "seed_fact": {
+      "universe_id": "univ_002_storage_substrate",
+      "concept": "kuzu_unwind_merge_rel_table",
+      "statement": "KùzuDB 0.11.3 segfaults when UNWIND is combined with MERGE + ON CREATE/MATCH on rel tables."
+    },
+    "intermediate_hop": {
+      "universe_id": "univ_004_bulk_staging",
+      "concept": "copy_csv_bulk_loader",
+      "statement": "Staging edges in temporary CSV and loading via COPY avoids per-row UNWIND scans."
+    },
+    "target_query": {
+      "universe_id": "univ_015_hebbian_decay_daemon",
+      "query": "How should high-volume rel edge updates be applied without triggering engine crash in KùzuDB?",
+      "expected_concepts": ["kuzu_unwind_merge_rel_table", "copy_csv_bulk_loader"],
+      "expected_fact": "COPY CSV staging or join-based updates instead of UNWIND MERGE"
+    }
+  }
+]

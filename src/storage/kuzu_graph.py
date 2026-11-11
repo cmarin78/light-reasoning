@@ -13,14 +13,16 @@ reads use the columnar scanner for the two-hop spreading activation walk.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
 import math
 import os
 import tempfile
+import threading
 import time
 from collections import Counter
-from typing import Any, Final, Mapping, Sequence
+from typing import Any, Final, Iterator, Mapping, Sequence
 
 import kuzu
 
@@ -49,6 +51,20 @@ BASE_ACTIVATION_SCORE: Final[float] = 0.5
 
 NODE_TABLES: Final[tuple[str, ...]] = ("Universe", "Concept", "EpisodicEvent", "Decision")
 REL_TABLES: Final[tuple[str, ...]] = ("CONTAINS", "ACTIVATES", "CORRELATES_WITH", "RESULTED_IN")
+
+#: Internal scratch tables used by the bulk write paths. They are created once
+#: and reused: KùzuDB's DDL takes a catalog lock, so creating and dropping a
+#: staging table per batch would serialise the background workers.
+_STAGE_TABLES: Final[dict[str, str]] = {
+    "__agy_stage_weight": (
+        "id STRING, src STRING, tgt STRING, weight DOUBLE, "
+        "decay_lambda DOUBLE, last_co_activation INT64, PRIMARY KEY (id)"
+    ),
+    "__agy_stage_prune": "id STRING, src STRING, tgt STRING, PRIMARY KEY (id)",
+    "__agy_stage_contains": (
+        "id STRING, universe_id STRING, node_id STRING, PRIMARY KEY (id)"
+    ),
+}
 
 #: Exact DDL from ``docs/architecture/01_memory_and_graph_topology.md`` (section 2.1).
 SCHEMA_DDL: Final[tuple[str, ...]] = (
@@ -140,8 +156,14 @@ SCHEMA_DDL: Final[tuple[str, ...]] = (
 class KuzuGraphEngine:
     """Embedded KùzuDB graph engine with buffered, batched write paths.
 
-    The engine is intentionally synchronous and single-connection: KùzuDB runs
-    inside the host process, so the only cost of a query is the query itself.
+    The engine runs entirely inside the host process, so the only cost of a
+    query is the query itself.
+
+    Threading model: KùzuDB allows a single write transaction at a time, so
+    writes are funnelled through one connection guarded by a re-entrant lock,
+    while reads run on per-thread connections. That keeps the synchronous
+    spreading-activation path (Phase 1) unblocked while the background
+    ingestion workers (Phase 2) commit concurrently.
     """
 
     def __init__(
@@ -161,6 +183,10 @@ class KuzuGraphEngine:
 
         buffer_pool_size = buffer_pool_gb * _BYTES_PER_GB
         self._db = self._create_database(db_path, buffer_pool_size, num_threads)
+        self._write_lock = threading.RLock()
+        self._connection_lock = threading.Lock()
+        self._read_connections: list[Any] = []
+        self._local = threading.local()
         self._conn = kuzu.Connection(self._db)
         self._initialize_schema()
 
@@ -200,15 +226,24 @@ class KuzuGraphEngine:
     def _initialize_schema(self) -> None:
         for ddl in SCHEMA_DDL:
             self._conn.execute(ddl)
+        for table, columns in _STAGE_TABLES.items():
+            self._conn.execute(
+                f"CREATE NODE TABLE IF NOT EXISTS {table} ({columns})"
+            )
 
     # ------------------------------------------------------------------
     # Low level helpers
     # ------------------------------------------------------------------
     def _execute(self, query: str, params: Mapping[str, Any] | None = None) -> None:
-        self._conn.execute(query, dict(params) if params is not None else {})
+        """Execute a write statement under the engine write lock."""
+        with self._write_lock:
+            self._conn.execute(query, dict(params) if params is not None else {})
 
     def _fetch(self, query: str, params: Mapping[str, Any] | None = None) -> list[tuple[Any, ...]]:
-        result = self._conn.execute(query, dict(params) if params is not None else {})
+        """Execute a read statement on the calling thread's read connection."""
+        result = self._read_connection().execute(
+            query, dict(params) if params is not None else {}
+        )
         if isinstance(result, list):
             result = result[-1]
         rows: list[tuple[Any, ...]] = []
@@ -216,9 +251,38 @@ class KuzuGraphEngine:
             rows.append(tuple(result.get_next()))
         return rows
 
+    def _read_connection(self) -> Any:
+        """Return (and lazily create) the calling thread's read connection."""
+        connection = getattr(self._local, "connection", None)
+        if connection is None:
+            connection = kuzu.Connection(self._db)
+            self._local.connection = connection
+            with self._connection_lock:
+                self._read_connections.append(connection)
+        return connection
+
     @staticmethod
     def _now_ms() -> int:
         return int(time.time() * 1000)
+
+    @contextlib.contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """Run a block inside a single write transaction.
+
+        The engine write lock is held for the whole transaction so that a
+        concurrent writer cannot interleave statements into it.
+        """
+        with self._write_lock:
+            self._conn.execute("BEGIN TRANSACTION")
+            try:
+                yield
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except Exception:  # pragma: no cover - transaction already aborted
+                    pass
+                raise
+            self._conn.execute("COMMIT")
 
     # ------------------------------------------------------------------
     # Node upserts
@@ -494,27 +558,22 @@ class KuzuGraphEngine:
     # ------------------------------------------------------------------
     # Batched write paths
     # ------------------------------------------------------------------
-    def upsert_concepts_bulk(self, rows: Sequence[Mapping[str, Any]]) -> int:
+    def upsert_concepts_bulk(
+        self,
+        rows: Sequence[Mapping[str, Any] | Sequence[Any]],
+    ) -> int:
         """Upsert many concepts in a single transaction (``UNWIND`` + ``MERGE``).
 
-        Each row accepts ``id``/``concept_id``, ``name``, ``domain``, ``state``
-        and ``penalty_weight``. Returns the number of rows processed.
+        Rows are either mappings with the keys ``id``/``concept_id``, ``name``,
+        ``domain``, ``state`` and ``penalty_weight``, or positional tuples
+        ``(id, name, domain, state, penalty_weight)``. Returns the number of
+        rows processed.
         """
         if not rows:
             return 0
-        payload = [
-            {
-                "id": str(row.get("id", row.get("concept_id", ""))),
-                "name": str(row.get("name", "")),
-                "domain": str(row.get("domain", "")),
-                "state": str(row.get("state", STATE_HYPOTHESIS)),
-                "penalty_weight": float(row.get("penalty_weight", 0.0)),
-            }
-            for row in rows
-        ]
+        payload = [self._concept_row(row) for row in rows]
         timestamp = self._now_ms()
-        self._execute("BEGIN TRANSACTION")
-        try:
+        with self._transaction():
             self._execute(
                 """
                 UNWIND $rows AS row
@@ -540,18 +599,72 @@ class KuzuGraphEngine:
                     "activation_score": BASE_ACTIVATION_SCORE,
                 },
             )
-        except Exception:
-            self._execute("ROLLBACK")
-            raise
-        self._execute("COMMIT")
         return len(payload)
 
-    def link_concepts_bulk(self, rows: Sequence[Mapping[str, Any]]) -> int:
+    @staticmethod
+    def _concept_row(row: Mapping[str, Any] | Sequence[Any]) -> dict[str, Any]:
+        """Normalise a concept row given as a mapping or a positional tuple."""
+        if isinstance(row, Mapping):
+            return {
+                "id": str(row.get("id", row.get("concept_id", ""))),
+                "name": str(row.get("name", "")),
+                "domain": str(row.get("domain", "")),
+                "state": str(row.get("state", STATE_HYPOTHESIS)),
+                "penalty_weight": float(row.get("penalty_weight", 0.0)),
+            }
+        values = list(row)
+        if len(values) < 4:
+            raise ValueError(
+                "concept tuples must be (id, name, domain, state[, penalty_weight])"
+            )
+        return {
+            "id": str(values[0]),
+            "name": str(values[1]),
+            "domain": str(values[2]),
+            "state": str(values[3]),
+            "penalty_weight": float(values[4]) if len(values) > 4 else 0.0,
+        }
+
+    @staticmethod
+    def _edge_row(row: Mapping[str, Any] | Sequence[Any]) -> dict[str, Any]:
+        """Normalise an edge row given as a mapping or a positional tuple."""
+        if isinstance(row, Mapping):
+            return {
+                "source_id": str(row.get("source_id", row.get("source", ""))),
+                "target_id": str(row.get("target_id", row.get("target", ""))),
+                "weight": float(row.get("weight", 0.5)),
+                "decay_lambda": float(row.get("decay_lambda", 0.015)),
+                "last_co_activation": int(row.get("last_co_activation", 0)),
+            }
+        values = list(row)
+        if len(values) < 4:
+            raise ValueError(
+                "edge tuples must be (source_id, target_id, weight, decay_lambda[, timestamp])"
+            )
+        timestamp = int(values[4]) if len(values) > 4 else 0
+        if 0 < timestamp < 100_000_000_000:
+            # Seconds-precision timestamps are normalised to milliseconds.
+            timestamp *= 1000
+        return {
+            "source_id": str(values[0]),
+            "target_id": str(values[1]),
+            "weight": float(values[2]),
+            "decay_lambda": float(values[3]),
+            "last_co_activation": timestamp,
+        }
+
+    def link_concepts_bulk(
+        self,
+        rows: Sequence[Mapping[str, Any] | Sequence[Any]],
+    ) -> int:
         """Reinforce many ``CORRELATES_WITH`` edges in bulk.
 
-        Each row accepts ``source_id``/``source``, ``target_id``/``target``,
-        ``weight`` and ``decay_lambda``. Duplicate ``(source, target)`` pairs
-        inside one call are collapsed into a single edge.
+        Rows are either mappings with the keys ``source_id``/``source``,
+        ``target_id``/``target``, ``weight``, ``decay_lambda`` and an optional
+        ``last_co_activation``, or positional tuples
+        ``(source_id, target_id, weight, decay_lambda[, timestamp])``. Duplicate
+        ``(source, target)`` pairs inside one call are collapsed into a single
+        edge.
 
         Edges that do not exist yet are materialised with KùzuDB's bulk loader
         (``COPY``), which resolves the endpoint primary keys in one pass; edges
@@ -561,11 +674,12 @@ class KuzuGraphEngine:
         """
         if not rows:
             return 0
-        pairs: list[tuple[str, str, float, float]] = []
+        pairs: list[tuple[str, str, float, float, int]] = []
         seen: set[tuple[str, str]] = set()
         for row in rows:
-            source = str(row.get("source_id", row.get("source", "")))
-            target = str(row.get("target_id", row.get("target", "")))
+            normalised = self._edge_row(row)
+            source = normalised["source_id"]
+            target = normalised["target_id"]
             if not source or not target:
                 raise ValueError("edge rows require both a source and a target id")
             key = (source, target)
@@ -576,15 +690,19 @@ class KuzuGraphEngine:
                 (
                     source,
                     target,
-                    float(row.get("weight", 0.5)),
-                    float(row.get("decay_lambda", 0.015)),
+                    normalised["weight"],
+                    normalised["decay_lambda"],
+                    normalised["last_co_activation"],
                 )
             )
         if not pairs:
             return 0
 
         timestamp = self._now_ms()
-        concept_ids = sorted({source for source, _, _, _ in pairs} | {target for _, target, _, _ in pairs})
+        concept_ids = sorted(
+            {source for source, _, _, _, _ in pairs}
+            | {target for _, target, _, _, _ in pairs}
+        )
         self._assert_concepts_exist(concept_ids)
 
         existing = {
@@ -596,8 +714,8 @@ class KuzuGraphEngine:
                 RETURN s.id, t.id
                 """,
                 {
-                    "sources": sorted({source for source, _, _, _ in pairs}),
-                    "targets": sorted({target for _, target, _, _ in pairs}),
+                    "sources": sorted({source for source, _, _, _, _ in pairs}),
+                    "targets": sorted({target for _, target, _, _, _ in pairs}),
                 },
             )
         }
@@ -608,39 +726,277 @@ class KuzuGraphEngine:
         if created:
             self._copy_edges(created, timestamp)
         if reinforced:
-            self._execute("BEGIN TRANSACTION")
-            try:
+            staged: list[dict[str, Any]] = [
+                {
+                    "id": str(index),
+                    "src": source,
+                    "tgt": target,
+                    "decay_lambda": decay_lambda,
+                    "last_co_activation": last_co_activation or timestamp,
+                }
+                for index, (source, target, _, decay_lambda, last_co_activation)
+                in enumerate(reinforced)
+            ]
+            with self._transaction():
+                self._stage_weight_rows(
+                    [
+                        (
+                            row["src"],
+                            row["tgt"],
+                            0.0,
+                            row["decay_lambda"],
+                            row["last_co_activation"],
+                        )
+                        for row in staged
+                    ]
+                )
                 self._execute(
                     """
-                    UNWIND $rows AS row
-                    MATCH (s:Concept {id: row.source_id})-[r:CORRELATES_WITH]->(t:Concept {id: row.target_id})
+                    MATCH (p:__agy_stage_weight), (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
+                    WHERE p.src = s.id AND p.tgt = t.id
                     SET r.weight = CASE WHEN (r.weight + $reinforcement) > 1.0
                                         THEN 1.0 ELSE (r.weight + $reinforcement) END,
-                        r.decay_lambda = row.decay_lambda,
+                        r.decay_lambda = p.decay_lambda,
                         r.last_co_activation = $timestamp,
                         r.co_occurrences = r.co_occurrences + 1
                     """,
-                    {
-                        "rows": [
-                            {
-                                "source_id": source,
-                                "target_id": target,
-                                "decay_lambda": decay_lambda,
-                            }
-                            for source, target, _, decay_lambda in reinforced
-                        ],
-                        "reinforcement": 0.1,
-                        "timestamp": timestamp,
-                    },
+                    {"reinforcement": 0.1, "timestamp": timestamp},
                 )
-            except Exception:
-                self._execute("ROLLBACK")
-                raise
-            self._execute("COMMIT")
         return len(pairs)
 
+    def upsert_episodic_events_bulk(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """Upsert many ``EpisodicEvent`` nodes in a single transaction.
+
+        Each row accepts ``id``, ``universe_id``, ``turn_index``, ``role``,
+        ``content_hash`` and ``raw_ref``.
+        """
+        if not rows:
+            return 0
+        payload = [
+            {
+                "id": str(row.get("id", "")),
+                "universe_id": str(row.get("universe_id", "")),
+                "turn_index": int(row.get("turn_index", 0)),
+                "role": str(row.get("role", "")),
+                "content_hash": str(row.get("content_hash", "")),
+                "raw_ref": str(row.get("raw_ref", "")),
+            }
+            for row in rows
+        ]
+        timestamp = self._now_ms()
+        with self._transaction():
+            self._execute(
+                """
+                UNWIND $rows AS row
+                MERGE (e:EpisodicEvent {id: row.id})
+                ON CREATE SET
+                    e.universe_id = row.universe_id,
+                    e.turn_index = row.turn_index,
+                    e.role = row.role,
+                    e.content_hash = row.content_hash,
+                    e.raw_storage_ref = row.raw_ref,
+                    e.timestamp = $timestamp
+                ON MATCH SET
+                    e.universe_id = row.universe_id,
+                    e.turn_index = row.turn_index,
+                    e.role = row.role,
+                    e.content_hash = row.content_hash,
+                    e.raw_storage_ref = row.raw_ref,
+                    e.timestamp = $timestamp
+                """,
+                {"rows": payload, "timestamp": timestamp},
+            )
+        return len(payload)
+
+    def link_universe_contains_bulk(
+        self,
+        universe_id: str,
+        node_table: str,
+        node_ids: Sequence[str],
+    ) -> int:
+        """Attach many nodes of ``node_table`` to a universe via ``CONTAINS``."""
+        if node_table not in ("Concept", "EpisodicEvent", "Decision"):
+            raise ValueError(f"unsupported node table for CONTAINS: {node_table}")
+        unique_ids = list(dict.fromkeys(node_ids))
+        if not unique_ids:
+            return 0
+        rows = [
+            {"universe_id": universe_id, "node_id": node_id} for node_id in unique_ids
+        ]
+        timestamp = self._now_ms()
+        with self._transaction():
+            self._execute(
+                f"""
+                UNWIND $rows AS row
+                MATCH (u:Universe {{id: row.universe_id}}), (n:{node_table} {{id: row.node_id}})
+                MERGE (u)-[r:CONTAINS]->(n)
+                ON CREATE SET r.created_at = $timestamp
+                """,
+                {"rows": rows, "timestamp": timestamp},
+            )
+        return len(rows)
+
+    # ------------------------------------------------------------------
+    # Edge maintenance (Phase 2: Hebbian decay & compaction)
+    # ------------------------------------------------------------------
+    def fetch_correlation_edges(
+        self,
+        universe_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the ``CORRELATES_WITH`` edges, optionally scoped to a universe.
+
+        Each entry carries ``source_id``, ``target_id``, ``weight``,
+        ``decay_lambda``, ``last_co_activation`` and ``co_occurrences``.
+        """
+        if universe_id is None:
+            rows = self._fetch(
+                """
+                MATCH (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
+                RETURN s.id, t.id, r.weight, r.decay_lambda,
+                       r.last_co_activation, r.co_occurrences
+                """
+            )
+        else:
+            rows = self._fetch(
+                """
+                MATCH (u:Universe {id: $universe_id})-[c:CONTAINS]->(s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
+                RETURN s.id, t.id, r.weight, r.decay_lambda,
+                       r.last_co_activation, r.co_occurrences
+                """,
+                {"universe_id": universe_id},
+            )
+        return [
+            {
+                "source_id": str(row[0]),
+                "target_id": str(row[1]),
+                "weight": float(row[2]) if row[2] is not None else 0.0,
+                "decay_lambda": float(row[3]) if row[3] is not None else 0.015,
+                "last_co_activation": int(row[4]) if row[4] is not None else 0,
+                "co_occurrences": int(row[5]) if row[5] is not None else 0,
+            }
+            for row in rows
+        ]
+
+    def update_correlation_weights(
+        self,
+        updates: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """Set new synaptic weights on existing ``CORRELATES_WITH`` edges.
+
+        Each update carries ``source_id``, ``target_id``, ``weight`` and an
+        optional ``last_co_activation`` timestamp. The updates are staged and
+        applied through a single hash join: KùzuDB's ``UNWIND`` + ``SET``
+        combination only writes the last row of the list, while the join
+        formulation writes every row.
+        """
+        if not updates:
+            return 0
+        rows = [
+            (
+                str(update["source_id"]),
+                str(update["target_id"]),
+                float(update["weight"]),
+                float(update.get("decay_lambda", 0.015)),
+                int(update.get("last_co_activation", 0)),
+            )
+            for update in updates
+        ]
+        with self._transaction():
+            self._stage_weight_rows(rows)
+            self._execute(
+                """
+                MATCH (p:__agy_stage_weight), (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
+                WHERE p.src = s.id AND p.tgt = t.id
+                SET r.weight = p.weight,
+                    r.last_co_activation = p.last_co_activation
+                """
+            )
+        return len(rows)
+
+    def delete_correlation_edges(self, pairs: Sequence[tuple[str, str]]) -> int:
+        """Delete the given ``(source_id, target_id)`` correlation edges."""
+        if not pairs:
+            return 0
+        rows = [
+            [str(index), source, target] for index, (source, target) in enumerate(pairs)
+        ]
+        with self._transaction():
+            self._stage("__agy_stage_prune", ("id", "src", "tgt"), rows)
+            self._execute(
+                """
+                MATCH (p:__agy_stage_prune), (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
+                WHERE p.src = s.id AND p.tgt = t.id
+                DELETE r
+                """
+            )
+        return len(rows)
+
+    def _stage(
+        self,
+        table: str,
+        columns: Sequence[str],
+        rows: Sequence[Sequence[Any]],
+    ) -> None:
+        """Replace the content of a scratch table with ``rows``."""
+        self._execute(f"MATCH (p:{table}) DELETE p")
+        if rows:
+            self._copy_into_table(table, columns, rows)
+
+    def _stage_weight_rows(
+        self,
+        rows: Sequence[tuple[str, str, float, float, int]],
+    ) -> None:
+        """Stage correlation edges for the join-based update statements."""
+        self._stage(
+            "__agy_stage_weight",
+            ("id", "src", "tgt", "weight", "decay_lambda", "last_co_activation"),
+            [
+                [
+                    str(index),
+                    source,
+                    target,
+                    weight,
+                    decay_lambda,
+                    last_co_activation,
+                ]
+                for index, (source, target, weight, decay_lambda, last_co_activation)
+                in enumerate(rows)
+            ],
+        )
+
+    def _copy_into_table(
+        self,
+        table: str,
+        columns: Sequence[str],
+        rows: Sequence[Sequence[Any]],
+    ) -> None:
+        """Bulk-load rows into a node table through KùzuDB's ``COPY`` loader."""
+        handle = tempfile.NamedTemporaryFile(
+            mode="w",
+            newline="",
+            suffix=".csv",
+            prefix="agy_stage_",
+            delete=False,
+            encoding="utf-8",
+        )
+        path = handle.name
+        try:
+            writer = csv.writer(handle)
+            writer.writerow(list(columns))
+            writer.writerows(rows)
+            handle.close()
+            self._execute(f"COPY {table} FROM '{path}' (HEADER)")
+        finally:
+            handle.close()
+            try:
+                os.unlink(path)
+            except FileNotFoundError:  # pragma: no cover - defensive cleanup
+                pass
+
     def _assert_concepts_exist(self, concept_ids: Sequence[str]) -> None:
-        """Raise ``ValueError`` when referenced concepts are missing."""
         if not concept_ids:
             return
         known = {
@@ -660,7 +1016,7 @@ class KuzuGraphEngine:
 
     def _copy_edges(
         self,
-        pairs: Sequence[tuple[str, str, float, float]],
+        pairs: Sequence[tuple[str, str, float, float, int]],
         timestamp: int,
     ) -> None:
         """Bulk-load new edges through KùzuDB's ``COPY`` loader."""
@@ -685,18 +1041,20 @@ class KuzuGraphEngine:
                     "co_occurrences",
                 ]
             )
-            for source, target, weight, decay_lambda in pairs:
+            for source, target, weight, decay_lambda, last_co_activation in pairs:
                 writer.writerow(
-                    [source, target, weight, decay_lambda, timestamp, 1]
+                    [
+                        source,
+                        target,
+                        weight,
+                        decay_lambda,
+                        last_co_activation or timestamp,
+                        1,
+                    ]
                 )
             handle.close()
-            self._execute("BEGIN TRANSACTION")
-            try:
+            with self._transaction():
                 self._execute(f"COPY CORRELATES_WITH FROM '{path}' (HEADER)")
-            except Exception:
-                self._execute("ROLLBACK")
-                raise
-            self._execute("COMMIT")
         finally:
             handle.close()
             try:
@@ -831,6 +1189,7 @@ class KuzuGraphEngine:
             name, state, penalty = metadata.get(node_id, (node_id, "", 0.0))
             results.append(
                 {
+                    "id": node_id,
                     "node_id": node_id,
                     "name": name,
                     "state": state,
@@ -867,8 +1226,34 @@ class KuzuGraphEngine:
             "activation_score": float(row[5]),
         }
 
+    def fetch_ids(
+        self,
+        table: str,
+        ids: Sequence[str] | None = None,
+        universe_id: str | None = None,
+    ) -> list[str]:
+        """Return the ids of the nodes of ``table`` matching the given filters.
+
+        ``ids`` filters on the primary key, ``universe_id`` filters on the
+        owning universe. Passing neither returns every id of the table.
+        """
+        if table not in NODE_TABLES:
+            raise ValueError(f"unknown node table: {table}")
+        if universe_id is not None:
+            rows = self._fetch(
+                f"MATCH (n:{table}) WHERE n.universe_id = $universe_id RETURN n.id",
+                {"universe_id": universe_id},
+            )
+        elif ids:
+            rows = self._fetch(
+                f"MATCH (n:{table}) WHERE n.id IN $ids RETURN n.id",
+                {"ids": list(ids)},
+            )
+        else:
+            rows = self._fetch(f"MATCH (n:{table}) RETURN n.id")
+        return [str(row[0]) for row in rows]
+
     def count_rows(self, table: str) -> int:
-        """Count rows of a node or rel table (diagnostics / benchmarks)."""
         if table in NODE_TABLES:
             rows = self._fetch(f"MATCH (n:{table}) RETURN count(n)")
         elif table in REL_TABLES:
@@ -879,6 +1264,14 @@ class KuzuGraphEngine:
 
     def close(self) -> None:
         """Release the connection and database handles."""
+        with self._connection_lock:
+            read_connections = list(self._read_connections)
+            self._read_connections.clear()
+        for connection in read_connections:
+            try:
+                connection.close()
+            except Exception:  # pragma: no cover - best effort cleanup
+                pass
         try:
             self._conn.close()
         finally:

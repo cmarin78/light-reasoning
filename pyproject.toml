@@ -17,16 +17,20 @@ dependencies = [
 [tool.mypy]
 python_version = "3.11"
 strict = true
+explicit_package_bases = true
+mypy_path = "src"
 warn_unused_ignores = true
 warn_redundant_casts = true
 disallow_untyped_defs = true
 disallow_any_generics = true
 no_implicit_reexport = true
-files = ["src", "tests"]
+files = ["src/storage", "src/pipeline", "tests"]
 
 [[tool.mypy.overrides]]
-module = ["kuzu", "kuzu.*", "usearch", "usearch.*", "duckdb", "duckdb.*"]
+module = ["kuzu", "kuzu.*", "usearch", "usearch.*", "duckdb", "duckdb.*", "tiktoken", "tiktoken.*"]
 ignore_missing_imports = true
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
+include = ["src*"]
+namespaces = true

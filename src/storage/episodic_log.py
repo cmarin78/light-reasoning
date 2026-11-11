@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 import time
 from typing import Any, Final
 
@@ -31,7 +32,12 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 class EpisodicWAL:
-    """Embedded DuckDB-backed append-only episodic log."""
+    """Embedded DuckDB-backed append-only episodic log.
+
+    A single DuckDB connection is shared by the background ingestion workers,
+    so every statement is serialised behind a lock. The log is append-only and
+    rejects duplicate event ids.
+    """
 
     def __init__(self, db_path: str = "./data/episodic_wal.duckdb") -> None:
         if not db_path:
@@ -40,6 +46,7 @@ class EpisodicWAL:
         directory = os.path.dirname(os.path.abspath(db_path))
         if directory:
             os.makedirs(directory, exist_ok=True)
+        self._lock = threading.Lock()
         self._conn = duckdb.connect(db_path)
         self._conn.execute(EVENTS_SCHEMA)
 
@@ -58,20 +65,21 @@ class EpisodicWAL:
         if not event_id:
             raise ValueError("event_id must be a non-empty string")
         content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        self._conn.execute(
-            """
-            INSERT INTO events (id, universe_id, turn_index, role, content, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [
-                event_id,
-                universe_id,
-                int(turn_index),
-                role,
-                content,
-                int(time.time() * 1000),
-            ],
-        )
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO events (id, universe_id, turn_index, role, content, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    event_id,
+                    universe_id,
+                    int(turn_index),
+                    role,
+                    content,
+                    int(time.time() * 1000),
+                ],
+            )
         return content_hash
 
     # ------------------------------------------------------------------
@@ -81,7 +89,7 @@ class EpisodicWAL:
         """Return the most recent ``limit`` turns of a universe, oldest first."""
         if limit <= 0:
             return []
-        rows = self._conn.execute(
+        rows = self._execute(
             """
             SELECT id, universe_id, turn_index, role, content, timestamp
             FROM events
@@ -108,9 +116,9 @@ class EpisodicWAL:
     def count_events(self, universe_id: str | None = None) -> int:
         """Count stored events, optionally restricted to one universe."""
         if universe_id is None:
-            row = self._conn.execute("SELECT count(*) FROM events").fetchone()
+            row = self._execute("SELECT count(*) FROM events").fetchone()
         else:
-            row = self._conn.execute(
+            row = self._execute(
                 "SELECT count(*) FROM events WHERE universe_id = ?", [universe_id]
             ).fetchone()
         return int(row[0]) if row else 0
@@ -118,9 +126,17 @@ class EpisodicWAL:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+    def _execute(self, query: str, params: list[Any] | None = None) -> Any:
+        """Run a statement under the log lock."""
+        with self._lock:
+            if params is None:
+                return self._conn.execute(query)
+            return self._conn.execute(query, params)
+
     def close(self) -> None:
         """Close the underlying DuckDB connection."""
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def __enter__(self) -> "EpisodicWAL":
         return self
