@@ -1,0 +1,332 @@
+"""Interactive chat session of the Synap CLI.
+
+Binds the four verified layers into one conversational loop:
+
+* :mod:`multiverse` — session isolation, canonical bridging and cross-universe
+  dead-end warnings;
+* :mod:`storage` — the KùzuDB graph, the USearch vector index and the DuckDB
+  episodic log;
+* :mod:`inference` — the deterministic context assembler and the streaming
+  inference client;
+* :mod:`pipeline` — the rolling episodic buffer and the asynchronous
+  extraction pipeline.
+
+The synchronous fast path (embed → retrieve → spreading activation →
+warnings → context assembly) is budgeted at < 50 ms; everything slower
+happens in the background.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, AsyncGenerator, Final
+
+import numpy as np
+
+from inference.client import InferenceClient, SimulatedTransport
+from inference.context_assembler import ContextAssembler
+from multiverse.engine import MultiverseEngine
+from pipeline.async_worker import AsyncExtractionPipeline
+from pipeline.eviction_monitor import EvictionMonitor
+from storage.episodic_log import EpisodicWAL
+from storage.kuzu_graph import KuzuGraphEngine
+from storage.vector_index import VectorIndex
+
+__all__ = ["ChatSession", "PreparedTurn", "LocalHashEmbedder", "SYSTEM_MANIFEST"]
+
+#: Immutable Zone 1 of every Synap prompt. Byte-identical across turns so the
+#: KV cache of the prefix stays resident.
+SYSTEM_MANIFEST: Final[str] = (
+    "SYNAP OPERATING PROTOCOL v1\n"
+    "Zone 1 immutable prefix | Zone 2 activated subgraph | Zone 3 rolling buffer | Zone 4 prompt\n"
+    "Extraction contract: MiniMaxTripleExtractionResponse\n"
+    "Dead ends are first-class citizens: never re-attempt a FAILED_DEAD_END path.\n"
+    "Evidence hierarchy: execution > static analysis > user input > generation."
+)
+
+#: Dimensionality of the concept embeddings.
+EMBEDDING_DIMENSIONS: Final[int] = 384
+
+#: Number of seed concepts retrieved for the spreading activation.
+RETRIEVAL_TOP_K: Final[int] = 10
+
+#: Default generation length of a reply.
+DEFAULT_MAX_TOKENS: Final[int] = 512
+
+_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
+
+
+class LocalHashEmbedder:
+    """Deterministic offline embedder (hashed bag of tokens).
+
+    A production deployment swaps this for the ONNX ``bge-small-en-v1.5``
+    encoder of the context architecture doc; the hashing embedder keeps the
+    CLI fully functional offline and reproducible across runs.
+    """
+
+    def __init__(self, dimensions: int = EMBEDDING_DIMENSIONS) -> None:
+        if dimensions <= 0:
+            raise ValueError("dimensions must be positive")
+        self.dimensions = dimensions
+
+    def embed(self, text: str) -> np.ndarray:
+        """Return the L2-normalised embedding of a text."""
+        vector = np.zeros(self.dimensions, dtype=np.float32)
+        for token in _TOKEN_PATTERN.findall(text.lower()):
+            digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+            index = int.from_bytes(digest[:4], "little") % self.dimensions
+            sign = 1.0 if digest[4] & 1 else -1.0
+            vector[index] += sign
+        norm = float(np.linalg.norm(vector))
+        if norm > 0.0:
+            vector /= norm
+        return vector
+
+
+@dataclass(frozen=True)
+class PreparedTurn:
+    """The synchronous fast path of one turn."""
+
+    user_text: str
+    prompt: str
+    seed_scores: dict[str, float] = field(default_factory=dict)
+    activated: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[dict[str, Any]] = field(default_factory=list)
+    warning_block: str = ""
+    zone_counts: dict[str, int] = field(default_factory=dict)
+    fast_path_ms: float = 0.0
+    retrieval_ms: float = 0.0
+    activation_ms: float = 0.0
+    transfer_ms: float = 0.0
+    context_ms: float = 0.0
+
+
+class ChatSession:
+    """One interactive Synap session bound to a universe."""
+
+    def __init__(
+        self,
+        universe_id: str = "univ-default",
+        db_path: str = "./data/kuzu_reasoning_graph",
+        wal_path: str = "./data/episodic_wal.duckdb",
+        server_url: str = "http://127.0.0.1:8080",
+        offline_simulation: bool = False,
+    ) -> None:
+        if not universe_id:
+            raise ValueError("universe_id must be a non-empty string")
+        self.universe_id = universe_id
+        self.db_path = db_path
+        self.wal_path = wal_path
+        self.server_url = server_url
+        self.offline_simulation = offline_simulation
+
+        self.embedder = LocalHashEmbedder()
+        self.graph = KuzuGraphEngine(db_path)
+        self.vector_index = VectorIndex(dimensions=EMBEDDING_DIMENSIONS, capacity=100_000)
+        self.wal = EpisodicWAL(wal_path)
+        self.multiverse = MultiverseEngine(self.graph, self.vector_index)
+        self.eviction = EvictionMonitor(token_limit=31_520)
+        self.assembler = ContextAssembler()
+        self.pipeline = AsyncExtractionPipeline(self.graph, self.wal, max_workers=4)
+        self.pipeline.start()
+
+        self.multiverse.start_session(universe_id, f"Session {universe_id}")
+        self._indexed_concepts = 0
+        self.reindex_concepts()
+
+        self.client = self._build_client()
+        self.turn_count = 0
+        self.last_prepared: PreparedTurn | None = None
+        self._closed = False
+
+    # ------------------------------------------------------------------
+    # Construction helpers
+    # ------------------------------------------------------------------
+    def _build_client(self) -> InferenceClient:
+        """Build the inference client, falling back to the simulator."""
+        if self.offline_simulation or not self.server_is_reachable():
+            return InferenceClient(
+                base_url=self.server_url,
+                transport=SimulatedTransport(time_scale=0.02),
+            )
+        return InferenceClient(base_url=self.server_url)
+
+    def server_is_reachable(self) -> bool:
+        """Return whether the local inference server answers."""
+        url = f"{self.server_url.rstrip('/')}/health"
+        try:
+            with urllib.request.urlopen(url, timeout=0.5) as response:
+                return int(response.status) == 200
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+
+    # ------------------------------------------------------------------
+    # Vector index maintenance
+    # ------------------------------------------------------------------
+    def reindex_concepts(self) -> int:
+        """Embed the concepts of the graph into the vector index."""
+        rows = self.graph.fetch_query(
+            "MATCH (c:Concept) RETURN c.id, c.name, c.domain"
+        )
+        indexed = 0
+        for row in rows:
+            concept_id = str(row[0])
+            if concept_id in self.vector_index:
+                continue
+            text = f"{row[1]} {row[2]}"
+            self.vector_index.add(concept_id, self.embedder.embed(text))
+            indexed += 1
+        self._indexed_concepts = len(self.vector_index)
+        return indexed
+
+    def _sync_index(self) -> None:
+        """Index the concepts created since the last synchronisation."""
+        total = self.graph.count_rows("Concept")
+        if total == self._indexed_concepts:
+            return
+        self.reindex_concepts()
+
+    # ------------------------------------------------------------------
+    # Fast path
+    # ------------------------------------------------------------------
+    def prepare_turn(self, user_text: str) -> PreparedTurn:
+        """Run the synchronous fast path of a turn (< 50 ms budget)."""
+        if self._closed:
+            raise RuntimeError("the session is closed")
+        started = time.perf_counter()
+
+        embedding = self.embedder.embed(user_text)
+        retrieval_started = time.perf_counter()
+        hits = self.vector_index.search(embedding, top_k=RETRIEVAL_TOP_K)
+        seed_scores = {key: float(score) for key, score in hits if score > 0.0}
+        retrieval_ms = (time.perf_counter() - retrieval_started) * 1000.0
+
+        activation_started = time.perf_counter()
+        activated = (
+            self.graph.traverse_spreading_activation(seed_scores, max_hops=2)
+            if seed_scores
+            else []
+        )
+        activation_ms = (time.perf_counter() - activation_started) * 1000.0
+
+        transfer_started = time.perf_counter()
+        candidates = [str(item["node_id"]) for item in activated]
+        transfer = self.multiverse.transfer_context(self.universe_id, candidates)
+        transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
+
+        context_started = time.perf_counter()
+        buffer_turns = self.eviction.get_active_buffer()
+        prompt = self.assembler.assemble_context(
+            SYSTEM_MANIFEST,
+            activated,
+            buffer_turns,
+            user_text,
+        )
+        zone_counts = self.assembler.validate_budget(prompt, strict=False)
+        context_ms = (time.perf_counter() - context_started) * 1000.0
+
+        fast_path_ms = (time.perf_counter() - started) * 1000.0
+        return PreparedTurn(
+            user_text=user_text,
+            prompt=prompt,
+            seed_scores=seed_scores,
+            activated=activated,
+            warnings=list(transfer.warnings),
+            warning_block=transfer.warning_block,
+            zone_counts=zone_counts,
+            fast_path_ms=fast_path_ms,
+            retrieval_ms=retrieval_ms,
+            activation_ms=activation_ms,
+            transfer_ms=transfer_ms,
+            context_ms=context_ms,
+        )
+
+    # ------------------------------------------------------------------
+    # Conversation
+    # ------------------------------------------------------------------
+    async def send_message(self, user_text: str) -> AsyncGenerator[str, None]:
+        """Run one full turn: fast path, streamed completion, background ingest.
+
+        The streamed chunks are yielded as they arrive; the turn is recorded
+        in the rolling buffer afterwards and evicted turns are dispatched to
+        the background extraction pipeline without blocking.
+        """
+        prepared = self.prepare_turn(user_text)
+        self.last_prepared = prepared
+
+        reply_parts: list[str] = []
+        async for chunk in self.client.stream_completion(
+            prepared.prompt, max_tokens=DEFAULT_MAX_TOKENS, temperature=0.2
+        ):
+            reply_parts.append(chunk)
+            yield chunk
+
+        reply = "".join(reply_parts)
+        self._record_turn("USER", user_text)
+        self._record_turn("ASSISTANT", reply)
+        self._sync_index()
+
+    def _record_turn(self, role: str, content: str) -> None:
+        """Record a turn in the rolling buffer and dispatch evicted turns."""
+        turn_id = f"{self.universe_id}:turn-{self.turn_count:04d}"
+        self.turn_count += 1
+        evicted = self.eviction.add_turn(
+            turn_id, role, content, int(time.time() * 1000)
+        )
+        if evicted:
+            # Non-blocking hand-off: the pipeline digests the turns in the
+            # background while the user keeps typing.
+            self.pipeline.enqueue_evicted_turns(self.universe_id, evicted)
+
+    # ------------------------------------------------------------------
+    # Universe management
+    # ------------------------------------------------------------------
+    def fork_universe(self, new_universe_id: str, new_name: str) -> str:
+        """Fork the current universe into a child branch."""
+        self.multiverse.fork_session(self.universe_id, new_universe_id, new_name)
+        return new_universe_id
+
+    def get_session_stats(self) -> dict[str, Any]:
+        """Return the statistics of the live session."""
+        pipeline_stats = self.pipeline.stats()
+        return {
+            "universe_id": self.universe_id,
+            "turns": self.turn_count,
+            "buffer_tokens": self.eviction.current_token_count(),
+            "buffered_turns": len(self.eviction.get_active_buffer()),
+            "evicted_turns": self.eviction.evicted_turns,
+            "indexed_concepts": len(self.vector_index),
+            "concepts": self.graph.count_rows("Concept"),
+            "correlation_edges": self.graph.count_rows("CORRELATES_WITH"),
+            "episodic_events": self.graph.count_rows("EpisodicEvent"),
+            "decisions": self.graph.count_rows("Decision"),
+            "pipeline_pending": self.pipeline.pending_tasks(),
+            "pipeline_processed": pipeline_stats["batches_processed"],
+            "pipeline_failed": pipeline_stats["batches_failed"],
+            "server_reachable": self.server_is_reachable(),
+            "offline_simulation": self.offline_simulation,
+        }
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    def close(self) -> None:
+        """Release every resource owned by the session."""
+        if self._closed:
+            return
+        self._closed = True
+        self.pipeline.shutdown(wait=True)
+        self.wal.close()
+        self.graph.close()
+
+    def __enter__(self) -> "ChatSession":
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()

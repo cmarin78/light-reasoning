@@ -12,7 +12,12 @@ dependencies = [
     "usearch>=2.0",
     "duckdb>=1.0",
     "numpy>=1.26",
+    "rich>=13.0",
+    "typer>=0.9",
 ]
+
+[project.scripts]
+synap = "cli.main:app"
 
 [tool.mypy]
 python_version = "3.11"
@@ -24,13 +29,12 @@ warn_redundant_casts = true
 disallow_untyped_defs = true
 disallow_any_generics = true
 no_implicit_reexport = true
-files = ["src/storage", "src/pipeline", "src/inference", "src/multiverse", "tests"]
+files = ["src/storage", "src/pipeline", "src/inference", "src/multiverse", "src/cli", "tests"]
 
 [[tool.mypy.overrides]]
 module = ["kuzu", "kuzu.*", "usearch", "usearch.*", "duckdb", "duckdb.*", "tiktoken", "tiktoken.*"]
 ignore_missing_imports = true
 
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["src*"]
-namespaces = true
+where = ["src"]
+include = ["*"]

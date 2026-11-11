@@ -152,6 +152,28 @@ def _extract_text(event: Mapping[str, Any]) -> str:
     return ""
 
 
+#: Vocabulary of the offline simulator: four-character words keep the token
+#: counter aligned with one streamed chunk per token.
+_SIMULATED_VOCABULARY: Final[tuple[str, ...]] = (
+    "node",
+    "graph",
+    "seed",
+    "hop",
+    "edge",
+    "sync",
+    "core",
+    "vram",
+    "ctx",
+    "kvc",
+    "hnsw",
+    "walk",
+    "lock",
+    "turn",
+    "span",
+    "gate",
+)
+
+
 class SimulatedTransport:
     """Offline transport modelling the RTX 4060 Ti inference envelope.
 
@@ -213,7 +235,7 @@ class SimulatedTransport:
                 await asyncio.sleep(delay)
             # Four-character words keep the token counter (and therefore the
             # reported throughput) aligned with one chunk per token.
-            yield f"t{index:03d} "
+            yield f"{_SIMULATED_VOCABULARY[index % len(_SIMULATED_VOCABULARY)]} "
 
     def _is_prefix_cached(self, prompt: str) -> bool:
         previous = self._previous_prompt

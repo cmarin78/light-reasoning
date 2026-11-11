@@ -72,6 +72,10 @@ class VectorIndex:
     def __len__(self) -> int:
         return len(self._key_to_id)
 
+    def __contains__(self, key: object) -> bool:
+        """Return whether a key is indexed."""
+        return isinstance(key, str) and key in self._key_to_id
+
     @property
     def size(self) -> int:
         """Number of indexed vectors."""

@@ -127,8 +127,10 @@ async def _run() -> dict[str, Any]:
         )
 
     # Inference telemetry: cold request, then a warm request with the same
-    # immutable prefix (the KV-cache-resident path).
-    transport = SimulatedTransport(time_scale=0.005)
+    # immutable prefix (the KV-cache-resident path). The time scale keeps the
+    # simulation short while staying large enough that the event-loop timer
+    # granularity does not distort the modelled latency.
+    transport = SimulatedTransport(time_scale=0.05)
     client = InferenceClient(transport=transport)
     _text, cold_metrics = await client.complete(cold_prompt, max_tokens=GENERATION_TOKENS)
     warm_prompt = assembler.assemble_context(

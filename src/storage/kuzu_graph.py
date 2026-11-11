@@ -189,6 +189,10 @@ class KuzuGraphEngine:
         self.buffer_pool_gb = buffer_pool_gb
         self.num_threads = num_threads
 
+        directory = os.path.dirname(os.path.abspath(db_path))
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+
         buffer_pool_size = buffer_pool_gb * _BYTES_PER_GB
         self._db = self._create_database(db_path, buffer_pool_size, num_threads)
         self._write_lock = threading.RLock()

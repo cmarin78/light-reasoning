@@ -212,6 +212,13 @@ class LlamaServerManager:
             process = self._process
         return process is not None and process.poll() is None
 
+    @property
+    def pid(self) -> int | None:
+        """Return the process id of the supervised server, if any."""
+        with self._lock:
+            process = self._process
+        return process.pid if process is not None else None
+
     def wait_until_ready(self, timeout_sec: float = 30.0) -> bool:
         """Poll the health endpoint until the server answers or times out."""
         if timeout_sec <= 0:

@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Tests for the Synap command line interface.
+
+Run with ``python tests/test_cli.py`` (no test runner required) or with
+``pytest tests/test_cli.py``.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
+from typer.testing import CliRunner  # noqa: E402
+
+from cli.chat_session import ChatSession, LocalHashEmbedder  # noqa: E402
+from cli.display import render_metrics, render_warning_banner  # noqa: E402
+from cli.main import app  # noqa: E402
+from inference.client import InferenceMetrics  # noqa: E402
+
+_FAILURES: list[str] = []
+runner = CliRunner()
+
+
+def check(condition: bool, message: str) -> None:
+    if not condition:
+        _FAILURES.append(message)
+
+
+def _paths(workdir: str) -> dict[str, str]:
+    return {
+        "db": os.path.join(workdir, "graph"),
+        "wal": os.path.join(workdir, "wal.duckdb"),
+    }
+
+
+def test_cli_chat_single_turn(workdir: str) -> None:
+    """A single simulated turn must stream a reply and print the telemetry."""
+    paths = _paths(workdir)
+    result = runner.invoke(
+        app,
+        [
+            "chat",
+            "-m",
+            "How does the spreading activation traverse the graph?",
+            "--simulated",
+            "--universe-id",
+            "univ-cli",
+            "--db-path",
+            paths["db"],
+            "--wal-path",
+            paths["wal"],
+        ],
+    )
+    check(result.exit_code == 0, f"chat exited with {result.exit_code}: {result.output}")
+    check("SYNAP" in result.output.upper(), "the banner must be rendered")
+    check("TTFT:" in result.output, "the telemetry badge must be printed")
+    check("tok/s" in result.output, "the telemetry badge must report the speed")
+    check("Universe: univ-cli" in result.output, "the badge must name the universe")
+
+
+def test_cli_session_list_and_fork(workdir: str) -> None:
+    """`session list` must show the universe and `session fork` must branch it."""
+    paths = _paths(workdir)
+    chat = runner.invoke(
+        app,
+        [
+            "chat",
+            "-m",
+            "seed the graph",
+            "--simulated",
+            "--universe-id",
+            "univ-cli",
+            "--db-path",
+            paths["db"],
+            "--wal-path",
+            paths["wal"],
+        ],
+    )
+    check(chat.exit_code == 0, f"chat exited with {chat.exit_code}: {chat.output}")
+
+    listed = runner.invoke(app, ["session", "list", "--db-path", paths["db"], "--wal-path", paths["wal"]])
+    check(listed.exit_code == 0, f"session list exited with {listed.exit_code}")
+    check("univ-cli" in listed.output, "session list must show the universe")
+    check("Parent" in listed.output, "session list must show the lineage column")
+
+    forked = runner.invoke(
+        app,
+        [
+            "session",
+            "fork",
+            "univ-cli",
+            "univ-cli-child",
+            "--db-path",
+            paths["db"],
+            "--wal-path",
+            paths["wal"],
+        ],
+    )
+    check(forked.exit_code == 0, f"session fork exited with {forked.exit_code}: {forked.output}")
+    check("univ-cli-child" in forked.output, "the fork must report the child universe")
+
+    relisted = runner.invoke(app, ["session", "list", "--db-path", paths["db"], "--wal-path", paths["wal"]])
+    check("univ-cli-child" in relisted.output, "the child universe must be listed")
+    check(
+        relisted.output.count("univ-cli") >= 2,
+        "the lineage must show both universes",
+    )
+
+    invalid = runner.invoke(
+        app,
+        ["session", "fork", "univ-missing", "univ-child", "--db-path", paths["db"], "--wal-path", paths["wal"]],
+    )
+    check(invalid.exit_code != 0, "forking an unknown universe must fail")
+
+
+def test_cli_graph_stats_and_dead_ends(workdir: str) -> None:
+    """`graph stats` and `graph dead-ends` must render their tables."""
+    paths = _paths(workdir)
+    result = runner.invoke(app, ["graph", "stats", "--db-path", paths["db"]])
+    check(result.exit_code == 0, f"graph stats exited with {result.exit_code}")
+    check("Concepts" in result.output, "graph stats must report the concept count")
+    check("Correlation edges" in result.output, "graph stats must report the edge count")
+    check("Active universes" in result.output, "graph stats must report the universes")
+    check("Known dead ends" in result.output, "graph stats must report the dead ends")
+
+    scoped = runner.invoke(
+        app, ["graph", "stats", "--domain", "engineering", "--db-path", paths["db"]]
+    )
+    check(scoped.exit_code == 0, "the domain filter must not break the command")
+    check("engineering" in scoped.output, "the domain filter must be reported")
+
+    dead_ends = runner.invoke(app, ["graph", "dead-ends", "--db-path", paths["db"]])
+    check(dead_ends.exit_code == 0, f"graph dead-ends exited with {dead_ends.exit_code}")
+    check(
+        "no dead ends recorded" in dead_ends.output or "Known dead ends" in dead_ends.output,
+        "graph dead-ends must render either the empty state or the table",
+    )
+
+
+def test_cli_server_status(workdir: str) -> None:
+    """`server status` must render without a supervised server."""
+    cwd = os.getcwd()
+    os.chdir(workdir)
+    try:
+        result = runner.invoke(app, ["server", "status"])
+        check(result.exit_code == 0, f"server status exited with {result.exit_code}")
+        check(
+            "not supervised" in result.output or "llama-server" in result.output,
+            "server status must describe the server state",
+        )
+    finally:
+        os.chdir(cwd)
+
+
+def test_chat_session_lifecycle(workdir: str) -> None:
+    """The session must expose statistics, fork universes and close cleanly."""
+    paths = _paths(workdir)
+    session = ChatSession(
+        universe_id="univ-session",
+        db_path=paths["db"],
+        wal_path=paths["wal"],
+        offline_simulation=True,
+    )
+    try:
+        stats = session.get_session_stats()
+        check(stats["universe_id"] == "univ-session", "the stats must name the universe")
+        check(stats["offline_simulation"] is True, "the stats must report the simulator")
+        check(stats["concepts"] == 0, "a fresh session starts without concepts")
+
+        prepared = session.prepare_turn("hello graph")
+        check(prepared.fast_path_ms < 50.0, "the fast path must stay under 50 ms")
+        check(prepared.zone_counts["total_tokens"] > 0, "the context must be assembled")
+        check(
+            prepared.zone_counts["within_budget"] == 1,
+            "the assembled context must respect the budget",
+        )
+
+        child = session.fork_universe("univ-session-child", "Child")
+        check(child == "univ-session-child", "the fork must return the child id")
+        lineages = session.multiverse.list_universes()
+        check("univ-session-child" in lineages, "the child universe must exist")
+    finally:
+        session.close()
+
+
+def test_display_helpers() -> None:
+    """The display helpers must render the documented shapes."""
+    metrics = InferenceMetrics(
+        ttft_ms=640.0, tokens_per_sec=38.0, total_tokens=128, prefix_cached=True
+    )
+    badge = render_metrics(metrics, {"total_tokens": 52000}, "univ-001")
+    check("TTFT: 640ms" in badge, "the badge must report the TTFT")
+    check("Speed: 38 tok/s" in badge, "the badge must report the speed")
+    check("Prefix Cache: HIT" in badge, "the badge must report the cache state")
+    check("Universe: univ-001" in badge, "the badge must report the universe")
+
+    panel = render_warning_banner(
+        [
+            {
+                "concept_id": "concept:q2_k_on_14b",
+                "origin_universe_id": "univ-001",
+                "penalty_weight": 1.8,
+                "rationale": "perplexity explosion",
+            }
+        ]
+    )
+    check(panel is not None, "a warning must render a panel")
+    check(
+        render_warning_banner([]) is None,
+        "an empty warning list must not render a panel",
+    )
+
+    embedder = LocalHashEmbedder(dimensions=32)
+    vector = embedder.embed("spreading activation over the graph")
+    check(vector.shape == (32,), "the embedder must honour the dimensionality")
+    check(
+        abs(float((vector**2).sum()) - 1.0) < 1e-5,
+        "the embedding must be L2 normalised",
+    )
+    check(
+        bool((embedder.embed("spreading activation over the graph") == vector).all()),
+        "the embedder must be deterministic",
+    )
+
+
+def main() -> int:
+    workdir = tempfile.mkdtemp(prefix="synap_cli_tests_")
+    try:
+        test_cli_chat_single_turn(workdir)
+        test_cli_session_list_and_fork(workdir)
+        test_cli_graph_stats_and_dead_ends(workdir)
+        test_cli_server_status(workdir)
+        test_chat_session_lifecycle(workdir)
+        test_display_helpers()
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    if _FAILURES:
+        print("FAILED:")
+        for failure in _FAILURES:
+            print(f"  - {failure}")
+        return 1
+    print("all synap CLI checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -9,10 +9,31 @@
   [![Phase 2: Implemented](https://img.shields.io/badge/Phase%202-Async%20Extraction%20Pipeline%20Implemented-blue.svg)](docs/architecture/06_phase2_pipeline_implementation.md)
   [![Phase 3: Implemented](https://img.shields.io/badge/Phase%203-Context%20Engine%20%26%20Inference%20Implemented-blue.svg)](docs/architecture/07_phase3_context_engine_implementation.md)
   [![Phase 4: Implemented](https://img.shields.io/badge/Phase%204-Multiverse%20%26%20Cross-Session%20Transfer%20Implemented-blue.svg)](docs/architecture/08_phase4_multiverse_implementation.md)
+  [![CLI: Implemented](https://img.shields.io/badge/CLI-Synap%20Interactive%20Console%20Implemented-green.svg)](docs/architecture/09_synap_cli_implementation.md)
   [![Hardware: Asymmetric Hybrid](https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-orange.svg)](PROJECT_CHARTER.md)
 </div>
 
 **Synap** is a locally hosted, high-throughput cognitive engine and infinite-context orchestrator. Rather than relying on brute-force context expansion (lossy, high-latency token stuffing), Synap implements a biological, dual-memory model: a high-speed prefrontal working buffer (60k tokens) decoupled from a persistent, structured, cross-universe knowledge graph executed entirely in embedded, in-process databases.
+
+---
+
+## Quick Start
+
+```bash
+python -m venv .venv
+.venv/bin/pip install kuzu usearch duckdb numpy rich typer mypy
+.venv/bin/pip install -e .
+
+.venv/bin/synap chat --simulated     # interactive REPL on the offline RTX 4060 Ti simulator
+.venv/bin/synap chat -m "hello"      # single-shot turn
+.venv/bin/synap graph stats          # concepts, edges, universes, dead ends
+.venv/bin/synap session list         # universes and lineage
+.venv/bin/synap server start         # supervise llama-server
+```
+
+The CLI falls back to the offline simulator automatically when no
+`llama-server` answers on `http://127.0.0.1:8080`, so the whole stack is
+usable without a GPU.
 
 ---
 
@@ -146,5 +167,6 @@ Explore the complete foundational architecture and development guides:
 - [06. Phase 2 Async Pipeline](docs/architecture/06_phase2_pipeline_implementation.md) - Eviction monitor, triple extractor, Hebbian decay daemon.
 - [07. Phase 3 Context Engine](docs/architecture/07_phase3_context_engine_implementation.md) - 4-zone prompt assembler, llama-server manager, streaming client.
 - [08. Phase 4 Multiverse Engine](docs/architecture/08_phase4_multiverse_implementation.md) - Universe branching, canonical concept bridging, dead-end propagation.
+- [09. Synap CLI & Runtime Orchestrator](docs/architecture/09_synap_cli_implementation.md) - Interactive REPL, session/graph/server commands, offline fallback.
 - [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - Phased rollout and KPI metrics.
 - [QA & Stress Testing Framework](docs/testing/01_stress_and_quality_framework.md) - Cognitive NIAH, VRAM saturation, latency benchmarks.

@@ -86,9 +86,22 @@ gantt
   25,000-concept ontology shared by 50 universes (budget 15 ms) with zero
   episodic leakage between universes.
 
+### CLI Layer: Synap Interactive Console
+- **Deliverables:**
+  - `synap chat` — interactive streaming REPL inside a universe with live telemetry and cross-universe dead-end panels.
+  - `synap session list|fork` — universe lifecycle, lineage and branch snapshots.
+  - `synap graph stats|dead-ends` — inspection of the reasoning graph.
+  - `synap server start|stop|status` — supervision of the `llama-server` process.
+- **Verification Gates:**
+  - Fast path (embed → retrieve → spreading activation → warnings → context assembly) $< 50$ ms.
+  - The console works offline via the `SimulatedTransport` fallback.
+- **Status:** implemented — see [09_synap_cli_implementation.md](../architecture/09_synap_cli_implementation.md).
+  `tests/benchmark_cli.py` measures a 14.5 ms worst-case fast path over a
+  2,000-concept graph (budget 50 ms).
+
 ---
 
-## 3. Key Performance Indicators (KPIs) & Target Envelopes
+## 3. Key Performance Indicators (KPIs) and Target Envelopes
 
 | Metric | Target SLA | Benchmark Environment | Failure Threshold |
 | :--- | :--- | :--- | :--- |
