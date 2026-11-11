@@ -65,6 +65,42 @@ the interface stays fully functional offline.
   is already near the bottom; scrolling up to read earlier text is never
   interrupted.
 
+### The autonomous ReAct (tool-calling) loop
+
+`POST /v1/chat/completions` runs an iterative reason-and-act loop:
+
+1. the model streams its answer;
+2. a tool call is detected either in the inline Qwen/Llama dialect
+   (`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`) or in the
+   OpenAI standard `choices[].delta.tool_calls` array;
+3. the gateway emits the telemetry frame
+   `{"type": "tool_call_start", "tool": ..., "arguments": {...}}`;
+4. the tool runs through `default_registry.execute(name, args, universe_id,
+   session)` (the registry records the outcome in KùzuDB: a `Decision` for a
+   success, a `FAILED_DEAD_END` for a failure);
+5. the gateway emits `{"type": "tool_call_result", "tool": ..., "status": ...,
+   "output": ..., "duration_ms": ...}`;
+6. the observation is injected into the rolling buffer as a `TOOL` turn and
+   the generation resumes so the model can synthesise the final answer from
+   the evidence — at most **5** tool rounds per request.
+
+The tool catalogue is injected into the ChatML system section of the prompt
+(the raw `/v1/completions` endpoint ignores the OpenAI `tools` field); the
+block is constant for a given tool set, so the cached prefix stays stable.
+
+### Tool visualizer
+
+A tool call renders as a collapsible block above the answer:
+
+* header: the tool icon (🔍 `web_search`, 💻 `host_cli`, 🐳 `docker_sandbox`),
+  the tool name, the status (`running` / `success` / `error`) and the duration
+  in milliseconds;
+* body (collapsed by default): the input arguments and the structured output
+  (`stdout` / `stderr` / snippets) as monospaced panels.
+
+The final answer is rendered below the block, with the Markdown + KaTeX
+pipeline and the telemetry bar.
+
 ### Thread persistence and dual-sync
 
 The browser keeps the conversations in `localStorage` as an instant,

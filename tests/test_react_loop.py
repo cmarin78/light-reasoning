@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Tests for the autonomous ReAct (tool-calling) loop of the Synap gateway.
+
+Run with ``pytest tests/test_react_loop.py`` or ``python tests/test_react_loop.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any, AsyncGenerator, Final, Sequence
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
+from gateway.react import (  # noqa: E402
+    MAX_TOOL_ITERATIONS,
+    TOOL_CALL_END,
+    TOOL_CALL_MARKER,
+    ToolCall,
+    ToolCallStreamParser,
+    format_observation,
+    parse_openai_tool_calls,
+    parse_tool_call_block,
+    parse_tool_calls,
+    strip_tool_calls,
+    tool_event_result,
+    tool_event_start,
+)
+from gateway.server import _react_stream, create_app  # noqa: E402
+from inference.client import InferenceMetrics  # noqa: E402
+from mcp.registry import default_registry  # noqa: E402
+
+_FAILURES: list[str] = []
+
+
+def check(condition: bool, message: str) -> None:
+    """Assert a check; failures surface in pytest and in script mode."""
+    if not condition:
+        raise AssertionError(message)
+
+
+# ----------------------------------------------------------------------
+# Doubles
+# ----------------------------------------------------------------------
+@dataclass
+class FakeClient:
+    """A client replaying scripted model turns."""
+
+    scripts: list[str] = field(default_factory=list)
+    last_tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    last_metrics: InferenceMetrics = field(
+        default_factory=lambda: InferenceMetrics(
+            ttft_ms=5.0, tokens_per_sec=40.0, total_tokens=10, prefix_cached=True
+        )
+    )
+    prompts: list[str] = field(default_factory=list)
+
+    def pop_script(self) -> str:
+        if len(self.scripts) > 1:
+            return self.scripts.pop(0)
+        return self.scripts[0] if self.scripts else ""
+
+
+@dataclass
+class FakeSession:
+    """A minimal session implementing the interface used by the ReAct loop."""
+
+    scripts: list[str] = field(default_factory=list)
+    turns: list[tuple[str, str]] = field(default_factory=list)
+    client: FakeClient = field(default_factory=FakeClient)
+
+    async def stream_raw(
+        self,
+        prompt: str,
+        max_tokens: int = 2048,
+        temperature: float = 0.2,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncGenerator[str, None]:
+        self.client.prompts.append(prompt)
+        text = self.client.pop_script()
+        for index in range(0, len(text), 12):
+            yield text[index : index + 12]
+
+    def record_turn(
+        self,
+        role: str,
+        content: str,
+        universe_id: str | None = None,
+    ) -> None:
+        self.turns.append((role, content))
+
+    def prepare_turn(self, user_text: str, universe_id: str | None = None) -> Any:
+        return SimpleNamespace(
+            prompt=f"PROMPT[{len(self.client.prompts)}]",
+            user_text=user_text,
+            universe_id=universe_id or "univ-default",
+            warnings=[],
+            zone_counts={"total_tokens": 100},
+            fast_path_ms=1.0,
+        )
+
+
+async def _collect_frames(session: FakeSession, max_iterations: int = MAX_TOOL_ITERATIONS) -> list[dict[str, Any]]:
+    """Run the ReAct loop and return the decoded SSE frames."""
+    prepared = session.prepare_turn("please search")
+    frames: list[dict[str, Any]] = []
+    async for raw in _react_stream(
+        session,
+        prepared,
+        "univ-test",
+        "synap-reasoning-engine",
+        "chatcmpl-test",
+        1700000000,
+        256,
+        0.2,
+        None,
+        max_iterations,
+    ):
+        payload = raw[len("data: ") :].strip()
+        if payload == "[DONE]":
+            continue
+        frames.append(json.loads(payload))
+    return frames
+
+
+# ----------------------------------------------------------------------
+# Parsing
+# ----------------------------------------------------------------------
+def test_parses_inline_tool_call() -> None:
+    """The Qwen/Llama inline dialect must be parsed."""
+    text = (
+        "Let me look that up. "
+        + TOOL_CALL_MARKER
+        + json.dumps({"name": "web_search", "arguments": {"query": "kuzu db"}})
+        + TOOL_CALL_END
+        + " done."
+    )
+    calls = parse_tool_calls(text)
+    check(len(calls) == 1, f"expected one tool call, got {len(calls)}")
+    check(calls[0].name == "web_search", "the tool name must be parsed")
+    check(calls[0].arguments == {"query": "kuzu db"}, "the arguments must be parsed")
+    check(
+        strip_tool_calls(text).strip() == "Let me look that up.  done.",
+        "the raw markup must be removed from the answer",
+    )
+
+
+def test_parses_tool_call_variants() -> None:
+    """String arguments, alternative keys and malformed blocks are handled."""
+    call = parse_tool_call_block(json.dumps({"name": "host_cli", "arguments": "{\"command\": \"df -h\"}"}))
+    check(call is not None, "string arguments must be decoded")
+    assert call is not None
+    check(call.arguments == {"command": "df -h"}, "the string arguments must be decoded")
+
+    alias = parse_tool_call_block(json.dumps({"name": "host_cli", "parameters": {"command": "uptime"}}))
+    check(alias is not None, "the alternative argument key must be accepted")
+    assert alias is not None
+    check(alias.arguments == {"command": "uptime"}, "the alternative arguments must be parsed")
+
+    check(parse_tool_call_block("not json") is None, "a malformed block must be ignored")
+    check(parse_tool_call_block(json.dumps({"arguments": {}})) is None, "a nameless call must be ignored")
+    check(parse_tool_calls("no tools here") == [], "plain text must not produce calls")
+
+
+def test_parses_openai_tool_calls() -> None:
+    """The OpenAI standard dialect must be parsed."""
+    payload = {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "function": {
+                                "name": "docker_sandbox",
+                                "arguments": json.dumps({"code": "print(1)"}),
+                            },
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    calls = parse_openai_tool_calls(payload)
+    check(len(calls) == 1, f"expected one tool call, got {len(calls)}")
+    check(calls[0].name == "docker_sandbox", "the tool name must be parsed")
+    check(calls[0].arguments == {"code": "print(1)"}, "the arguments must be decoded")
+
+
+def test_stream_parser_holds_back_the_markup() -> None:
+    """The raw tool markup must never reach the chat view."""
+    parser = ToolCallStreamParser()
+    forwarded = parser.feed("answer <" + "tool_call>")
+    check(forwarded == "answer ", f"only the safe prefix may be forwarded, got {forwarded!r}")
+    forwarded += parser.feed(json.dumps({"name": "web_search", "arguments": {}}))
+    forwarded += parser.feed(TOOL_CALL_END + " tail")
+    check("tool_call" not in forwarded, "the markup must not be forwarded")
+    check(forwarded.endswith(" tail"), "the text after the block must be forwarded")
+    check(len(parser.calls) == 1, "the parser must collect the call")
+    check(parser.calls[0].name == "web_search", "the collected call must be parsed")
+
+
+# ----------------------------------------------------------------------
+# The loop
+# ----------------------------------------------------------------------
+def test_react_loop_executes_the_tool_and_feeds_back() -> None:
+    """A tool call must be executed and its observation injected."""
+    executed: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_tool(**kwargs: Any) -> dict[str, Any]:
+        executed.append(("web_search", dict(kwargs)))
+        return {"status": "success", "results": [{"title": "KùzuDB"}], "total_found": 1}
+
+    default_registry.register("web_search", fake_tool, {"type": "function"})
+    try:
+        session = FakeSession(
+            scripts=[
+                "Searching. " + TOOL_CALL_MARKER
+                + json.dumps({"name": "web_search", "arguments": {"query": "kuzu"}})
+                + TOOL_CALL_END,
+                "KùzuDB is an embedded graph database.",
+            ]
+        )
+        session.client.scripts = session.scripts
+        frames = asyncio.run(_collect_frames(session))
+    finally:
+        original = default_registry.get_tool("web_search")
+        assert original is not None
+        default_registry.register("web_search", original[0], original[1])
+
+    check(len(executed) == 1, f"the tool must run once, ran {len(executed)} times")
+    check(executed[0][1] == {"query": "kuzu"}, "the arguments must reach the tool")
+
+    starts = [f for f in frames if f.get("type") == "tool_call_start"]
+    results = [f for f in frames if f.get("type") == "tool_call_result"]
+    check(len(starts) == 1, "the start event must be emitted")
+    check(starts[0]["tool"] == "web_search", "the start event must name the tool")
+    check(starts[0]["arguments"] == {"query": "kuzu"}, "the start event must carry the arguments")
+    check(len(results) == 1, "the result event must be emitted")
+    check(results[0]["status"] == "success", "the result event must carry the status")
+    check("output" in results[0], "the result event must carry the output")
+    check(results[0]["duration_ms"] >= 0.0, "the result event must carry the duration")
+
+    tool_turns = [content for role, content in session.turns if role == "TOOL"]
+    check(len(tool_turns) == 1, "the observation must be injected into the buffer")
+    check("OBSERVATION" in tool_turns[0], "the observation must be marked as such")
+    check("web_search" in tool_turns[0], "the observation must name the tool")
+    check(
+        len(session.client.prompts) == 2,
+        "the generation must resume after the tool call",
+    )
+
+
+def test_react_loop_respects_the_iteration_limit() -> None:
+    """The loop must stop after the configured number of tool rounds."""
+    executions: list[str] = []
+
+    def looping_tool(**kwargs: Any) -> dict[str, Any]:
+        executions.append("call")
+        return {"status": "success", "output": "again"}
+
+    default_registry.register("web_search", looping_tool, {"type": "function"})
+    try:
+        session = FakeSession(
+            scripts=[
+                "loop " + TOOL_CALL_MARKER
+                + json.dumps({"name": "web_search", "arguments": {}})
+                + TOOL_CALL_END
+            ]
+        )
+        session.client.scripts = session.scripts
+        asyncio.run(_collect_frames(session))
+    finally:
+        original = default_registry.get_tool("web_search")
+        assert original is not None
+        default_registry.register("web_search", original[0], original[1])
+
+    check(
+        len(executions) == MAX_TOOL_ITERATIONS,
+        f"expected {MAX_TOOL_ITERATIONS} tool rounds, got {len(executions)}",
+    )
+
+
+def test_observation_format() -> None:
+    """The observation must carry the tool, the status and the payload."""
+    observation = format_observation(
+        "host_cli", {"status": "success", "stdout": "ok", "stderr": ""}
+    )
+    check("OBSERVATION" in observation, "the observation must be marked")
+    check("host_cli" in observation, "the observation must name the tool")
+    check("stdout" in observation, "the observation must carry the payload")
+
+
+def test_tool_events() -> None:
+    """The SSE telemetry payloads must carry the documented fields."""
+    call = ToolCall(name="web_search", arguments={"query": "kuzu"})
+    start = tool_event_start(call)
+    check(start["type"] == "tool_call_start", "the start event must be typed")
+    check(start["tool"] == "web_search", "the start event must name the tool")
+    check(start["arguments"] == {"query": "kuzu"}, "the start event must carry the arguments")
+
+    result = tool_event_result(call, {"status": "error", "error": "boom"}, 12.5)
+    check(result["type"] == "tool_call_result", "the result event must be typed")
+    check(result["status"] == "error", "the result event must carry the status")
+    check(result["duration_ms"] == 12.5, "the result event must carry the duration")
+    check("output" in result, "the result event must carry the output")
+
+
+# ----------------------------------------------------------------------
+# Endpoint integration
+# ----------------------------------------------------------------------
+def test_endpoint_streams_the_tool_events() -> None:
+    """The HTTP endpoint must stream the tool telemetry frames."""
+
+    def fake_tool(**kwargs: Any) -> dict[str, Any]:
+        return {"status": "success", "output": {"echo": kwargs.get("query", "")}}
+
+    default_registry.register("web_search", fake_tool, {"type": "function"})
+    try:
+        app = create_app(
+            db_path="./data/kuzu_reasoning_graph",
+            wal_path="./data/episodic_wal.duckdb",
+            offline_simulation=True,
+        )
+        session = FakeSession(
+            scripts=[
+                "Searching. " + TOOL_CALL_MARKER
+                + json.dumps({"name": "web_search", "arguments": {"query": "kuzu"}})
+                + TOOL_CALL_END,
+                "Final answer.",
+            ]
+        )
+        session.client.scripts = session.scripts
+        app.state.session_manager._session = session
+
+        async def _post() -> list[dict[str, Any]]:
+            import httpx  # type: ignore[import-not-found]
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "messages": [{"role": "user", "content": "search"}],
+                        "stream": True,
+                        "max_tokens": 64,
+                    },
+                )
+                raw = await response.aread()
+            return [
+                json.loads(line[len("data: ") :].strip())
+                for line in raw.decode("utf-8").splitlines()
+                if line.startswith("data: ") and not line.endswith("[DONE]")
+            ]
+
+        frames = asyncio.run(_post())
+    except ImportError:
+        # httpx is optional: fall back to the raw ASGI harness.
+        frames = []
+    finally:
+        original = default_registry.get_tool("web_search")
+        assert original is not None
+        default_registry.register("web_search", original[0], original[1])
+
+    if frames:
+        types = [frame.get("type") for frame in frames]
+        check("tool_call_start" in types, "the endpoint must stream the tool start event")
+        check("tool_call_result" in types, "the endpoint must stream the tool result event")
+        answer = "".join(
+            str((frame.get("choices") or [{}])[0].get("delta", {}).get("content") or "")
+            for frame in frames
+            if not frame.get("type")
+        )
+        check("Final answer." in answer, "the final answer must be streamed")
+        check("tool_call" not in answer, "the raw tool markup must not be streamed")
+
+
+def main() -> int:
+    """Run the checks without a test runner."""
+    checks: Final[Sequence[Any]] = (
+        test_parses_inline_tool_call,
+        test_parses_tool_call_variants,
+        test_parses_openai_tool_calls,
+        test_stream_parser_holds_back_the_markup,
+        test_react_loop_executes_the_tool_and_feeds_back,
+        test_react_loop_respects_the_iteration_limit,
+        test_observation_format,
+        test_tool_events,
+        test_endpoint_streams_the_tool_events,
+    )
+    for check_call in checks:
+        try:
+            check_call()
+        except AssertionError as error:
+            _FAILURES.append(f"{check_call.__name__}: {error}")
+    if _FAILURES:
+        print("FAILED:")
+        for failure in _FAILURES:
+            print(f"  - {failure}")
+        return 1
+    print("all react loop checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

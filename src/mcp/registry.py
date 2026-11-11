@@ -49,6 +49,13 @@ class MCPRegistry:
         """Return all registered tool definitions in OpenAI tools format."""
         return list(self._schemas.values())
 
+    def get_tool(self, name: str) -> tuple[Callable[..., dict[str, Any]], dict[str, Any]] | None:
+        """Return the handler and the schema of a registered tool."""
+        handler = self._tools.get(name)
+        if handler is None:
+            return None
+        return handler, self._schemas.get(name, {})
+
     def execute(
         self,
         name: str,

@@ -1,0 +1,277 @@
+"""ReAct (reason + act) tool-calling support for the Synap gateway.
+
+Two tool-call dialects are supported:
+
+* the Qwen/Llama inline format emitted by the local GGUF models::
+
+      <tool_call>{"name": "web_search", "arguments": {"query": "kuzu"}}</tool_call>
+
+* the OpenAI standard ``choices[].delta.tool_calls`` array.
+
+The module owns the parsing, the stream sanitiser (so the raw tool markup
+never reaches the user interface) and the observation formatting; the
+gateway drives the iterative loop.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any, Final, Mapping, Sequence
+
+__all__ = [
+    "ToolCall",
+    "ToolCallStreamParser",
+    "MAX_TOOL_ITERATIONS",
+    "TOOL_CALL_MARKER",
+    "TOOL_CALL_END",
+    "parse_tool_calls",
+    "parse_openai_tool_calls",
+    "parse_tool_call_block",
+    "strip_tool_calls",
+    "format_observation",
+    "tool_event_start",
+    "tool_event_result",
+]
+
+#: Maximum number of tool iterations in a single ReAct loop.
+MAX_TOOL_ITERATIONS: Final[int] = 5
+
+#: Opening marker of the inline tool-call dialect.
+TOOL_CALL_MARKER: Final[str] = "<tool_call>"
+
+#: Closing marker of the inline tool-call dialect.
+TOOL_CALL_END: Final[str] = "</tool_call>"
+
+#: Longest prefix of the marker that may still be completed by the next chunk.
+_MARKER_PREFIXES: Final[tuple[str, ...]] = tuple(
+    TOOL_CALL_MARKER[:index] for index in range(1, len(TOOL_CALL_MARKER) + 1)
+)
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """A tool invocation requested by the model."""
+
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+    raw: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON payload of the call."""
+        return {"name": self.name, "arguments": dict(self.arguments)}
+
+
+def _loads_arguments(value: Any) -> dict[str, Any]:
+    """Coerce tool arguments into a mapping."""
+    if isinstance(value, Mapping):
+        return {str(key): item for key, item in value.items()}
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {"input": value}
+        if isinstance(parsed, Mapping):
+            return {str(key): item for key, item in parsed.items()}
+        return {"input": parsed}
+    return {}
+
+
+def parse_tool_call_block(block: str) -> ToolCall | None:
+    """Parse the JSON body of a single ``<tool_call>`` block."""
+    text = block.strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    name = str(payload.get("name") or payload.get("tool") or "").strip()
+    if not name:
+        return None
+    arguments = _loads_arguments(
+        payload.get("arguments", payload.get("parameters", payload.get("args")))
+    )
+    return ToolCall(name=name, arguments=arguments, raw=text)
+
+
+def parse_tool_calls(text: str) -> list[ToolCall]:
+    """Return every inline tool call contained in ``text``."""
+    calls: list[ToolCall] = []
+    if not text:
+        return calls
+    remainder = text
+    while True:
+        start = remainder.find(TOOL_CALL_MARKER)
+        if start < 0:
+            break
+        remainder = remainder[start + len(TOOL_CALL_MARKER) :]
+        end = remainder.find(TOOL_CALL_END)
+        if end < 0:
+            break
+        call = parse_tool_call_block(remainder[:end])
+        if call is not None:
+            calls.append(call)
+        remainder = remainder[end + len(TOOL_CALL_END) :]
+    return calls
+
+
+def parse_openai_tool_calls(payload: Mapping[str, Any]) -> list[ToolCall]:
+    """Return the tool calls of an OpenAI style response or delta."""
+    calls: list[ToolCall] = []
+    choices = payload.get("choices")
+    if not isinstance(choices, Sequence):
+        return calls
+    for choice in choices:
+        if not isinstance(choice, Mapping):
+            continue
+        delta = choice.get("delta")
+        message = choice.get("message")
+        source: Any = delta if isinstance(delta, Mapping) else message
+        if not isinstance(source, Mapping):
+            continue
+        raw_calls = source.get("tool_calls")
+        if not isinstance(raw_calls, Sequence):
+            continue
+        for raw_call in raw_calls:
+            if not isinstance(raw_call, Mapping):
+                continue
+            function = raw_call.get("function")
+            if not isinstance(function, Mapping):
+                continue
+            name = str(function.get("name") or "").strip()
+            if not name:
+                continue
+            calls.append(
+                ToolCall(
+                    name=name,
+                    arguments=_loads_arguments(function.get("arguments")),
+                    raw=json.dumps(dict(function), default=str),
+                )
+            )
+    return calls
+
+
+def strip_tool_calls(text: str) -> str:
+    """Remove the inline tool-call blocks from a model answer."""
+    if not text or TOOL_CALL_MARKER not in text:
+        return text
+    cleaned = re.sub(
+        re.escape(TOOL_CALL_MARKER) + r".*?" + re.escape(TOOL_CALL_END),
+        "",
+        text,
+        flags=re.DOTALL,
+    )
+    return cleaned.strip()
+
+
+def format_observation(tool: str, result: Mapping[str, Any]) -> str:
+    """Render a tool result as the observation injected into the buffer."""
+    status = str(result.get("status", "unknown"))
+    payload: dict[str, Any] = {
+        "tool": tool,
+        "status": status,
+    }
+    for key in ("stdout", "stderr", "output", "results", "total_found", "exit_code", "error"):
+        if key in result:
+            payload[key] = result[key]
+    return f"[OBSERVATION] tool={tool} status={status} " + json.dumps(
+        payload, default=str
+    )[:2000]
+
+
+def tool_event_start(call: ToolCall) -> dict[str, Any]:
+    """Return the SSE telemetry payload announcing a tool call."""
+    return {
+        "type": "tool_call_start",
+        "tool": call.name,
+        "arguments": dict(call.arguments),
+    }
+
+
+def tool_event_result(
+    call: ToolCall,
+    result: Mapping[str, Any],
+    duration_ms: float,
+) -> dict[str, Any]:
+    """Return the SSE telemetry payload carrying the tool result."""
+    output: Any = result.get("output")
+    if output is None:
+        output = {
+            key: value
+            for key, value in result.items()
+            if key not in {"tool", "status", "elapsed_ms"}
+        }
+    return {
+        "type": "tool_call_result",
+        "tool": call.name,
+        "status": str(result.get("status", "unknown")),
+        "output": output,
+        "duration_ms": round(float(duration_ms), 2),
+        "error": result.get("error"),
+    }
+
+
+class ToolCallStreamParser:
+    """Incrementally extracts inline tool calls from a token stream.
+
+    The parser forwards only the *safe* text: everything after a
+    ``<tool_call>`` marker is held back until the block is complete, so the
+    raw tool markup never reaches the chat view.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self.calls: list[ToolCall] = []
+
+    def feed(self, chunk: str) -> str:
+        """Consume a streamed chunk and return the text safe to forward."""
+        if not chunk:
+            return ""
+        self._buffer += chunk
+        return self._drain(final=False)
+
+    def flush(self) -> str:
+        """Finish the stream and return any remaining safe text."""
+        remainder = self._drain(final=True)
+        # A truncated block at the end of the stream is reported as text.
+        remainder += self._buffer
+        self._buffer = ""
+        return remainder
+
+    def _drain(self, final: bool) -> str:
+        index = self._buffer.find(TOOL_CALL_MARKER)
+        if index >= 0:
+            head = self._buffer[:index]
+            rest = self._buffer[index + len(TOOL_CALL_MARKER) :]
+            end = rest.find(TOOL_CALL_END)
+            if end < 0:
+                if final:
+                    self._buffer = ""
+                    return head
+                self._buffer = TOOL_CALL_MARKER + rest
+                return head
+            call = parse_tool_call_block(rest[:end])
+            if call is not None:
+                self.calls.append(call)
+            self._buffer = rest[end + len(TOOL_CALL_END) :]
+            return head + self._drain(final)
+        if final:
+            out = self._buffer
+            self._buffer = ""
+            return out
+        keep = 0
+        for prefix in _MARKER_PREFIXES:
+            if self._buffer.endswith(prefix):
+                keep = len(prefix)
+                break
+        if keep:
+            out = self._buffer[:-keep]
+            self._buffer = self._buffer[-keep:]
+            return out
+        out = self._buffer
+        self._buffer = ""
+        return out

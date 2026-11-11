@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, AsyncGenerator, Final, Mapping, Protocol
+from typing import Any, AsyncGenerator, Final, Mapping, Protocol, Sequence
 
 from pipeline.eviction_monitor import HeuristicTokenCounter, TokenCounter
 
@@ -97,6 +97,7 @@ class LlamaServerTransport:
         self.endpoint = endpoint
         self.timeout_sec = timeout_sec
         self.last_finish_reason: str = "stop"
+        self.last_tool_calls: list[dict[str, Any]] = []
 
     @property
     def time_scale(self) -> float:
@@ -156,6 +157,9 @@ class LlamaServerTransport:
                 finish_reason = _extract_finish_reason(event)
                 if finish_reason:
                     self.last_finish_reason = finish_reason
+                tool_calls = _extract_tool_calls(event)
+                if tool_calls:
+                    self.last_tool_calls.extend(tool_calls)
                 text = _extract_text(event)
                 if text:
                     yield text
@@ -176,6 +180,81 @@ def _extract_text(event: Mapping[str, Any]) -> str:
                 if isinstance(content, str):
                     return content
     return ""
+
+
+def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str:
+    """Advertise the available tools inside the prompt.
+
+    The raw ``/v1/completions`` endpoint ignores the OpenAI ``tools`` field,
+    so the catalogue is injected into the system section of the ChatML
+    prompt. The block is constant for a given tool set, so the cached prefix
+    stays stable across turns.
+    """
+    if not tools:
+        return prompt
+    lines: list[str] = []
+    for tool in tools:
+        function = tool.get("function") if isinstance(tool, Mapping) else None
+        if not isinstance(function, Mapping):
+            continue
+        name = str(function.get("name") or "")
+        if not name:
+            continue
+        description = str(function.get("description") or "").strip()
+        parameters = function.get("parameters")
+        lines.append(
+            f"- {name}: {description} | arguments: "
+            + json.dumps(parameters, default=str, separators=(",", ":"))
+            if isinstance(parameters, Mapping)
+            else f"- {name}: {description}"
+        )
+    if not lines:
+        return prompt
+    block = (
+        "\n[AVAILABLE TOOLS]\n"
+        + "\n".join(lines)
+        + "\nTo call a tool emit exactly: "
+        '<tool_call>{"name": "<tool>", "arguments": {...}}</tool_call>\n'
+    )
+    system_marker = "<|im_start|>system\n"
+    if system_marker in prompt:
+        return prompt.replace(system_marker, system_marker + block, 1)
+    return block + prompt
+
+
+def _extract_tool_calls(event: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Extract the OpenAI standard ``tool_calls`` of a streamed event."""
+    calls: list[dict[str, Any]] = []
+    choices = event.get("choices")
+    if not isinstance(choices, list):
+        return calls
+    for choice in choices:
+        if not isinstance(choice, Mapping):
+            continue
+        delta = choice.get("delta")
+        message = choice.get("message")
+        source: Any = delta if isinstance(delta, Mapping) else message
+        if not isinstance(source, Mapping):
+            continue
+        raw_calls = source.get("tool_calls")
+        if not isinstance(raw_calls, list):
+            continue
+        for raw_call in raw_calls:
+            if not isinstance(raw_call, Mapping):
+                continue
+            function = raw_call.get("function")
+            if not isinstance(function, Mapping):
+                continue
+            name = str(function.get("name") or "")
+            if not name:
+                continue
+            calls.append(
+                {
+                    "name": name,
+                    "arguments": function.get("arguments"),
+                }
+            )
+    return calls
 
 
 def _extract_finish_reason(event: Mapping[str, Any]) -> str:
@@ -359,6 +438,11 @@ class InferenceClient:
         """The transport in use (real server or simulator)."""
         return self._transport
 
+    @property
+    def last_tool_calls(self) -> list[dict[str, Any]]:
+        """Tool calls requested by the model during the last stream."""
+        return list(getattr(self._transport, "last_tool_calls", []) or [])
+
     # ------------------------------------------------------------------
     # Completion
     # ------------------------------------------------------------------
@@ -367,6 +451,7 @@ class InferenceClient:
         prompt: str,
         max_tokens: int = 2048,
         temperature: float = 0.2,
+        tools: list[dict[str, Any]] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Stream a completion, yielding the text chunks as they arrive.
 
@@ -380,7 +465,7 @@ class InferenceClient:
         if max_tokens == 0:
             raise ValueError("max_tokens must be positive or negative (unbounded)")
         payload: dict[str, Any] = {
-            "prompt": format_chatml_prompt(prompt),
+            "prompt": _inject_tool_catalog(format_chatml_prompt(prompt), tools or []),
             "max_tokens": max_tokens,
             "temperature": temperature,
             "stream": True,
@@ -388,6 +473,8 @@ class InferenceClient:
         }
         if self.model:
             payload["model"] = self.model
+        if tools:
+            payload["tools"] = list(tools)
 
         digest = prefix_digest(prompt)
         prefix_cached = (

@@ -442,6 +442,36 @@ class ChatSession:
         self._record_turn("ASSISTANT", reply, target)
         self._sync_index()
 
+    async def stream_raw(
+        self,
+        prompt: str,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.2,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncGenerator[str, None]:
+        """Stream a completion without recording the conversation.
+
+        The ReAct loop uses it to obtain an intermediate model turn (which may
+        request a tool) before the conversation is committed.
+        """
+        async for chunk in self.client.stream_completion(
+            prompt, max_tokens=max_tokens, temperature=temperature, tools=tools
+        ):
+            yield chunk
+
+    def record_turn(
+        self,
+        role: str,
+        content: str,
+        universe_id: str | None = None,
+    ) -> None:
+        """Record a turn in the rolling buffer of a universe.
+
+        The ReAct loop injects the tool observations as ``TOOL`` turns so the
+        resumed generation sees the evidence in its context.
+        """
+        self._record_turn(role, content, universe_id or self.universe_id)
+
     async def send_message(
         self,
         user_text: str,

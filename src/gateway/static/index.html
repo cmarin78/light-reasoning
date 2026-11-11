@@ -387,6 +387,48 @@
   }
   .composer select:focus { border-color: var(--accent); color: var(--fg); }
 
+  /* tool call blocks */
+  .tool-block {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    margin-bottom: 10px;
+    overflow: hidden;
+  }
+  .tool-head {
+    display: flex; align-items: center; gap: 9px;
+    padding: 8px 11px; cursor: pointer; user-select: none;
+    font-size: 12.8px;
+  }
+  .tool-head:hover { background: rgba(34, 211, 238, 0.07); }
+  .tool-icon { font-size: 14px; flex: none; }
+  .tool-name { font-family: var(--mono); color: var(--fg); flex: 1; }
+  .tool-status {
+    font-size: 10.5px; letter-spacing: 0.6px; text-transform: uppercase;
+    padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border-soft);
+    color: var(--fg-muted);
+  }
+  .tool-status.running { color: var(--accent); border-color: rgba(34, 211, 238, 0.45); }
+  .tool-status.success { color: var(--ok); border-color: rgba(34, 197, 94, 0.45); }
+  .tool-status.error { color: var(--danger); border-color: rgba(239, 68, 68, 0.5); }
+  .tool-ms { font-family: var(--mono); font-size: 11px; color: var(--fg-dim); }
+  .tool-caret { color: var(--fg-dim); font-size: 10px; transition: transform 0.15s ease; }
+  .tool-block.open .tool-caret { transform: rotate(90deg); }
+  .tool-body { display: none; padding: 0 11px 11px; }
+  .tool-block.open .tool-body { display: block; }
+  .tool-section-title {
+    font-size: 10px; letter-spacing: 0.8px; text-transform: uppercase;
+    color: var(--fg-dim); margin: 8px 0 4px;
+  }
+  .tool-args, .tool-output {
+    font-family: var(--mono); font-size: 11.6px; line-height: 1.5;
+    background: #0f0f12; border: 1px solid var(--border); border-radius: 7px;
+    padding: 8px 10px; white-space: pre-wrap; word-break: break-word;
+    max-height: 260px; overflow: auto; color: var(--fg-muted);
+  }
+  .tool-output.stderr { color: #fca5a5; }
+  .tool-output.error { color: #fca5a5; }
+
   .finish-note {
     margin-top: 9px; padding: 8px 11px; border-radius: var(--radius-sm);
     font-size: 12.3px; display: flex; align-items: center; gap: 8px;
@@ -1283,6 +1325,74 @@
     return false;
   }
 
+  const TOOL_ICONS = {
+    web_search: "🔍",
+    host_cli: "💻",
+    docker_sandbox: "🐳",
+  };
+
+  function toolIcon(name) {
+    return TOOL_ICONS[name] || "🛠️";
+  }
+
+  function renderToolCall(container, payload) {
+    const tool = String(payload.tool || "tool");
+    const block = document.createElement("div");
+    block.className = "tool-block";
+    block.dataset.tool = tool;
+
+    const head = document.createElement("div");
+    head.className = "tool-head";
+    head.innerHTML =
+      '<span class="tool-icon"></span>' +
+      '<span class="tool-name"></span>' +
+      '<span class="tool-status">running</span>' +
+      '<span class="tool-ms"></span>' +
+      '<span class="tool-caret">▶</span>';
+    head.querySelector(".tool-icon").textContent = toolIcon(tool);
+    head.querySelector(".tool-name").textContent = tool;
+    head.addEventListener("click", function () { block.classList.toggle("open"); });
+    block.appendChild(head);
+
+    const body = document.createElement("div");
+    body.className = "tool-body";
+    body.innerHTML =
+      '<div class="tool-section-title">Arguments</div><div class="tool-args"></div>' +
+      '<div class="tool-section-title">Output</div><div class="tool-output">running…</div>';
+    body.querySelector(".tool-args").textContent = JSON.stringify(payload.arguments || {}, null, 2);
+    block.appendChild(body);
+
+    container.appendChild(block);
+    return block;
+  }
+
+  function updateToolCall(block, payload) {
+    if (!block) return;
+    const status = String(payload.status || "unknown");
+    const statusNode = block.querySelector(".tool-status");
+    if (statusNode) {
+      statusNode.textContent = status;
+      statusNode.className = "tool-status " + status;
+    }
+    const duration = block.querySelector(".tool-ms");
+    if (duration && payload.duration_ms !== undefined) {
+      duration.textContent = Number(payload.duration_ms).toFixed(0) + " ms";
+    }
+    const output = block.querySelector(".tool-output");
+    if (output) {
+      const value = payload.output !== undefined ? payload.output : payload.error;
+      output.textContent =
+        typeof value === "string" ? value : JSON.stringify(value ?? {}, null, 2);
+      output.className = "tool-output" + (status === "error" ? " error" : "");
+      if (payload.stderr) {
+        const stderr = document.createElement("div");
+        stderr.className = "tool-output stderr";
+        stderr.textContent = String(payload.stderr);
+        output.parentNode.insertBefore(stderr, output.nextSibling);
+      }
+    }
+  }
+
   function renderFinishNote(container, kind, text, onContinue) {
     const note = document.createElement("div");
     note.className = "finish-note " + kind;
@@ -1487,6 +1597,9 @@
     el.threadView.appendChild(node);
     const content = node.querySelector(".content");
     const bubble = node.querySelector(".bubble");
+    const toolHost = document.createElement("div");
+    toolHost.className = "tool-host";
+    bubble.insertBefore(toolHost, content);
 
     setStreaming(true);
     el.prompt.value = "";
@@ -1549,7 +1662,8 @@
               function (reason, meta) {
                 assistant.finish_reason = reason;
                 assistant.telemetry = meta;
-              }
+              },
+              toolHost
             );
           }
           boundary = pending.indexOf("\n\n");
@@ -1621,12 +1735,30 @@
     send("Continue exactly where you stopped, without repeating the text you already produced.");
   }
 
-  function handleFrame(payload, content, bubble, onTelemetry, onFinish) {
+  function handleFrame(payload, content, bubble, onTelemetry, onFinish, toolHost) {
     if (payload === "[DONE]") return;
     let event;
     try {
       event = JSON.parse(payload);
     } catch (error) {
+      return;
+    }
+    // Tool telemetry: the ReAct loop announces and resolves tool calls.
+    if (event.type === "tool_call_start") {
+      if (toolHost) {
+        const block = renderToolCall(toolHost, event);
+        toolHost.dataset.lastTool = String(event.tool || "");
+        toolHost._synapBlocks = toolHost._synapBlocks || {};
+        toolHost._synapBlocks[String(event.tool || "")] = block;
+      }
+      return;
+    }
+    if (event.type === "tool_call_result") {
+      if (toolHost) {
+        const blocks = toolHost._synapBlocks || {};
+        const block = blocks[String(event.tool || "")];
+        updateToolCall(block, event);
+      }
       return;
     }
     if (event.synap) {

@@ -32,6 +32,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from cli.chat_session import ChatSession
+from mcp.registry import default_registry
+
+from .react import (
+    MAX_TOOL_ITERATIONS,
+    ToolCall,
+    ToolCallStreamParser,
+    format_observation,
+    strip_tool_calls,
+    tool_event_result,
+    tool_event_start,
+)
 
 logger = logging.getLogger("synap.gateway")
 
@@ -232,6 +243,150 @@ class SessionManager:
             if self._session is None:
                 return 0
             return len(self._session.known_universes())
+
+
+async def _react_stream(
+    session: Any,
+    prepared: Any,
+    universe_id: str,
+    model_name: str,
+    completion_id: str,
+    created_time: int,
+    max_tokens: int,
+    temperature: float,
+    tools: list[dict[str, Any]] | None = None,
+    max_iterations: int = MAX_TOOL_ITERATIONS,
+) -> AsyncGenerator[str, None]:
+    """Run the autonomous ReAct loop and yield the SSE frames.
+
+    The loop streams the model, detects a tool call (inline ``<tool_call>``
+    markup or the OpenAI ``tool_calls`` array), executes it through the MCP
+    registry, injects the observation into the rolling buffer and resumes the
+    generation. At most ``max_iterations`` tool rounds are performed.
+    """
+    user_text = str(prepared.user_text)
+    # The question enters the rolling buffer once; the loop then appends the
+    # assistant turns and the tool observations.
+    session.record_turn("USER", user_text, universe_id)
+    for iteration in range(max_iterations + 1):
+        parser = ToolCallStreamParser()
+        session.client.last_tool_calls.clear()
+        assistant_text = ""
+        async for chunk in session.stream_raw(
+            prepared.prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            tools=tools,
+        ):
+            safe = parser.feed(chunk)
+            assistant_text += chunk
+            if safe:
+                event = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_time,
+                    "model": model_name,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": safe},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(event)}\n\n"
+        tail = parser.flush()
+        if tail:
+            event = {
+                "id": completion_id,
+                "object": "chat.completion.chunk",
+                "created": created_time,
+                "model": model_name,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": tail},
+                        "finish_reason": None,
+                    }
+                ],
+            }
+            yield f"data: {json.dumps(event)}\n\n"
+
+        calls = list(parser.calls)
+        calls.extend(_openai_calls(session.client.last_tool_calls))
+        if not calls:
+            session.record_turn("ASSISTANT", assistant_text.strip(), universe_id)
+            break
+
+        if iteration >= max_iterations:
+            # Safety valve: stop the loop and let the model answer with what
+            # it has.
+            break
+
+        session.record_turn("ASSISTANT", strip_tool_calls(assistant_text), universe_id)
+        for call in calls:
+            yield _tool_frame(
+                completion_id, created_time, model_name, tool_event_start(call)
+            )
+            started = time.perf_counter()
+            result = default_registry.execute(
+                call.name, call.arguments, universe_id, session
+            )
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            yield _tool_frame(
+                completion_id,
+                created_time,
+                model_name,
+                tool_event_result(call, result, duration_ms),
+            )
+            session.record_turn(
+                "TOOL", format_observation(call.name, result), universe_id
+            )
+
+        # Rebuild the prompt so the resumed generation sees the observation.
+        prepared = session.prepare_turn(user_text, universe_id)
+
+
+def _openai_calls(raw_calls: Sequence[Any]) -> list[ToolCall]:
+    """Convert the transport's tool calls into :class:`ToolCall` objects."""
+    calls: list[ToolCall] = []
+    for raw in raw_calls:
+        if not isinstance(raw, Mapping):
+            continue
+        name = str(raw.get("name") or "").strip()
+        if not name:
+            continue
+        arguments = raw.get("arguments")
+        parsed: dict[str, Any] = {}
+        if isinstance(arguments, Mapping):
+            parsed = {str(key): value for key, value in arguments.items()}
+        elif isinstance(arguments, str) and arguments.strip():
+            try:
+                decoded = json.loads(arguments)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, Mapping):
+                parsed = {str(key): value for key, value in decoded.items()}
+        calls.append(ToolCall(name=name, arguments=parsed, raw=json.dumps(raw, default=str)))
+    return calls
+
+
+def _tool_frame(
+    completion_id: str,
+    created_time: int,
+    model_name: str,
+    payload: Mapping[str, Any],
+) -> str:
+    """Render a tool telemetry frame as an SSE chunk."""
+    event = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created_time,
+        "model": model_name,
+        "choices": [],
+        **dict(payload),
+    }
+    return f"data: {json.dumps(event)}\n\n"
 
 
 def create_app(
@@ -522,6 +677,8 @@ def create_app(
         # A negative budget means "unbounded": the server stops on the model's
         # end-of-sequence token instead of a token limit.
         max_tokens = request.max_tokens if request.max_tokens < 0 else min(request.max_tokens, 32768)
+        # The model is told which tools exist so it can request them.
+        tool_schemas = request.tools or default_registry.get_tool_schemas()
 
         if request.stream:
             async def sse_stream() -> AsyncGenerator[str, None]:
@@ -546,25 +703,18 @@ def create_app(
                 }
                 yield f"data: {json.dumps(initial_chunk)}\n\n"
 
-                async for chunk in session.stream_prepared(
+                async for frame in _react_stream(
+                    session,
                     prepared,
-                    max_tokens=max_tokens,
-                    temperature=request.temperature,
+                    target_universe,
+                    model_name,
+                    completion_id,
+                    created_time,
+                    max_tokens,
+                    request.temperature,
+                    tool_schemas,
                 ):
-                    event = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created_time,
-                        "model": model_name,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": chunk},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    yield f"data: {json.dumps(event)}\n\n"
+                    yield frame
 
                 metrics = session.client.last_metrics
                 finish_reason = metrics.finish_reason if metrics else "stop"
@@ -599,14 +749,34 @@ def create_app(
 
             return StreamingResponse(sse_stream(), media_type="text/event-stream")
 
-        # Non-streaming mode.
+        # Non-streaming mode: the ReAct loop runs identically, the frames are
+        # collected and the tool telemetry is returned in the response.
         collected_chunks: list[str] = []
-        async for chunk in session.stream_prepared(
+        tool_events: list[dict[str, Any]] = []
+        async for frame in _react_stream(
+            session,
             prepared,
-            max_tokens=max_tokens,
-            temperature=request.temperature,
+            target_universe,
+            model_name,
+            completion_id,
+            created_time,
+            max_tokens,
+            request.temperature,
+            tool_schemas,
         ):
-            collected_chunks.append(chunk)
+            payload = frame[len("data: ") :].strip()
+            try:
+                event = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type"):
+                tool_events.append(event)
+                continue
+            choices = event.get("choices") or []
+            if choices:
+                content = choices[0].get("delta", {}).get("content")
+                if content:
+                    collected_chunks.append(str(content))
 
         full_content = "".join(collected_chunks)
         metrics = session.client.last_metrics
@@ -644,6 +814,7 @@ def create_app(
                 "prefix_cached": metrics.prefix_cached if metrics else False,
                 "finish_reason": finish_reason,
                 "unbounded": max_tokens < 0,
+                "tool_events": tool_events,
             },
         }
         return JSONResponse(content=response_body)
