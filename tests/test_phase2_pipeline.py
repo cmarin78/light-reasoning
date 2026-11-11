@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the Agy Phase 2 asynchronous extraction pipeline.
+"""Unit tests for the Synap Phase 2 asynchronous extraction pipeline.
 
 Run with ``python tests/test_phase2_pipeline.py`` (no test runner required).
 """
@@ -457,7 +457,7 @@ def test_pipeline_queue_overflow(graph: KuzuGraphEngine, wal: EpisodicWAL) -> No
 
 
 def main() -> int:
-    workdir = tempfile.mkdtemp(prefix="agy_phase2_tests_")
+    workdir = tempfile.mkdtemp(prefix="synap_phase2_tests_")
     graph = KuzuGraphEngine(os.path.join(workdir, "graph"), buffer_pool_gb=1, num_threads=4)
     wal = EpisodicWAL(os.path.join(workdir, "wal.duckdb"))
     try:

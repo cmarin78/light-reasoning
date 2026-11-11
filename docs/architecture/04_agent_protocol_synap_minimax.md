@@ -1,9 +1,9 @@
-# Operational Specification: Agy & MiniMax Agent Protocol
+# Operational Specification: Synap & MiniMax Agent Protocol
 
 ## 1. Operating Model & Separation of Concerns
 
-Agy is structured on an asymmetric agentic pair:
-- **Agy (Antigravity): Master Orchestrator & Repo Custodian**
+Synap is structured on an asymmetric agentic pair:
+- **Synap Architect (Antigravity): Master Orchestrator & Repo Custodian**
   - Manages runtime execution, state machines, file operations, CLI interactions, and test runners.
   - Enforces architectural invariants, hardware boundary ceilings, and schema integrity.
   - Formulates bounded task contracts and dispatches them to MiniMax.
@@ -11,7 +11,7 @@ Agy is structured on an asymmetric agentic pair:
 - **MiniMax: High-Throughput Generative Engine**
   - Generates dense code implementations, expansive refactors, documentation drafts, and repetitive boilerplate.
   - Parses raw unstructured episodic dialogue into relational triple graphs.
-  - Operates purely within strictly bounded task schemas provided by Agy.
+  - Operates purely within strictly bounded task schemas provided by Synap Architect.
 
 ```
  [User Request]
@@ -45,14 +45,14 @@ Agy is structured on an asymmetric agentic pair:
 
 ## 2. Interface Schemas & JSON Contracts
 
-All communication between Agy and MiniMax must strictly adhere to typed JSON contracts.
+All communication between Synap and MiniMax must strictly adhere to typed JSON contracts.
 
-### 2.1 Task Dispatch Contract (Agy $\rightarrow$ MiniMax)
+### 2.1 Task Dispatch Contract (Synap $\rightarrow$ MiniMax)
 
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "AgyToMiniMaxTaskDispatch",
+  "title": "SynapToMiniMaxTaskDispatch",
   "type": "object",
   "required": [
     "task_id",
@@ -93,7 +93,7 @@ All communication between Agy and MiniMax must strictly adhere to typed JSON con
 }
 ```
 
-### 2.2 Relational Triple Extraction Payload (MiniMax $\rightarrow$ Agy)
+### 2.2 Relational Triple Extraction Payload (MiniMax $\rightarrow$ Synap)
 
 When MiniMax processes evicted conversational turns, it must return relational updates in this explicit format:
 
@@ -164,12 +164,12 @@ When MiniMax processes evicted conversational turns, it must return relational u
 
 ### 2.3 Verification Pass & Audit Gate Schema
 
-Before Agy commits generated files, an automated verification pass evaluates the output:
+Before Synap commits generated files, an automated verification pass evaluates the output:
 
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "AgyVerificationResult",
+  "title": "SynapVerificationResult",
   "type": "object",
   "required": ["task_id", "passed", "checks", "action_taken"],
   "properties": {
@@ -198,7 +198,7 @@ Before Agy commits generated files, an automated verification pass evaluates the
 
 ## 3. Rollback & Fault Tolerance Procedures
 
-If MiniMax emits an output that fails verification, Agy enforces deterministic rollback:
+If MiniMax emits an output that fails verification, Synap enforces deterministic rollback:
 
 1. **Failure Classification:**
    - **Schema Breach:** Payload violates required JSON types $\rightarrow$ Automatic retry with explicit schema correction prompt.

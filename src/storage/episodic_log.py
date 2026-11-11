@@ -1,4 +1,4 @@
-"""Append-only episodic write-ahead log (Agy, Phase 1).
+"""Append-only episodic write-ahead log (Synap, Phase 1).
 
 Raw conversational turns are stored verbatim in an embedded DuckDB database.
 The graph layer only keeps a pointer (``raw_storage_ref``) plus a content hash

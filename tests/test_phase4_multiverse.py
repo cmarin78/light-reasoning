@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the Agy Phase 4 multiverse engine.
+"""Unit tests for the Synap Phase 4 multiverse engine.
 
 Run with ``python tests/test_phase4_multiverse.py`` (no test runner required).
 """
@@ -388,7 +388,7 @@ def test_universe_branching(graph: KuzuGraphEngine, engine: MultiverseEngine) ->
 
 
 def main() -> int:
-    workdir = tempfile.mkdtemp(prefix="agy_phase4_tests_")
+    workdir = tempfile.mkdtemp(prefix="synap_phase4_tests_")
     graph = KuzuGraphEngine(os.path.join(workdir, "graph"), buffer_pool_gb=1, num_threads=4)
     wal = EpisodicWAL(os.path.join(workdir, "wal.duckdb"))
     vector_index = VectorIndex(dimensions=16, capacity=1_000)

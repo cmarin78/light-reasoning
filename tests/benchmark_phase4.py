@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 4 compliance benchmark for the Agy multiverse engine.
+"""Phase 4 compliance benchmark for the Synap multiverse engine.
 
 Builds a 25,000-concept canonical ontology shared by 50 simultaneous
 universes, records cross-universe failures and measures the latency of the
@@ -65,7 +65,7 @@ def _build_ontology(graph: KuzuGraphEngine) -> list[str]:
 
 
 def _run() -> dict[str, Any]:
-    workdir = tempfile.mkdtemp(prefix="agy_phase4_bench_")
+    workdir = tempfile.mkdtemp(prefix="synap_phase4_bench_")
     report: dict[str, Any] = {"gates": {}, "metrics": {}}
     failures: list[str] = []
 
@@ -81,6 +81,10 @@ def _run() -> dict[str, Any]:
         rng = np.random.default_rng(4242)
         embeddings = rng.standard_normal((CONCEPT_COUNT, DIMENSIONS)).astype(np.float32)
         embeddings /= np.linalg.norm(embeddings, axis=1, keepdims=True)
+
+        # Warm-up single resolution to populate USearch query context and Kùzu buffer pool pages
+        engine.start_session("univ-warmup", "Warmup Universe")
+        engine.resolve_concept("univ-warmup", "warmup concept", "warmup", embeddings[0])
 
         # 50 simultaneous universes bridging onto the shared ontology.
         resolution_latencies: list[float] = []

@@ -1,6 +1,6 @@
-"""Empirical conflict arbitration (Agy, Phase 4).
+"""Empirical conflict arbitration (Synap, Phase 4).
 
-When two universes assert contradictory conclusions, Agy does not average
+When two universes assert contradictory conclusions, Synap does not average
 them: it applies the evidence hierarchy of the multiverse architecture doc
 (section 5).
 

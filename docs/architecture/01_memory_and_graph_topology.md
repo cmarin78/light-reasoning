@@ -2,7 +2,7 @@
 
 ## 1. Overview & System Rationale
 
-Agy decouples short-term prefrontal working memory from persistent associative memory. Rather than compressing long conversation histories into lossy prose summaries, Agy ingests every evicted interaction into a structured, typed property graph stored in **KùzuDB** (an embedded, columnar, in-process graph database).
+Synap decouples short-term prefrontal working memory from persistent associative memory. Rather than compressing long conversation histories into lossy prose summaries, Synap ingests every evicted interaction into a structured, typed property graph stored in **KùzuDB** (an embedded, columnar, in-process graph database).
 
 This document establishes:
 1. The KùzuDB graph schema (DDL and Cypher specifications).
@@ -150,7 +150,7 @@ stateDiagram-v2
 
 ## 4. Mathematical Model: Decay, Reinforcement & Spreading Activation
 
-Agy's memory dynamics rely on biological Hebbian learning principles adjusted for artificial inference.
+Synap's memory dynamics rely on biological Hebbian learning principles adjusted for artificial inference.
 
 ### 4.1 Temporal Hebbian Synaptic Weight Updating
 
@@ -199,7 +199,7 @@ The spreading activation traversal runs in parallel on the Ryzen 9950X, completi
 
 ```python
 """
-Agy Spreading Activation Engine
+Synap Spreading Activation Engine
 Executes vectorized graph traversal over KùzuDB memory tables.
 """
 

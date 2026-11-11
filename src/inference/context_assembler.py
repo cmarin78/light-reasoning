@@ -1,4 +1,4 @@
-"""Deterministic 60k context assembler (Agy, Phase 3).
+"""Deterministic 60k context assembler (Synap, Phase 3).
 
 The assembler renders the four functional zones of the working context:
 

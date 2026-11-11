@@ -1,7 +1,7 @@
 <div align="center">
-  <img src="assets/banner.jpg" alt="Agy: Universal Reasoning Graph & Infinite Context Orchestrator" width="100%" />
+  <img src="assets/banner.jpg" alt="Synap: Universal Reasoning Graph & Infinite Context Orchestrator" width="100%" />
 
-  # Agy: Universal Reasoning Graph & Infinite Context Orchestrator
+  # Synap: Universal Reasoning Graph & Infinite Context Orchestrator
   
   [![Architecture: Cognitive Memory](https://img.shields.io/badge/Architecture-Cognitive%20Graph-blue.svg)](docs/architecture/01_memory_and_graph_topology.md)
   [![Storage: Embedded KùzuDB](https://img.shields.io/badge/Storage-Embedded%20KùzuDB-green.svg)](docs/architecture/01_memory_and_graph_topology.md)
@@ -12,7 +12,7 @@
   [![Hardware: Asymmetric Hybrid](https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-orange.svg)](PROJECT_CHARTER.md)
 </div>
 
-**Agy** is a locally hosted, high-throughput cognitive engine and infinite-context orchestrator. Rather than relying on brute-force context expansion (lossy, high-latency token stuffing), Agy implements a biological, dual-memory model: a high-speed prefrontal working buffer (60k tokens) decoupled from a persistent, structured, cross-universe knowledge graph executed entirely in embedded, in-process databases.
+**Synap** is a locally hosted, high-throughput cognitive engine and infinite-context orchestrator. Rather than relying on brute-force context expansion (lossy, high-latency token stuffing), Synap implements a biological, dual-memory model: a high-speed prefrontal working buffer (60k tokens) decoupled from a persistent, structured, cross-universe knowledge graph executed entirely in embedded, in-process databases.
 
 ---
 
@@ -80,7 +80,7 @@ Standard industry approaches attempt to expand LLM context windows to 1M+ tokens
 2. **Attention Dilution ("Needle in a Haystack" Degradation):** Dense context masks causal relationships, increases hallucination rates, and fails to penalize previously identified dead-ends.
 3. **Lossy Text Summarization:** Periodic text compression strips precise state assertions, code diffs, and topological decisions.
 
-**Agy replaces brute-force stuffing with structured cognitive dynamics:**
+**Synap replaces brute-force stuffing with structured cognitive dynamics:**
 - **Prefrontal Working Memory:** Fixed 60k-token dynamic window kept strictly aligned with GPU prefix caches for near-instant prefill.
 - **Relational Graph Consolidation:** Turns falling off the active buffer are converted by multi-threaded background workers into relational triples, state invariants, and causal links in an embedded graph database (**KùzuDB**).
 - **Spreading Activation Retrieval:** Subgraphs are dynamically injected based on activation energy, temporal decay, and **penalty-weighted dead ends**, preventing repeated mistakes across sessions.
@@ -90,7 +90,7 @@ Standard industry approaches attempt to expand LLM context windows to 1M+ tokens
 
 ## Target Hardware Topology Matrix
 
-Agy is specifically engineered to saturate asymmetric workstation hardware:
+Synap is specifically engineered to saturate asymmetric workstation hardware:
 
 | Component | Target Hardware | Allocation & Workload | Latency / Memory Boundaries |
 | :--- | :--- | :--- | :--- |
@@ -101,13 +101,13 @@ Agy is specifically engineered to saturate asymmetric workstation hardware:
 
 ---
 
-## Collaborative Agent Model: Agy + MiniMax
+## Collaborative Agent Model: Synap Architect (Antigravity) + MiniMax
 
-Agy establishes a strict bifurcation between architectural orchestration and dense generative volume:
+Synap establishes a strict bifurcation between architectural orchestration and dense generative volume:
 
 ```
 +-------------------------------------------------------+
-|                 AGY (Antigravity)                     |
+|             SYNAP ARCHITECT (Antigravity)             |
 |           Lead System Architect & Custodian           |
 |  - CLI & State Machine Supervisor                     |
 |  - Graph Schema & Contract Enforcement               |
@@ -127,7 +127,7 @@ Agy establishes a strict bifurcation between architectural orchestration and den
              Returns Structured Output Payload
                            v
 +-------------------------------------------------------+
-|  AGY AUDIT GATE: Schema Validation -> AST Check -> Git|
+|  AUDIT GATE: Schema Validation -> AST Check -> Git    |
 +-------------------------------------------------------+
 ```
 
@@ -141,5 +141,10 @@ Explore the complete foundational architecture and development guides:
 - [01. Memory & Graph Topology](docs/architecture/01_memory_and_graph_topology.md) - KùzuDB Cypher schema, node lifecycles, and Hebbian spreading activation algorithms.
 - [02. Context Engine & UX Pipeline](docs/architecture/02_context_engine_and_ux_pipeline.md) - 60k token window budgeting, prefix cache alignment, and speculative decoding.
 - [03. Cross-Session Multiverse](docs/architecture/03_cross_session_multiverse.md) - Multi-universe branch isolation, canonical cross-linking, and dead-end propagation.
-- [04. Agent Protocol: Agy + MiniMax](docs/architecture/04_agent_protocol_agy_minimax.md) - Formal JSON schemas, contract lifecycles, and validation rollbacks.
-- [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - 4-phase rollout plan and KPI metrics.
+- [04. Agent Protocol: Synap + MiniMax](docs/architecture/04_agent_protocol_synap_minimax.md) - Formal JSON schemas, contract lifecycles, and validation rollbacks.
+- [05. Phase 1 Storage Substrate](docs/architecture/05_phase1_storage_implementation.md) - KùzuDB embedded graph, USearch HNSW, DuckDB WAL implementation.
+- [06. Phase 2 Async Pipeline](docs/architecture/06_phase2_pipeline_implementation.md) - Eviction monitor, triple extractor, Hebbian decay daemon.
+- [07. Phase 3 Context Engine](docs/architecture/07_phase3_context_engine_implementation.md) - 4-zone prompt assembler, llama-server manager, streaming client.
+- [08. Phase 4 Multiverse Engine](docs/architecture/08_phase4_multiverse_implementation.md) - Universe branching, canonical concept bridging, dead-end propagation.
+- [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - Phased rollout and KPI metrics.
+- [QA & Stress Testing Framework](docs/testing/01_stress_and_quality_framework.md) - Cognitive NIAH, VRAM saturation, latency benchmarks.

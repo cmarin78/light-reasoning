@@ -1,4 +1,4 @@
-"""``llama-server`` subprocess supervisor (Agy, Phase 3).
+"""``llama-server`` subprocess supervisor (Synap, Phase 3).
 
 Owns the lifecycle of the local inference server: it builds the exact
 argument vector required by the hardware baseline (RTX 4060 Ti, 16 GB VRAM,

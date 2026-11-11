@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 3 compliance benchmark for the Agy context engine and inference path.
+"""Phase 3 compliance benchmark for the Synap context engine and inference path.
 
 Simulates a full 60k working context (immutable prefix + injected subgraph +
 rolling episodic buffer + user prompt), measures the assembly latency and the

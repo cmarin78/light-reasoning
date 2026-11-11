@@ -1,4 +1,4 @@
-"""Unified multiverse orchestrator (Agy, Phase 4).
+"""Unified multiverse orchestrator (Synap, Phase 4).
 
 Combines the four multiverse services into one façade:
 

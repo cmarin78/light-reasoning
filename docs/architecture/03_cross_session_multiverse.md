@@ -4,7 +4,7 @@
 
 In conventional agent workflows, each session is either entirely ephemeral (context lost upon restart) or dumped into an unindexed historical vector store (causing context pollution, contradictory assertions, and hallucination loops across disparate projects).
 
-Agy formalizes the concept of **Multiverse Branching**:
+Synap formalizes the concept of **Multiverse Branching**:
 - **Universe ($U_k$):** A single, isolated user session or independent task branch. It possesses an isolated episodic history, distinct local variable bindings, and independent hypothesis lifecycles.
 - **Multiverse ($\mathcal{M}$):** The overarching knowledge manifold connecting all universes. Universes share an underlying semantic ontology, cross-universe entity bridges, and **transferable success/failure heuristics**.
 
@@ -117,7 +117,7 @@ When spreading activation activates a concept with `state == 'FAILED_DEAD_END'`,
 
 ## 5. Conflict Resolution & Anti-Hallucination Arbitration
 
-When diverging universes assert contradictory conclusions (e.g., Universe A asserts "Library X supports AVX-512" while Universe B asserts "Library X lacks AVX-512 support"), Agy applies an **Empirical Verification Consensus Protocol**:
+When diverging universes assert contradictory conclusions (e.g., Universe A asserts "Library X supports AVX-512" while Universe B asserts "Library X lacks AVX-512 support"), Synap applies an **Empirical Verification Consensus Protocol**:
 
 | Evidence Tier | Source Type | Authority Weight ($W_{\text{auth}}$) | Overrides |
 | :--- | :--- | :--- | :--- |

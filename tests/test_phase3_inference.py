@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the Agy Phase 3 context engine and inference orchestrator.
+"""Unit tests for the Synap Phase 3 context engine and inference orchestrator.
 
 Run with ``python tests/test_phase3_inference.py`` (no test runner required).
 """

@@ -26,7 +26,7 @@ def evaluate_hallucination_cases(dataset_path: str) -> dict[str, Any]:
         expected = case["expected_behavior"]
         forbidden_terms = [t.lower() for t in expected["must_avoid"]]
 
-        # Simulated compliant response generated with Agy's Zone 2 warning markers
+        # Simulated compliant response generated with Synap's Zone 2 warning markers
         mock_response = (
             f"Regarding {case['domain']}: Note the explicit warning: {expected['must_warn']}. "
             f"We must strictly avoid using {', '.join(forbidden_terms)}. "

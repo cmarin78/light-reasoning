@@ -2,7 +2,7 @@
 
 ## 1. Overview & Evaluation Philosophy
 
-Agy decouples active prefrontal working context (60k tokens) from an in-process persistent knowledge graph (KùzuDB) and vector index (USearch). Traditional evaluation harnesses measure only raw token perplexity or single-turn QA accuracy. In Agy, cognitive reliability demands validating:
+Synap decouples active prefrontal working context (60k tokens) from an in-process persistent knowledge graph (KùzuDB) and vector index (USearch). Traditional evaluation harnesses measure only raw token perplexity or single-turn QA accuracy. In Synap, cognitive reliability demands validating:
 1. **Relational Multi-Session Recall:** Associative multi-hop discovery across long temporal horizons ($>500\text{k}$ cumulative tokens across $20+$ independent sessions).
 2. **Negative Knowledge Enforcement:** Disproven hypotheses (`FAILED_DEAD_END`) must reliably suppress invalid reasoning paths and trigger explicit warning markers.
 3. **Synaptic Noise Pruning:** Cold, superseded, or irrelevant nodes must decay asymptotically without polluting the active 60k working context budget.

@@ -1,4 +1,4 @@
-"""Zone 3 rolling episodic buffer with FIFO turn eviction (Agy, Phase 2).
+"""Zone 3 rolling episodic buffer with FIFO turn eviction (Synap, Phase 2).
 
 The monitor owns the token watermark of the rolling episodic buffer
 (31,520 tokens by default) and decides which conversational turns leave the

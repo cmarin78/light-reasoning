@@ -1,4 +1,4 @@
-"""Agy Phase 4 multiverse: isolated universes, canonical bridges, negative transfer."""
+"""Synap Phase 4 multiverse: isolated universes, canonical bridges, negative transfer."""
 
 from .conflict_arbitration import (
     ASSERTION_CONTRACT,

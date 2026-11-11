@@ -1,4 +1,4 @@
-"""Hebbian synaptic decay and compaction (Agy, Phase 2).
+"""Hebbian synaptic decay and compaction (Synap, Phase 2).
 
 Implements the temporal weight law of the memory architecture doc::
 

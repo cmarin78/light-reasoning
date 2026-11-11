@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 2 compliance benchmark for the Agy asynchronous ingestion pipeline.
+"""Phase 2 compliance benchmark for the Synap asynchronous ingestion pipeline.
 
 Simulates a 500-turn conversation that overflows the 31,520-token Zone 3
 rolling buffer, measures the background ingestion latency per turn and the
@@ -72,7 +72,7 @@ def _build_turns(count: int) -> list[dict[str, Any]]:
 
 
 def _run() -> dict[str, Any]:
-    workdir = tempfile.mkdtemp(prefix="agy_phase2_bench_")
+    workdir = tempfile.mkdtemp(prefix="synap_phase2_bench_")
     report: dict[str, Any] = {"workdir": workdir, "gates": {}, "metrics": {}}
     failures: list[str] = []
 

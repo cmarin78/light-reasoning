@@ -1,4 +1,4 @@
-"""Asynchronous multi-threaded extraction and ingestion pipeline (Agy, Phase 2).
+"""Asynchronous multi-threaded extraction and ingestion pipeline (Synap, Phase 2).
 
 Evicted turns leave the synchronous working context and are digested in the
 background: raw turns are written to the episodic WAL, relational triples are
@@ -122,7 +122,7 @@ class AsyncExtractionPipeline:
         self._stop_event.clear()
         self._executor = ThreadPoolExecutor(
             max_workers=self.max_workers,
-            thread_name_prefix="agy-extract",
+            thread_name_prefix="synap-extract",
         )
         for _ in range(self.max_workers):
             self._executor.submit(self._worker_loop)

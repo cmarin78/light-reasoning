@@ -22,7 +22,7 @@ def evaluate_retrieval(dataset_path: str) -> dict[str, Any]:
     with open(dataset_path, "r", encoding="utf-8") as f:
         cases = json.load(f)
 
-    workdir = tempfile.mkdtemp(prefix="agy_eval_retrieval_")
+    workdir = tempfile.mkdtemp(prefix="synap_eval_retrieval_")
     try:
         db_path = os.path.join(workdir, "kuzu")
         graph = KuzuGraphEngine(db_path=db_path, buffer_pool_gb=2, num_threads=8)

@@ -2,11 +2,11 @@
 
 ## 1. Roadmap Architecture
 
-The engineering plan for Agy is organized into four sequential phases, progressing from the embedded data substrate to the full multi-session cognitive reasoning engine.
+The engineering plan for Synap is organized into four sequential phases, progressing from the embedded data substrate to the full multi-session cognitive reasoning engine.
 
 ```mermaid
 gantt
-    title Agy Implementation Roadmap
+    title Synap Implementation Roadmap
     dateFormat  YYYY-MM-DD
     section Phase 1: Substrate
     KùzuDB Schema & In-Process DDL            :done,    p1_1, 2026-11-15, 7d
@@ -77,7 +77,7 @@ gantt
   - Multi-universe namespace partitioning and session branching mechanism.
   - Canonical cross-universe entity resolution and semantic linking.
   - Dead-end penalty propagation: negative activation spreading suppressing failed paths.
-  - Comprehensive cognitive benchmark suite comparing Agy against standard naive long-context LLMs.
+  - Comprehensive cognitive benchmark suite comparing Synap against standard naive long-context LLMs.
 - **Verification Gates:**
   - Zero cross-talk or episodic leakage between isolated universes.
   - 100% prevention rate on repeating previously recorded `FAILED_DEAD_END` actions in subsequent universes.

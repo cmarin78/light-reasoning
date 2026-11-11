@@ -59,7 +59,7 @@ def calculate_kv_cache_budget(
     return total_bytes / (1024.0 * 1024.0)
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Agy VRAM Saturation & KV Cache Monitor")
+    parser = argparse.ArgumentParser(description="Synap VRAM Saturation & KV Cache Monitor")
     parser.add_argument("--context-tokens", type=int, default=60000)
     parser.add_argument("--json", action="store_true", help="Output JSON telemetry")
     args = parser.parse_args()

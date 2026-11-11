@@ -4,7 +4,7 @@
 
 The central challenge in local workstation inference is balancing deep contextual awareness with interactive responsiveness. Running full-attention passes over arbitrary 100k+ token buffers on an NVIDIA RTX 4060 Ti (16 GB VRAM) triggers out-of-memory (OOM) faults and unacceptable prefill delays (TTFT > 12 seconds).
 
-Agy enforces a **deterministic 60,000-token working context budget** coupled with **prefix-cache invariance** and **speculative decoding**. This guarantees:
+Synap enforces a **deterministic 60,000-token working context budget** coupled with **prefix-cache invariance** and **speculative decoding**. This guarantees:
 - **Sub-800ms Time to First Token (TTFT)** on recurring context turns.
 - **30–45 tokens/second** generation throughput.
 - Zero VRAM spilling into system RAM during inference.
@@ -56,7 +56,7 @@ The backend LLM server runs via `llama-server` (or vLLM/Aphrodite) with concrete
 
 ```bash
 #!/usr/bin/env bash
-# Production llama-server execution script for Agy Orchestrator
+# Production llama-server execution script for Synap Orchestrator
 
 ./llama-server \
     --model models/Qwen2.5-14B-Instruct-Q4_K_M.gguf \

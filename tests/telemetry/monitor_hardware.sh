@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Telemetry daemon for Agy: Logs GPU and CPU resource utilization in background.
+# Telemetry daemon for Synap: Logs GPU and CPU resource utilization in background.
 
 set -euo pipefail
 

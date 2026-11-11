@@ -1,10 +1,10 @@
-# PROJECT CHARTER: UNIVERSAL REASONING GRAPH & INFINITE CONTEXT ORCHESTRATOR ("AGY")
+# PROJECT CHARTER: UNIVERSAL REASONING GRAPH & INFINITE CONTEXT ORCHESTRATOR ("SYNAP")
 
 ## 1. Executive Summary & Core Mission
 
 The modern paradigm of large language model (LLM) reasoning relies on an unsustainable brute-force premise: expanding context windows indefinitely (128k to 2M tokens) and feeding unstructured chronological turns back into the model's self-attention layers. On workstation-class hardware, this approach causes severe prefill latencies (TTFT > 10s), explosive VRAM exhaustion, quadratic computational complexity, and cognitive dilution (attenuation of critical causal reasoning in long context).
 
-**Agy** is chartered to solve this bottleneck. We engineer an **infinite-context reasoning engine** that models human cognitive architecture:
+**Synap** is chartered to solve this bottleneck. We engineer an **infinite-context reasoning engine** that models human cognitive architecture:
 1. A lean, high-velocity **Prefrontal Working Context (60k tokens)** maintained at fixed boundaries to optimize GPU prefix caching and low Time to First Token (TTFT).
 2. An **In-Process Universal Knowledge Graph** acting as long-term episodic and semantic memory, continuously populated by background relational extraction workers.
 3. A **Spreading Activation Engine** that retrieves relevant subgraphs based on associative graph walks, Hebbian edge decay, and penalty-weighted dead ends.
@@ -38,8 +38,8 @@ The modern paradigm of large language model (LLM) reasoning relies on an unsusta
 ```
 
 ### Guiding Principles:
-1. **Never Summarize into Lossy Prose:** Standard recursive summarization produces blurry, hallucinated narrative summaries. Agy decomposes evicted history into typed, relational graph entities (`Concepts`, `Decisions`, `EpisodicEvents`) and strict causal relations (`RESULTED_IN`, `ACTIVATES`, `CORRELATES_WITH`).
-2. **Failure is a First-Class Citizen:** In traditional context windows, past errors clutter attention or are erased. In Agy, a disproven hypothesis is explicitly recorded as `FAILED_DEAD_END` and assigned a negative activation weight, guiding the model away from dead ends.
+1. **Never Summarize into Lossy Prose:** Standard recursive summarization produces blurry, hallucinated narrative summaries. Synap decomposes evicted history into typed, relational graph entities (`Concepts`, `Decisions`, `EpisodicEvents`) and strict causal relations (`RESULTED_IN`, `ACTIVATES`, `CORRELATES_WITH`).
+2. **Failure is a First-Class Citizen:** In traditional context windows, past errors clutter attention or are erased. In Synap, a disproven hypothesis is explicitly recorded as `FAILED_DEAD_END` and assigned a negative activation weight, guiding the model away from dead ends.
 3. **Hardware-Native Co-Design:** Every software contract is tailored to our exact silicon footprint. Zero client-server IPC overhead: embedded in-process C++ engines only.
 
 ---
@@ -107,9 +107,9 @@ graph LR
 
 ## 6. Governance & Agent Collaboration Framework
 
-Agy and MiniMax operate under a strictly typed master-worker contract:
+Synap Architect and MiniMax operate under a strictly typed master-worker contract:
 
-- **Agy (Lead System Architect & Custodian):**
+- **Synap Architect (Antigravity):**
   - Manages the local runtime, state machine transitions, and CLI UX.
   - Enforces schema validity, architectural constraints, and repository cleanliness.
   - Issues explicit JSON-bounded work tasks to MiniMax.

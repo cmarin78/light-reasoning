@@ -1,4 +1,4 @@
-"""Negative knowledge transfer across universes (Agy, Phase 4).
+"""Negative knowledge transfer across universes (Synap, Phase 4).
 
 The most valuable cross-session capability is preventing repeated
 catastrophes. When a path is proven fatal in one universe, the failure is

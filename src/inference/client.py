@@ -1,4 +1,4 @@
-"""Streaming inference client and telemetry (Agy, Phase 3).
+"""Streaming inference client and telemetry (Synap, Phase 3).
 
 Talks to the local ``llama-server`` over its OpenAI-compatible streaming
 endpoint and measures the metrics that drive the UX service level

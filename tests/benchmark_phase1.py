@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 1 compliance benchmark for the Agy storage substrate.
+"""Phase 1 compliance benchmark for the Synap storage substrate.
 
 Exercises the three embedded engines (``KuzuGraphEngine``, ``VectorIndex``,
 ``EpisodicWAL``) against the Phase 1 gates:
@@ -85,7 +85,7 @@ def _build_edges(count: int, concepts: int) -> list[dict[str, Any]]:
 
 
 def _run() -> dict[str, Any]:
-    workdir = tempfile.mkdtemp(prefix="agy_phase1_")
+    workdir = tempfile.mkdtemp(prefix="synap_phase1_")
     report: dict[str, Any] = {
         "workdir": workdir,
         "gates": {},

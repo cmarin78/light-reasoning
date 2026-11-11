@@ -1,4 +1,4 @@
-"""Relational triple extraction contract for Agy (Phase 2).
+"""Relational triple extraction contract for Synap (Phase 2).
 
 The extractor owns the ``MiniMaxTripleExtractionResponse`` contract defined in
 ``docs/architecture/04_agent_protocol_agy_minimax.md``:
@@ -359,7 +359,7 @@ class TripleExtractor:
         schema = json.dumps(EXTRACTION_RESPONSE_SCHEMA, indent=2, sort_keys=True)
         return "\n".join(
             [
-                "You are the MiniMax relational extraction worker for Agy.",
+                "You are the MiniMax relational extraction worker for Synap.",
                 "Convert the evicted dialogue turns into typed graph triples.",
                 "",
                 f"UNIVERSE_ID: {universe_id}",
@@ -498,4 +498,4 @@ class TripleExtractor:
 
     def _deterministic_task_id(self, universe_id: str, text: str) -> str:
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"agy:{universe_id}:{digest}"))
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"synap:{universe_id}:{digest}"))

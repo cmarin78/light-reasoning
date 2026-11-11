@@ -1,4 +1,4 @@
-"""KùzuDB-backed in-process property graph engine (Agy, Phase 1).
+"""KùzuDB-backed in-process property graph engine (Synap, Phase 1).
 
 The engine owns the canonical relational substrate described in
 ``docs/architecture/01_memory_and_graph_topology.md``:
@@ -56,12 +56,12 @@ REL_TABLES: Final[tuple[str, ...]] = ("CONTAINS", "ACTIVATES", "CORRELATES_WITH"
 #: and reused: KùzuDB's DDL takes a catalog lock, so creating and dropping a
 #: staging table per batch would serialise the background workers.
 _STAGE_TABLES: Final[dict[str, str]] = {
-    "__agy_stage_weight": (
+    "__synap_stage_weight": (
         "id STRING, src STRING, tgt STRING, weight DOUBLE, "
         "decay_lambda DOUBLE, last_co_activation INT64, PRIMARY KEY (id)"
     ),
-    "__agy_stage_prune": "id STRING, src STRING, tgt STRING, PRIMARY KEY (id)",
-    "__agy_stage_contains": (
+    "__synap_stage_prune": "id STRING, src STRING, tgt STRING, PRIMARY KEY (id)",
+    "__synap_stage_contains": (
         "id STRING, universe_id STRING, node_id STRING, PRIMARY KEY (id)"
     ),
 }
@@ -842,7 +842,7 @@ class KuzuGraphEngine:
                 )
                 self._execute(
                     """
-                    MATCH (p:__agy_stage_weight), (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
+                    MATCH (p:__synap_stage_weight), (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
                     WHERE p.src = s.id AND p.tgt = t.id
                     SET r.weight = CASE WHEN (r.weight + $reinforcement) > 1.0
                                         THEN 1.0 ELSE (r.weight + $reinforcement) END,
@@ -1208,7 +1208,7 @@ class KuzuGraphEngine:
             self._stage_weight_rows(rows)
             self._execute(
                 """
-                MATCH (p:__agy_stage_weight), (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
+                MATCH (p:__synap_stage_weight), (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
                 WHERE p.src = s.id AND p.tgt = t.id
                 SET r.weight = p.weight,
                     r.last_co_activation = p.last_co_activation
@@ -1224,10 +1224,10 @@ class KuzuGraphEngine:
             [str(index), source, target] for index, (source, target) in enumerate(pairs)
         ]
         with self._transaction():
-            self._stage("__agy_stage_prune", ("id", "src", "tgt"), rows)
+            self._stage("__synap_stage_prune", ("id", "src", "tgt"), rows)
             self._execute(
                 """
-                MATCH (p:__agy_stage_prune), (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
+                MATCH (p:__synap_stage_prune), (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
                 WHERE p.src = s.id AND p.tgt = t.id
                 DELETE r
                 """
@@ -1251,7 +1251,7 @@ class KuzuGraphEngine:
     ) -> None:
         """Stage correlation edges for the join-based update statements."""
         self._stage(
-            "__agy_stage_weight",
+            "__synap_stage_weight",
             ("id", "src", "tgt", "weight", "decay_lambda", "last_co_activation"),
             [
                 [
@@ -1278,7 +1278,7 @@ class KuzuGraphEngine:
             mode="w",
             newline="",
             suffix=".csv",
-            prefix="agy_stage_",
+            prefix="synap_stage_",
             delete=False,
             encoding="utf-8",
         )

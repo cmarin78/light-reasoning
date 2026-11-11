@@ -1,4 +1,4 @@
-"""Universe branching and fork snapshots (Agy, Phase 4).
+"""Universe branching and fork snapshots (Synap, Phase 4).
 
 A *universe* is one isolated session or task branch of the multiverse. This
 module owns the branch lineage: creating sessions, forking a session into a

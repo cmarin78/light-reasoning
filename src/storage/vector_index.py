@@ -1,4 +1,4 @@
-"""In-process HNSW vector index (Agy, Phase 1).
+"""In-process HNSW vector index (Synap, Phase 1).
 
 Backed by USearch's AVX-512 accelerated ``usearch.index.Index``. The index is
 fully embedded in the host process: no sockets, no daemon, no client/server

@@ -5,7 +5,7 @@ path described in
 [01_memory_and_graph_topology.md](01_memory_and_graph_topology.md) (§5),
 [02_context_engine_and_ux_pipeline.md](02_context_engine_and_ux_pipeline.md) (§5.2)
 and the extraction contract of
-[04_agent_protocol_agy_minimax.md](04_agent_protocol_agy_minimax.md) (§2.2).
+[04_agent_protocol_synap_minimax.md](04_agent_protocol_synap_minimax.md) (§2.2).
 
 ---
 

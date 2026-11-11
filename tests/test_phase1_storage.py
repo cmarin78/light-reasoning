@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for the Agy Phase 1 storage substrate.
+"""Regression tests for the Synap Phase 1 storage substrate.
 
 Run with ``python tests/test_phase1_storage.py`` (no test runner required).
 Every check exercises consumer-visible behaviour of the public API.
@@ -288,7 +288,7 @@ def test_episodic_wal(workdir: str) -> None:
 
 
 def main() -> int:
-    workdir = tempfile.mkdtemp(prefix="agy_phase1_tests_")
+    workdir = tempfile.mkdtemp(prefix="synap_phase1_tests_")
     graph = KuzuGraphEngine(os.path.join(workdir, "graph"), buffer_pool_gb=1, num_threads=4)
     try:
         for test in (

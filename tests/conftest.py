@@ -1,4 +1,4 @@
-"""Pytest fixtures for the Agy test suite."""
+"""Pytest fixtures for the Synap test suite."""
 
 from __future__ import annotations
 

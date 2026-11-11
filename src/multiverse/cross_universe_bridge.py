@@ -1,4 +1,4 @@
-"""Canonical entity bridging across universes (Agy, Phase 4).
+"""Canonical entity bridging across universes (Synap, Phase 4).
 
 Abstract concepts and verified patterns are global, while the episodes that
 produced them are not. The bridge resolves a concept extracted in one

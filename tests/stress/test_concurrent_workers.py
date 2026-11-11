@@ -56,7 +56,7 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Output JSON results")
     args = parser.parse_args()
 
-    workdir = tempfile.mkdtemp(prefix="agy_concurrent_stress_")
+    workdir = tempfile.mkdtemp(prefix="synap_concurrent_stress_")
     try:
         db_path = os.path.join(workdir, "kuzu")
         graph = KuzuGraphEngine(db_path=db_path, buffer_pool_gb=2, num_threads=16)

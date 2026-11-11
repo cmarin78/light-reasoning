@@ -1,4 +1,4 @@
-"""Agy Phase 3 inference stack: deterministic context assembly and streaming."""
+"""Synap Phase 3 inference stack: deterministic context assembly and streaming."""
 
 from .client import (
     CompletionTransport,

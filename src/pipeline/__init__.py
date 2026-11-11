@@ -1,4 +1,4 @@
-"""Agy Phase 2 pipeline: asynchronous extraction and ingestion."""
+"""Synap Phase 2 pipeline: asynchronous extraction and ingestion."""
 
 from .async_worker import AsyncExtractionPipeline, ExtractionBatch
 from .eviction_monitor import EvictionMonitor, HeuristicTokenCounter, TiktokenTokenCounter
