@@ -7,7 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Generator
 
 import pytest
 
@@ -24,14 +24,14 @@ from storage.procedural_memory import ProceduralMemoryEngine
 
 
 @pytest.fixture
-def temp_graph_dir():
+def temp_graph_dir() -> Generator[str, None, None]:
     tmp = tempfile.mkdtemp(prefix="synap_procedural_test_")
     db_path = os.path.join(tmp, "kuzu_test")
     yield db_path
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_kuzu_procedural_tables(temp_graph_dir: str):
+def test_kuzu_procedural_tables(temp_graph_dir: str) -> None:
     graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
 
     # 1. Upsert TaskPattern
@@ -95,7 +95,7 @@ def test_kuzu_procedural_tables(temp_graph_dir: str):
     graph.close()
 
 
-def test_procedural_memory_engine(temp_graph_dir: str):
+def test_procedural_memory_engine(temp_graph_dir: str) -> None:
     graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
     engine = ProceduralMemoryEngine(graph)
 
@@ -118,7 +118,7 @@ def test_procedural_memory_engine(temp_graph_dir: str):
     graph.close()
 
 
-def test_dual_memory_context_assembly():
+def test_dual_memory_context_assembly() -> None:
     assembler = ContextAssembler()
     declarative_concepts = [
         {
@@ -180,7 +180,7 @@ def test_dual_memory_context_assembly():
     assert "KNOWN DEAD-ENDS" in zone_2
 
 
-def test_chat_session_integration(temp_graph_dir: str):
+def test_chat_session_integration(temp_graph_dir: str) -> None:
     tmp_wal = os.path.join(os.path.dirname(temp_graph_dir), "wal.duckdb")
     session = ChatSession(
         universe_id="univ-dual-mem-test",

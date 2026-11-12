@@ -18,7 +18,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, cast
 
 GATEWAY_URL = os.environ.get("SYNAP_GATEWAY_URL", "http://127.0.0.1:8000")
 UNIVERSE_ID = "univ-stress-100"
@@ -170,7 +170,7 @@ def post_chat(messages: list[dict[str, str]], max_tokens: int = 70) -> dict[str,
     t0 = time.perf_counter()
     with urllib.request.urlopen(req, timeout=60.0) as resp:
         duration_sec = time.perf_counter() - t0
-        data = json.loads(resp.read().decode("utf-8"))
+        data = cast(dict[str, Any], json.loads(resp.read().decode("utf-8")))
         data["_client_duration_sec"] = duration_sec
         return data
 
@@ -192,7 +192,7 @@ def get_graph_stats() -> dict[str, Any]:
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=10.0) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return cast(dict[str, Any], json.loads(resp.read().decode("utf-8")))
     except Exception as exc:
         return {"error": str(exc)}
 
