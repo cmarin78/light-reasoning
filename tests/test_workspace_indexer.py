@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Comprehensive test suite for the Universal Workspace Indexer & Multi-Format Explorer.
+
+Tests cover:
+1. Multi-format project ingestion (.py, .ts, .csv, .json, .jsonl, .txt, .md, .log) across 120+ files.
+2. Incremental Blake2b delta hashing (skipping unchanged files, re-indexing modified files).
+3. Tier 0 Atlas (workspace_map): structural overview, directory breakdown, and data schema catalog.
+4. Tier 1 Compass (workspace_query):
+   - mode='sql': DuckDB analytical aggregations over .csv and .jsonl datasets + read-only security guard.
+   - mode='graph': Code symbol, signature, and import graph search across Python and TypeScript.
+   - mode='semantic': CPU Cross-Encoder reranked chunk search across .txt, .md, and .log files.
+5. Tier 2 Microscope (workspace_inspect): surgical line slicing, 150-line cap enforcement, and symbol jump.
+6. MCPRegistry integration for workspace_index, workspace_map, workspace_query, and workspace_inspect.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
+from mcp import default_registry  # noqa: E402
+from workspace.indexer import MAX_INSPECT_LINES, WorkspaceIndexer  # noqa: E402
+
+
+def _build_synthetic_multi_format_project(root: Path, bulk_txt_count: int = 110) -> None:
+    """Populate a synthetic workspace with code, CSV, JSON, JSONL, Markdown, TXT, and logs."""
+    # 1. Python source code
+    src_dir = root / "src" / "payments"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    (src_dir / "processor.py").write_text(
+        '"""Payment processing engine with fraud detection."""\n\n'
+        "import hashlib\n"
+        "from decimal import Decimal\n\n"
+        "class PaymentProcessor:\n"
+        '    """Handles credit card authorization and settlement."""\n\n'
+        "    def __init__(self, merchant_id: str) -> None:\n"
+        "        self.merchant_id = merchant_id\n\n"
+        "    def authorize(self, amount: float, currency: str = 'USD') -> bool:\n"
+        '        """Authorize a payment transaction if below fraud threshold."""\n'
+        "        digest = hashlib.sha256(self.merchant_id.encode()).hexdigest()\n"
+        "        return amount > 0 and amount < 50000.0 and bool(digest)\n\n"
+        "def reconcile_ledger(batch_id: int) -> dict[str, int]:\n"
+        '    """Reconcile daily settlement batches."""\n'
+        "    return {'batch_id': batch_id, 'settled': 1}\n",
+        encoding="utf-8",
+    )
+
+    # 2. TypeScript source code
+    web_dir = root / "web"
+    web_dir.mkdir(parents=True, exist_ok=True)
+    (web_dir / "client.ts").write_text(
+        "import { HttpClient } from './http';\n\n"
+        "export class CheckoutGateway {\n"
+        "  async submitOrder(orderId: string): Promise<boolean> {\n"
+        "    return true;\n"
+        "  }\n"
+        "}\n\n"
+        "export async function validateCartToken(token: string): Promise<boolean> {\n"
+        "  return token.length > 10;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # 3. Structured Tabular CSV dataset
+    data_dir = root / "datasets"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    csv_lines = ["transaction_id,customer,region,status,amount"]
+    csv_lines.append("tx_001,Alice,LATAM,COMPLETED,1200.50")
+    csv_lines.append("tx_002,Bob,LATAM,FAILED,15400.00")
+    csv_lines.append("tx_003,Carlos,LATAM,FAILED,8900.00")
+    csv_lines.append("tx_004,Diana,EU,COMPLETED,3400.00")
+    csv_lines.append("tx_005,Elena,NA,FAILED,22000.00")
+    (data_dir / "transactions_2026.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+
+    # 4. JSONL dataset & JSON configuration
+    jsonl_lines = [
+        json.dumps({"event_id": 1, "service": "auth", "latency_ms": 14.2, "ok": True}),
+        json.dumps({"event_id": 2, "service": "billing", "latency_ms": 240.8, "ok": False}),
+        json.dumps({"event_id": 3, "service": "billing", "latency_ms": 190.4, "ok": True}),
+    ]
+    (data_dir / "telemetry_events.jsonl").write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
+
+    (root / "config.json").write_text(
+        json.dumps(
+            {
+                "cluster_name": "synap-prod-ar",
+                "max_retry_attempts": 5,
+                "SupportedRegions": ["AR", "UY", "CL"],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # 5. Markdown documentation & long file for line slicing
+    docs_dir = root / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    (docs_dir / "architecture_notes.md").write_text(
+        "# Robotics Telemetry Protocol\n\n"
+        "The ROS2 bridge communicates over UDP port 14550 using quaternion state vectors.\n\n"
+        "## Emergency Stop Invariant\n\n"
+        "If lidar heartbeat latency exceeds 120ms, the actuator controller triggers hardware brake.\n",
+        encoding="utf-8",
+    )
+
+    long_lines = [f"Log entry {i:04d}: system nominal" for i in range(1, 301)]
+    (docs_dir / "system_audit.log").write_text("\n".join(long_lines) + "\n", encoding="utf-8")
+
+    # 6. Bulk text files (110+ files) to verify scale without saturation
+    notes_dir = root / "notes"
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(bulk_txt_count):
+        (notes_dir / f"field_report_{idx:03d}.txt").write_text(
+            f"Field report #{idx}: routine sensor calibration completed in sector {idx % 7}.\n",
+            encoding="utf-8",
+        )
+
+
+def test_workspace_multi_format_indexing_and_incremental_delta(tmp_path: Path) -> None:
+    """WorkspaceIndexer indexes 115+ multi-format files and reuses Blake2b cache on warm runs."""
+    ws_dir = tmp_path / "project"
+    cache_dir = tmp_path / "cache"
+    _build_synthetic_multi_format_project(ws_dir, bulk_txt_count=110)
+
+    indexer = WorkspaceIndexer(cache_dir=cache_dir)
+
+    # Cold index
+    res1 = indexer.index_workspace(ws_dir)
+    assert res1["status"] == "success"
+    assert res1["total_files"] == 117
+    assert res1["newly_indexed"] == 117
+    assert res1["reused_cached"] == 0
+    assert res1["modality_counts"]["code"] == 2
+    assert res1["modality_counts"]["tabular"] == 1
+    assert res1["modality_counts"]["json"] == 2
+    assert res1["modality_counts"]["text"] == 112
+    assert res1["total_symbols"] >= 5
+    assert res1["total_schemas"] == 3
+
+    # Warm incremental index (0 files changed -> all 117 reused from Blake2b cache)
+    res2 = indexer.index_workspace(ws_dir)
+    assert res2["status"] == "success"
+    assert res2["newly_indexed"] == 0
+    assert res2["reused_cached"] == 117
+
+    # Modify exactly 1 file -> 1 newly indexed, 116 reused
+    (ws_dir / "notes" / "field_report_000.txt").write_text(
+        "Updated report #0: critical anomaly detected in gyroscope.\n",
+        encoding="utf-8",
+    )
+    res3 = indexer.index_workspace(ws_dir)
+    assert res3["newly_indexed"] == 1
+    assert res3["reused_cached"] == 116
+
+
+def test_workspace_tier0_map_and_schemas(tmp_path: Path) -> None:
+    """workspace_map returns a compact structural atlas including CSV/JSON schemas."""
+    ws_dir = tmp_path / "project"
+    _build_synthetic_multi_format_project(ws_dir, bulk_txt_count=25)
+    indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
+
+    atlas = indexer.get_map(ws_dir)
+    assert atlas["status"] == "success"
+    assert atlas["total_files"] == 32
+    assert len(atlas["key_code_files"]) == 2
+
+    schemas = {s["table_alias"]: s for s in atlas["data_schemas_catalog"]}
+    assert "transactions_2026" in schemas
+    assert schemas["transactions_2026"]["row_count"] == 5
+    assert any("amount" in col for col in schemas["transactions_2026"]["columns"])
+    assert "telemetry_events" in schemas
+
+
+def test_workspace_tier1_sql_analytical_queries_and_security(tmp_path: Path) -> None:
+    """workspace_query(mode='sql') runs DuckDB aggregations over CSV/JSONL and blocks mutations."""
+    ws_dir = tmp_path / "project"
+    _build_synthetic_multi_format_project(ws_dir, bulk_txt_count=10)
+    indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
+
+    # Analytical SQL aggregation over CSV table alias
+    sql_res = indexer.query(
+        "SELECT region, COUNT(*) AS failed_cnt, SUM(amount) AS total_failed "
+        "FROM transactions_2026 WHERE status = 'FAILED' GROUP BY region ORDER BY total_failed DESC",
+        path=ws_dir,
+        mode="auto",
+    )
+    assert sql_res["status"] == "success"
+    assert sql_res["mode"] == "sql"
+    assert sql_res["row_count"] == 2
+    rows = sql_res["rows"]
+    assert rows[0]["region"] == "LATAM"
+    assert rows[0]["failed_cnt"] == 2
+    assert float(rows[0]["total_failed"]) == 24300.0
+
+    # Analytical SQL over JSONL table alias
+    jsonl_res = indexer.query(
+        "SELECT service, ROUND(AVG(latency_ms), 1) AS avg_lat FROM telemetry_events GROUP BY service ORDER BY avg_lat DESC",
+        path=ws_dir,
+        mode="sql",
+    )
+    assert jsonl_res["status"] == "success"
+    assert jsonl_res["rows"][0]["service"] == "billing"
+
+    # Security guard: destructive SQL must be rejected
+    blocked = indexer.query("DROP TABLE transactions_2026", path=ws_dir, mode="sql")
+    assert blocked["status"] == "error"
+    assert "Security boundary" in blocked["error"]
+
+
+def test_workspace_tier1_graph_and_semantic_queries(tmp_path: Path) -> None:
+    """workspace_query supports symbol graph search and semantic text chunk search."""
+    ws_dir = tmp_path / "project"
+    _build_synthetic_multi_format_project(ws_dir, bulk_txt_count=30)
+    indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
+
+    # Graph mode: find PaymentProcessor.authorize symbol
+    graph_res = indexer.query("authorize payment fraud", path=ws_dir, mode="graph", top_k=3)
+    assert graph_res["status"] == "success"
+    assert graph_res["mode"] == "graph"
+    assert graph_res["total_found"] >= 1
+    top_sym = graph_res["results"][0]
+    assert "authorize" in top_sym["symbol"]
+    assert "src/payments/processor.py" in top_sym["file"]
+
+    # Semantic mode: find lidar heartbeat emergency brake in markdown docs
+    sem_res = indexer.query(
+        "lidar heartbeat latency actuator hardware brake",
+        path=ws_dir,
+        mode="semantic",
+        top_k=3,
+    )
+    assert sem_res["status"] == "success"
+    assert sem_res["mode"] == "semantic"
+    assert any("architecture_notes.md" in r["file"] for r in sem_res["results"])
+
+
+def test_workspace_tier2_inspect_line_cap_and_symbol_jump(tmp_path: Path) -> None:
+    """workspace_inspect jumps to exact symbol lines and caps large range reads at 150 lines."""
+    ws_dir = tmp_path / "project"
+    _build_synthetic_multi_format_project(ws_dir, bulk_txt_count=5)
+    indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
+    indexer.index_workspace(ws_dir)
+
+    # Symbol jump
+    sym_view = indexer.inspect(
+        "src/payments/processor.py",
+        symbol="authorize",
+        workspace_path=ws_dir,
+    )
+    assert sym_view["status"] == "success"
+    assert sym_view["matched_symbol"] is not None
+    assert sym_view["matched_symbol"]["name"] == "PaymentProcessor.authorize"
+    assert "def authorize" in sym_view["content"]
+
+    # Line cap enforcement on 300-line log file
+    capped_view = indexer.inspect(
+        "docs/system_audit.log",
+        start_line=1,
+        end_line=300,
+        workspace_path=ws_dir,
+    )
+    assert capped_view["status"] == "success"
+    assert capped_view["total_lines"] == 300
+    assert capped_view["lines_returned"] == MAX_INSPECT_LINES
+
+
+def test_mcp_registry_workspace_tools_integration(tmp_path: Path) -> None:
+    """All four workspace tools are registered in default_registry and execute cleanly."""
+    ws_dir = tmp_path / "mcp_ws"
+    _build_synthetic_multi_format_project(ws_dir, bulk_txt_count=5)
+
+    for tool_name in ("workspace_index", "workspace_map", "workspace_query", "workspace_inspect"):
+        assert tool_name in default_registry.tool_names
+
+    idx_res = default_registry.execute("workspace_index", {"path": str(ws_dir)})
+    assert idx_res["status"] == "success"
+
+    map_res = default_registry.execute("workspace_map", {"path": str(ws_dir)})
+    assert map_res["status"] == "success"
+
+    q_res = default_registry.execute(
+        "workspace_query",
+        {"query": "SELECT COUNT(*) AS cnt FROM transactions_2026", "path": str(ws_dir), "mode": "sql"},
+    )
+    assert q_res["status"] == "success"
+    assert q_res["rows"][0]["cnt"] == 5
+
+    insp_res = default_registry.execute(
+        "workspace_inspect",
+        {"file_path": "config.json", "workspace_path": str(ws_dir)},
+    )
+    assert insp_res["status"] == "success"
+    assert "synap-prod-ar" in insp_res["content"]

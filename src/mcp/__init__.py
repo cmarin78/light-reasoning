@@ -5,6 +5,12 @@ from .tools.docker_sandbox import docker_sandbox
 from .tools.host_cli import host_cli
 from .tools.ocr import ocr
 from .tools.web_search import verify_source, verify_source_url, web_search
+from .tools.workspace import (
+    workspace_index,
+    workspace_inspect,
+    workspace_map,
+    workspace_query,
+)
 
 __all__ = [
     "MCPRegistry",
@@ -15,4 +21,8 @@ __all__ = [
     "host_cli",
     "docker_sandbox",
     "ocr",
+    "workspace_index",
+    "workspace_map",
+    "workspace_query",
+    "workspace_inspect",
 ]

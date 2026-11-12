@@ -139,7 +139,7 @@ gantt
   - **DuckDB Zero-Copy Tabular Profiler:** Extracts column schemas, statistical summaries (`SUMMARIZE`), and executes analytical SQL queries directly over `.csv`, `.json`, and `.parquet` datasets without dumping rows into the LLM context.
   - **Offset-Indexed Semantic Chunker:** Splits unstructured `.txt`, `.md`, and `.log` files into 512-token windows indexed in **USearch HNSW** + **CPU Cross-Encoder Reranker** with byte-offset pointers.
   - **3-Tier Progressive Zoom MCP Protocol:** `workspace_map` (Atlas) $\rightarrow$ `workspace_query` (Compass: SQL / Cypher / Hybrid) $\rightarrow$ `workspace_inspect` (Microscope: surgical line slices), strictly bounding observations to $\le 1,200$ tokens per call.
-- **Status:** specification complete — see [Universal Workspace Indexer Architecture](../architecture/14_universal_workspace_indexer_architecture.md).
+- **Status:** implemented — see [Universal Workspace Indexer Architecture](../architecture/14_universal_workspace_indexer_architecture.md) (`src/workspace/indexer.py`, `src/mcp/tools/workspace.py`, `tests/test_workspace_indexer.py`).
 
 ---
 

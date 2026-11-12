@@ -18,6 +18,16 @@ from .tools.web_search import (
     verify_source,
     web_search,
 )
+from .tools.workspace import (
+    WORKSPACE_INDEX_SCHEMA,
+    WORKSPACE_INSPECT_SCHEMA,
+    WORKSPACE_MAP_SCHEMA,
+    WORKSPACE_QUERY_SCHEMA,
+    workspace_index,
+    workspace_inspect,
+    workspace_map,
+    workspace_query,
+)
 
 logger = logging.getLogger("synap.mcp.registry")
 
@@ -44,6 +54,10 @@ class MCPRegistry:
         self.register("docker_sandbox", docker_sandbox, DOCKER_SANDBOX_SCHEMA)
         self.register("ocr", ocr, OCR_SCHEMA)
         self.register("record_dead_end", record_dead_end, RECORD_DEAD_END_SCHEMA)
+        self.register("workspace_index", workspace_index, WORKSPACE_INDEX_SCHEMA)
+        self.register("workspace_map", workspace_map, WORKSPACE_MAP_SCHEMA)
+        self.register("workspace_query", workspace_query, WORKSPACE_QUERY_SCHEMA)
+        self.register("workspace_inspect", workspace_inspect, WORKSPACE_INSPECT_SCHEMA)
 
     @property
     def tool_names(self) -> list[str]:
