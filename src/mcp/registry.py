@@ -11,6 +11,7 @@ from typing import Any, Callable, Final
 from .tools.docker_sandbox import DOCKER_SANDBOX_SCHEMA, docker_sandbox
 from .tools.host_cli import HOST_CLI_SCHEMA, host_cli
 from .tools.ocr import OCR_SCHEMA, ocr
+from .tools.record_dead_end import RECORD_DEAD_END_SCHEMA, record_dead_end
 from .tools.web_search import WEB_SEARCH_SCHEMA, web_search
 
 logger = logging.getLogger("synap.mcp.registry")
@@ -36,6 +37,7 @@ class MCPRegistry:
         self.register("host_cli", host_cli, HOST_CLI_SCHEMA)
         self.register("docker_sandbox", docker_sandbox, DOCKER_SANDBOX_SCHEMA)
         self.register("ocr", ocr, OCR_SCHEMA)
+        self.register("record_dead_end", record_dead_end, RECORD_DEAD_END_SCHEMA)
 
     @property
     def tool_names(self) -> list[str]:
@@ -81,7 +83,10 @@ class MCPRegistry:
 
         started = time.perf_counter()
         try:
-            result = handler(**arguments)
+            if name == "record_dead_end":
+                result = handler(**arguments, session=session, universe_id=universe_id)
+            else:
+                result = handler(**arguments)
         except Exception as exc:
             logger.exception("Error executing tool %s with %s", name, arguments)
             result = {"tool": name, "error": str(exc), "status": "error"}

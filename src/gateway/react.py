@@ -45,6 +45,7 @@ DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = (
     "host_cli",
     "docker_sandbox",
     "ocr",
+    "record_dead_end",
 )
 
 #: Opening marker of the inline tool-call dialect.

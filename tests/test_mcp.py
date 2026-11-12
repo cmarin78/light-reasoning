@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from gateway.server import create_app  # noqa: E402
 from mcp import default_registry, docker_sandbox, host_cli, ocr, web_search  # noqa: E402
 from mcp.registry import MCPRegistry  # noqa: E402
+from mcp.tools.record_dead_end import record_dead_end  # noqa: E402
 
 
 # =========================================================================
@@ -316,6 +317,7 @@ def test_gateway_api_tools_list() -> None:
     assert "host_cli" in names
     assert "docker_sandbox" in names
     assert "ocr" in names
+    assert "record_dead_end" in names
 
 
 def test_gateway_api_tools_execute_host_cli() -> None:
@@ -340,3 +342,36 @@ def test_gateway_api_tools_execute_unknown_tool() -> None:
     assert status == 200
     assert data["status"] == "error"
     assert "is not registered" in data["error"]
+
+
+def test_record_dead_end_tool_standalone() -> None:
+    res = record_dead_end(
+        concept_name="insecure_pickle",
+        rationale="Remote code execution vulnerability on untrusted bytes",
+        penalty_weight=2.5,
+    )
+    assert res["status"] == "success"
+    assert res["concept_id"] == "insecure_pickle"
+    assert res["penalty_weight"] == 2.5
+
+
+def test_gateway_api_create_dead_end_endpoint() -> None:
+    payload = {
+        "concept_name": "arbitrary_eval_execution",
+        "rationale": "Using eval() on user input is an unmitigated RCE flaw",
+        "penalty_weight": 2.2,
+        "domain": "security",
+    }
+    status, data = _request_api("POST", "/api/universes/univ-deadend-test/dead-ends", payload=payload)
+    assert status == 200
+    assert data["status"] == "success"
+    assert data["concept_id"] == "arbitrary_eval_execution"
+    assert data["penalty_weight"] == 2.2
+
+    # Verify presence in graph dead-ends query
+    status_list, data_list = _request_api("GET", "/api/graph/dead-ends")
+    assert status_list == 200
+    dead_ends = data_list.get("dead_ends", [])
+    matched = [d for d in dead_ends if d["concept_id"] == "arbitrary_eval_execution"]
+    assert len(matched) >= 1
+    assert matched[0]["penalty_weight"] == 2.2

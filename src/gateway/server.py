@@ -776,6 +776,35 @@ def create_app(
         entries.sort(key=lambda entry: -float(entry["penalty_weight"]))
         return {"dead_ends": entries}
 
+    @app.post("/api/universes/{universe_id}/dead-ends")
+    async def create_dead_end(
+        universe_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Explicitly record a dead-end into the reasoning graph for a universe."""
+        concept_name = str(payload.get("concept_name", payload.get("name", ""))).strip()
+        rationale = str(payload.get("rationale", "")).strip()
+        penalty_weight = float(payload.get("penalty_weight", 2.0))
+        domain = str(payload.get("domain", "security")).strip()
+
+        if not concept_name:
+            raise HTTPException(status_code=400, detail="concept_name is required")
+        if not rationale:
+            raise HTTPException(status_code=400, detail="rationale is required")
+
+        session = session_manager.get_or_create(universe_id)
+        from mcp.tools.record_dead_end import record_dead_end
+
+        result = record_dead_end(
+            concept_name=concept_name,
+            rationale=rationale,
+            penalty_weight=penalty_weight,
+            domain=domain,
+            session=session,
+            universe_id=universe_id,
+        )
+        return result
+
     @app.get("/api/tools")
     async def list_tools() -> dict[str, Any]:
         """List registered MCP tools with OpenAI-compatible schemas."""
