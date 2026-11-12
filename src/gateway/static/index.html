@@ -1641,8 +1641,8 @@
         const ocrBtn = document.createElement("button");
         ocrBtn.className = "att-ocr-btn";
         ocrBtn.type = "button";
-        ocrBtn.title = "Extract text from image using local Tesseract OCR";
-        ocrBtn.textContent = "⚡ OCR";
+        ocrBtn.title = att.content_snippet ? "Text automatically extracted via OCR" : "Extract text from image using local Tesseract OCR";
+        ocrBtn.textContent = att.content_snippet ? "✓ Extracted" : "⚡ OCR";
         ocrBtn.addEventListener("click", function () {
           executeQuickOcr(att, ocrBtn);
         });
@@ -1706,6 +1706,7 @@
       });
       const res = await response.json();
       if (res.status === "success" && res.text) {
+        att.content_snippet = res.text;
         const current = el.prompt.value.trim();
         const extractedHeader = `[OCR ${att.filename}]:\n${res.text}`;
         el.prompt.value = current ? current + "\n\n" + extractedHeader : extractedHeader;
@@ -1836,7 +1837,11 @@
       const parts = [];
       attachments.forEach(function (att) {
         if (att.file_type === "image") {
-          parts.push("[Attached Image: " + att.file_path + " (" + att.filename + ")]");
+          let imgBlock = "[Attached Image: " + att.file_path + " (" + att.filename + ")]";
+          if (att.content_snippet && att.content_snippet.trim()) {
+            imgBlock += "\n[Extracted Text via OCR]:\n```\n" + att.content_snippet.trim() + "\n```";
+          }
+          parts.push(imgBlock);
         } else if (att.file_type === "text") {
           parts.push("[Attached File: " + att.filename + "]\n```\n" + (att.content_snippet || "") + "\n```");
         } else {

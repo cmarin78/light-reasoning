@@ -69,6 +69,11 @@ _THREAD_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,128}")
 #: Safe filename pattern for uploads.
 _SAFE_FILENAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.-]+")
 
+#: Pattern matching attached images in prompts: [Attached Image: /path (name)]
+_ATTACHED_IMAGE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\[Attached Image:\s*([^\s()]+)(?:\s*\([^)]*\))?\]"
+)
+
 #: Extensions recognized as images for OCR processing.
 ALLOWED_IMAGE_EXTS: Final[frozenset[str]] = frozenset({
     ".png",
@@ -655,6 +660,19 @@ def create_app(
                 content_snippet = raw_bytes[:16384].decode("utf-8", errors="replace")
             except Exception:
                 pass
+        elif file_type == "image":
+            try:
+                from mcp.tools.ocr import ocr
+
+                ocr_result = ocr(str(dest_path.resolve()), language="eng+spa")
+                if ocr_result.get("status") == "success" and ocr_result.get("text"):
+                    content_snippet = str(ocr_result["text"]).strip()
+            except Exception as exc:
+                logger.warning(
+                    "Automatic OCR extraction on upload failed for %s: %s",
+                    dest_path,
+                    exc,
+                )
 
         return {
             "status": "ok",
@@ -790,6 +808,8 @@ def create_app(
 
         if not last_user_msg:
             raise HTTPException(status_code=400, detail="no user message found in request")
+
+        last_user_msg = _enrich_with_ocr_if_needed(last_user_msg)
 
         # Sync any preceding history that is not yet in the rolling buffer.
         if len(request.messages) > 1:
@@ -945,6 +965,43 @@ def create_app(
         return JSONResponse(content=response_body)
 
     return app
+
+
+def _enrich_with_ocr_if_needed(text: str) -> str:
+    """Ensure attached image paths are grounded with extracted OCR text.
+
+    If the user turn mentions an attached image without an OCR extraction block,
+    runs OCR on the image and appends the extracted text. This prevents
+    cross-turn contamination and guarantees the model is grounded on the
+    specific image attached to this turn.
+    """
+    if "[Extracted Text via OCR" in text or "[OCR " in text:
+        return text
+
+    matches = _ATTACHED_IMAGE_PATTERN.findall(text)
+    if not matches:
+        return text
+
+    from mcp.tools.ocr import ocr
+
+    additions: list[str] = []
+    for img_path_str in matches:
+        path = Path(img_path_str).expanduser()
+        if path.is_file():
+            try:
+                res = ocr(str(path.resolve()), language="eng+spa")
+                if res.get("status") == "success" and res.get("text"):
+                    extracted = str(res["text"]).strip()
+                    if extracted:
+                        additions.append(
+                            f"[Extracted Text via OCR for {path.name}]:\n```\n{extracted}\n```"
+                        )
+            except Exception as exc:
+                logger.warning("Gateway fallback OCR failed for %s: %s", path, exc)
+
+    if additions:
+        return text + "\n\n" + "\n\n".join(additions)
+    return text
 
 
 def _sync_incoming_history(

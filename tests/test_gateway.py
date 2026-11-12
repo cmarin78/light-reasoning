@@ -496,6 +496,31 @@ def test_get_uploaded_file() -> None:
     assert get_body == content
 
 
+def test_enrich_with_ocr_if_needed(monkeypatch: Any = None) -> None:
+    """Prompt with attached image must be enriched with OCR text."""
+    from gateway.server import _enrich_with_ocr_if_needed
+
+    plain = "What is the spreading activation law?"
+    assert _enrich_with_ocr_if_needed(plain) == plain
+
+    already_enriched = (
+        "[Attached Image: /tmp/test.png]\n"
+        "[Extracted Text via OCR]:\n```\nInvoice 1234\n```\nAnalyze this"
+    )
+    assert _enrich_with_ocr_if_needed(already_enriched) == already_enriched
+
+    # Test with simulated image file
+    import tempfile
+    from unittest.mock import patch
+
+    with tempfile.NamedTemporaryFile(suffix=".png") as tmp:
+        prompt = f"[Attached Image: {tmp.name} (invoice.png)]\nAnalyze this image"
+        with patch("mcp.tools.ocr.ocr", return_value={"status": "success", "text": "Total: $500.00"}):
+            enriched = _enrich_with_ocr_if_needed(prompt)
+            assert "[Extracted Text via OCR for" in enriched
+            assert "Total: $500.00" in enriched
+
+
 def main() -> int:
     """Run the gateway checks without a test runner."""
     setup_module()
@@ -520,6 +545,7 @@ def main() -> int:
         test_upload_file_endpoint_multipart,
         test_upload_file_endpoint_text,
         test_get_uploaded_file,
+        test_enrich_with_ocr_if_needed,
     )
     try:
         for check in checks:
