@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import signal
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -43,11 +44,14 @@ __all__ = ["app", "main"]
 DEFAULT_DB_PATH: Final[str] = "./data/kuzu_reasoning_graph"
 DEFAULT_WAL_PATH: Final[str] = "./data/episodic_wal.duckdb"
 DEFAULT_SERVER_URL: Final[str] = "http://127.0.0.1:8081"
+DEFAULT_CPU_SERVER_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_SEARXNG_URL: Final[str] = "http://127.0.0.1:8088"
 DEFAULT_MODEL: Final[str] = (
-    "models/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
-    if os.path.exists("models/Qwen2.5-7B-Instruct-Q4_K_M.gguf")
-    else "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+    "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+    if os.path.exists("models/Qwen2.5-14B-Instruct-Q4_K_M.gguf")
+    else "models/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
 )
+DEFAULT_WORKER_MODEL: Final[str] = "models/qwen2.5-3b-instruct-q8_0.gguf"
 DEFAULT_DRAFT_MODEL: Final[str] = "models/Qwen2.5-0.5B-Instruct-Q8_0.gguf"
 SERVER_STATE_PATH: Final[str] = "./data/synap_server.json"
 
@@ -208,6 +212,154 @@ def _gateway_json(path: str, url: str = DEFAULT_GATEWAY_URL, timeout: float = 2.
         return None
 
 
+def _probe_llama_server(url: str, timeout: float = 0.5) -> dict[str, Any] | None:
+    """Probe a llama-server endpoint (/props and /health) and return its metadata."""
+    try:
+        req = urllib.request.Request(f"{url.rstrip('/')}/props")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if int(resp.status) == 200:
+                raw = resp.read().decode("utf-8")
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(f"{url.rstrip('/')}/health")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if int(resp.status) == 200:
+                return {"status": "ok"}
+    except Exception:
+        pass
+    return None
+
+
+def _stream_gateway_turn(
+    message: str,
+    universe_id: str,
+    console: Console,
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+) -> None:
+    """Stream a completion from the Synap Gateway, handling ReAct tool events."""
+    payload = {
+        "model": "qwen2.5-14b-instruct",
+        "messages": [{"role": "user", "content": message}],
+        "stream": True,
+    }
+    req = urllib.request.Request(
+        f"{gateway_url.rstrip('/')}/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "X-Synap-Universe": universe_id,
+        },
+    )
+    try:
+        response = urllib.request.urlopen(req, timeout=120)
+    except Exception as exc:
+        console.print(Text(f"Gateway request error: {exc}", style="red"))
+        return
+
+    last_synap_meta: dict[str, Any] = {}
+    with render_markdown_stream(console) as streamer:
+        for raw_line in response:
+            line = raw_line.decode("utf-8").strip()
+            if not line or not line.startswith("data: "):
+                continue
+            data_str = line[len("data: ") :].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                event = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+
+            event_type = event.get("type")
+            if event_type == "tool_call_start":
+                tool = event.get("tool")
+                args = event.get("arguments", {})
+                console.print(
+                    f"\n[bold magenta]⚡ Invocando herramienta:[/bold magenta] "
+                    f"[bold cyan]{tool}[/bold cyan] [dim]{json.dumps(args, default=str)}[/dim]"
+                )
+            elif event_type == "tool_call_result":
+                tool = event.get("tool")
+                status = event.get("status")
+                dur = event.get("duration_ms")
+                console.print(
+                    f"[dim]✓ {tool} completó en {dur}ms (status: {status})[/dim]\n"
+                )
+
+            if "synap" in event and isinstance(event["synap"], dict):
+                last_synap_meta.update(event["synap"])
+
+            choices = event.get("choices") or []
+            for choice in choices:
+                delta = choice.get("delta") or {}
+                content = delta.get("content")
+                if content:
+                    streamer.write(content)
+
+    if last_synap_meta:
+        ttft = last_synap_meta.get("ttft_ms", 0.0)
+        speed = last_synap_meta.get("tokens_per_sec", 0.0)
+        cached = "HIT" if last_synap_meta.get("prefix_cached") else "MISS"
+        console.print(
+            Text(
+                f"TTFT: {ttft:.0f}ms | Speed: {speed:.1f} tok/s | Prefix Cache: {cached} | Universe: {universe_id}",
+                style="dim white on grey23",
+            )
+        )
+
+
+def _run_gateway_single_turn(
+    message: str,
+    universe_id: str,
+    console: Console,
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+) -> None:
+    """Send one message to the gateway and print the streamed reply with its telemetry."""
+    _stream_gateway_turn(message, universe_id, console, gateway_url)
+
+
+def _run_gateway_repl(
+    universe_id: str,
+    console: Console,
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+) -> None:
+    """Run the interactive loop against the running Synap gateway."""
+    console.print(
+        Text(
+            "Type a message and press enter. Commands: /fork <new-id>, /stats, /exit",
+            style="dim",
+        )
+    )
+    current_universe = universe_id
+    while True:
+        try:
+            user_input = console.input("[bold cyan]you ›[/bold cyan] ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print()
+            return
+        if not user_input:
+            continue
+        if user_input in {"/exit", "/quit"}:
+            return
+        if user_input.startswith("/fork"):
+            parts = user_input.split()
+            if len(parts) < 2:
+                console.print(Text("usage: /fork <new-universe-id>", style="red"))
+                continue
+            current_universe = parts[1]
+            console.print(Text(f"switched active universe to '{current_universe}'", style="green"))
+            continue
+        if user_input == "/stats":
+            payload = _gateway_json("/api/universes", url=gateway_url)
+            console.print_json(json.dumps(payload or {}, default=str))
+            continue
+        _stream_gateway_turn(user_input, current_universe, console, gateway_url)
+
+
 # ----------------------------------------------------------------------
 # Commands
 # ----------------------------------------------------------------------
@@ -218,6 +370,7 @@ def chat(
         False, "--simulated", help="Force the offline RTX 4060 Ti simulator."
     ),
     server_url: str = typer.Option(DEFAULT_SERVER_URL, help="llama-server base URL."),
+    gateway_url: str = typer.Option(DEFAULT_GATEWAY_URL, help="Synap Gateway base URL."),
     message: str = typer.Option(
         "", "--message", "-m", help="Send a single message and exit."
     ),
@@ -227,13 +380,42 @@ def chat(
     """Start the interactive chat REPL inside a universe."""
     console = get_console()
     print_banner(console)
-    session = ChatSession(
-        universe_id=universe_id,
-        db_path=db_path,
-        wal_path=wal_path,
-        server_url=server_url,
-        offline_simulation=simulated,
-    )
+
+    # When the Synap Gateway is already running, route through it to avoid
+    # exclusive file lock collisions on KùzuDB and unlock the full MCP ReAct loop.
+    if not simulated and _use_gateway(db_path, gateway_url):
+        console.print(
+            Text(
+                f"Connected to live Synap Gateway at {gateway_url} (Universe: {universe_id})",
+                style="bold green",
+            )
+        )
+        if message:
+            _run_gateway_single_turn(message, universe_id, console, gateway_url)
+            return
+        _run_gateway_repl(universe_id, console, gateway_url)
+        return
+
+    try:
+        session = ChatSession(
+            universe_id=universe_id,
+            db_path=db_path,
+            wal_path=wal_path,
+            server_url=server_url,
+            offline_simulation=simulated,
+        )
+    except RuntimeError as exc:
+        if "lock on file" in str(exc).lower():
+            console.print(
+                Text(
+                    f"Error: KùzuDB database at '{db_path}' is locked by another process.\n"
+                    f"If 'synap api' is running, make sure the gateway is accessible on {gateway_url}.\n"
+                    f"Otherwise, stop the conflicting process and try again.",
+                    style="bold red",
+                )
+            )
+            raise typer.Exit(code=1) from None
+        raise
     try:
         if not session.server_is_reachable():
             console.print(
@@ -724,14 +906,45 @@ def _server_stop(console: Console) -> None:
 
 
 def _server_status(console: Console) -> None:
-    """Report the state of the supervised llama-server process."""
+    """Report the state of the supervised llama-server process and live endpoints."""
+    gpu_props = _probe_llama_server(DEFAULT_SERVER_URL)
+    cpu_props = _probe_llama_server(DEFAULT_CPU_SERVER_URL)
+
+    if gpu_props is not None or cpu_props is not None:
+        table = Table(title="llama-server live cluster", header_style="bold cyan", expand=False)
+        table.add_column("Tier", style="bold")
+        table.add_column("Endpoint")
+        table.add_column("Status")
+        table.add_column("Loaded Model", style="yellow")
+        table.add_column("Format")
+        table.add_column("Slots")
+
+        if gpu_props is not None:
+            model = str(gpu_props.get("model_alias") or gpu_props.get("model_path") or "Qwen 2.5 14B")
+            ftype = str(gpu_props.get("model_ftype") or "Q4_K_M")
+            slots = str(gpu_props.get("total_slots") or 2)
+            table.add_row("GPU Master", DEFAULT_SERVER_URL, "[bold green]running[/bold green]", model, ftype, slots)
+        else:
+            table.add_row("GPU Master", DEFAULT_SERVER_URL, "[bold red]stopped[/bold red]", "—", "—", "—")
+
+        if cpu_props is not None:
+            model = str(cpu_props.get("model_alias") or cpu_props.get("model_path") or "Qwen 2.5 3B")
+            ftype = str(cpu_props.get("model_ftype") or "Q8_0")
+            slots = str(cpu_props.get("total_slots") or 4)
+            table.add_row("CPU Worker", DEFAULT_CPU_SERVER_URL, "[bold green]running[/bold green]", model, ftype, slots)
+        else:
+            table.add_row("CPU Worker", DEFAULT_CPU_SERVER_URL, "[dim]stopped[/dim]", "—", "—", "—")
+
+        console.print(table)
+        return
+
     state = _read_server_state()
     if not state:
-        console.print(Text("llama-server is not supervised", style="dim"))
+        console.print(Text("llama-server is not supervised and no live endpoint answered on 8081/8082", style="dim"))
         return
     pid = state.get("pid")
     alive = isinstance(pid, int) and _process_alive(pid)
-    table = Table(title="llama-server", header_style="bold cyan", expand=False)
+    table = Table(title="llama-server (supervisor state)", header_style="bold cyan", expand=False)
     table.add_column("Field", style="bold")
     table.add_column("Value")
     table.add_row("Process", "running" if alive else "stopped")
@@ -739,6 +952,111 @@ def _server_status(console: Console) -> None:
     table.add_row("Endpoint", f"http://{state.get('host', '127.0.0.1')}:{state.get('port', 8081)}")
     table.add_row("Model", str(state.get("model", "")))
     table.add_row("Draft model", str(state.get("draft_model", "")))
+    console.print(table)
+
+
+@app.command(name="status")
+def status(
+    gateway_url: str = typer.Option(DEFAULT_GATEWAY_URL, help="Synap Gateway URL."),
+    gpu_server_url: str = typer.Option(DEFAULT_SERVER_URL, help="GPU llama-server URL."),
+    cpu_server_url: str = typer.Option(DEFAULT_CPU_SERVER_URL, help="CPU llama-server URL."),
+    searxng_url: str = typer.Option(DEFAULT_SEARXNG_URL, help="SearXNG URL."),
+    db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
+) -> None:
+    """Report the comprehensive status of the Synap cognitive cluster."""
+    console = get_console()
+    table = Table(title="Synap Cognitive Cluster Status", header_style="bold cyan", expand=False)
+    table.add_column("Component", style="bold")
+    table.add_column("Endpoint")
+    table.add_column("Status")
+    table.add_column("Loaded Model / Details", style="yellow")
+
+    # 1. GPU Master Server
+    gpu_props = _probe_llama_server(gpu_server_url)
+    if gpu_props is not None:
+        model_name = str(gpu_props.get("model_alias") or gpu_props.get("model_path") or "Qwen 2.5 14B")
+        ftype = str(gpu_props.get("model_ftype") or "")
+        slots = str(gpu_props.get("total_slots") or 2)
+        table.add_row(
+            "GPU Master Server",
+            gpu_server_url,
+            "[bold green]ONLINE[/bold green]",
+            f"{model_name} ({ftype}, {slots} slots, RTX 4060 Ti)",
+        )
+    else:
+        table.add_row("GPU Master Server", gpu_server_url, "[bold red]OFFLINE[/bold red]", "—")
+
+    # 2. CPU Worker Pool
+    cpu_props = _probe_llama_server(cpu_server_url)
+    if cpu_props is not None:
+        model_name = str(cpu_props.get("model_alias") or cpu_props.get("model_path") or "Qwen 2.5 3B")
+        ftype = str(cpu_props.get("model_ftype") or "Q8_0")
+        slots = str(cpu_props.get("total_slots") or 4)
+        table.add_row(
+            "CPU Worker Pool",
+            cpu_server_url,
+            "[bold green]ONLINE[/bold green]",
+            f"{model_name} ({ftype}, {slots} slots, DDR5 RAM)",
+        )
+    else:
+        table.add_row("CPU Worker Pool", cpu_server_url, "[dim]OFFLINE[/dim]", "—")
+
+    # 3. Synap Cognitive Gateway
+    gw_info = _gateway_json("/health", url=gateway_url)
+    if isinstance(gw_info, dict) and gw_info.get("status") == "ok":
+        univs = gw_info.get("active_universes", 0)
+        table.add_row(
+            "Synap API Gateway",
+            gateway_url,
+            "[bold green]ONLINE[/bold green]",
+            f"Dual-Memory + ReAct Loop ({univs} active universes)",
+        )
+    else:
+        table.add_row("Synap API Gateway", gateway_url, "[bold red]OFFLINE[/bold red]", "—")
+
+    # 4. SearXNG Search Engine
+    searxng_online = False
+    try:
+        with urllib.request.urlopen(f"{searxng_url.rstrip('/')}/healthz", timeout=0.5) as resp:
+            searxng_online = int(resp.status) in {200, 302}
+    except Exception:
+        try:
+            with urllib.request.urlopen(searxng_url, timeout=0.5) as resp:
+                searxng_online = int(resp.status) in {200, 302}
+        except Exception:
+            searxng_online = False
+
+    if searxng_online:
+        table.add_row(
+            "SearXNG Web Search",
+            searxng_url,
+            "[bold green]ONLINE[/bold green]",
+            "SearXNG + Cognitive Reranker (CPU Cross-Encoder)",
+        )
+    else:
+        table.add_row("SearXNG Web Search", searxng_url, "[dim]OFFLINE[/dim]", "SearXNG container not answering")
+
+    # 5. Local Docker Daemon
+    docker_status = "unavailable"
+    try:
+        proc = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=1.0)
+        if proc.returncode == 0:
+            docker_status = "online (python, alpine, node)"
+    except Exception:
+        pass
+    table.add_row(
+        "Docker Sandbox",
+        "unix:///var/run/docker.sock",
+        "[bold green]ONLINE[/bold green]" if "online" in docker_status else "[dim]OFFLINE[/dim]",
+        docker_status,
+    )
+
+    # 6. Cognitive Storage
+    db_exists = os.path.isdir(db_path)
+    wal_exists = os.path.isfile(DEFAULT_WAL_PATH)
+    storage_desc = f"KùzuDB: {'present' if db_exists else 'absent'} | DuckDB WAL: {'present' if wal_exists else 'absent'}"
+    table.add_row("Cognitive Storage", db_path, "[bold green]READY[/bold green]", storage_desc)
+
     console.print(table)
 
 

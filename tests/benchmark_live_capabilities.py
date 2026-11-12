@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 import urllib.request
-from typing import Any
+from typing import Any, cast
 
 
 GATEWAY_URL = "http://127.0.0.1:8000/v1/chat/completions"
@@ -36,7 +36,7 @@ def send_completion(
     )
     started = time.perf_counter()
     with urllib.request.urlopen(req, timeout=120) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+        body = cast(dict[str, Any], json.loads(resp.read().decode("utf-8")))
     elapsed = time.perf_counter() - started
     body["wall_time_s"] = elapsed
     return body

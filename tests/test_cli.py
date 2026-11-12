@@ -230,6 +230,16 @@ def test_display_helpers() -> None:
     )
 
 
+def test_cli_cluster_status(workdir: str) -> None:
+    """`synap status` must render the cluster table without failing."""
+    paths = _paths(workdir)
+    result = runner.invoke(app, ["status", "--db-path", paths["db"]])
+    check(result.exit_code == 0, f"synap status exited with {result.exit_code}: {result.output}")
+    check("Synap Cognitive Cluster Status" in result.output, "status must display header")
+    check("GPU Master Server" in result.output, "status must show GPU server")
+    check("Cognitive Storage" in result.output, "status must show storage")
+
+
 def _run_checks(checks: "list[Callable[[], None]]") -> None:
     """Run the checks, collecting the failures for the script-mode summary."""
     for check_call in checks:
