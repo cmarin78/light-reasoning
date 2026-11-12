@@ -1674,7 +1674,14 @@
         method: "POST",
         body: formData,
       });
-      if (!response.ok) throw new Error("Upload failed with HTTP " + response.status);
+      if (!response.ok) {
+        let detail = "HTTP " + response.status;
+        try {
+          const errData = await response.json();
+          if (errData && errData.detail) detail = errData.detail;
+        } catch (_) {}
+        throw new Error(detail);
+      }
       const data = await response.json();
       state.pendingAttachments.push(data);
       renderAttachmentPreview();
@@ -1836,13 +1843,14 @@
           parts.push("[Attached File: " + att.file_path + " (" + att.filename + ")]");
         }
       });
-      promptWithAttachments = parts.join("\n\n") + (promptWithAttachments ? "\n\n" + promptWithAttachments : "");
+      const defaultInstruction = "Por favor analiza y describe detalladamente el contenido de los archivos adjuntos.";
+      promptWithAttachments = parts.join("\n\n") + "\n\n" + (text.trim() || defaultInstruction);
     }
 
     const userMessage = {
       role: "user",
       content: promptWithAttachments,
-      display_content: text.trim(),
+      display_content: text.trim() || (attachments.length ? "Analizar archivo(s) adjunto(s)" : ""),
       attachments: attachments,
       telemetry: null,
     };

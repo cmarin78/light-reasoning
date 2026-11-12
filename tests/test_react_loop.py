@@ -295,6 +295,42 @@ def test_observation_format() -> None:
     check("stdout" in observation, "the observation must carry the payload")
 
 
+def test_observation_format_ocr_payload() -> None:
+    """The observation must preserve OCR extracted text and counts."""
+    ocr_result = {
+        "image_path": "/data/uploads/image.png",
+        "text": "Detected text from scan",
+        "char_count": 23,
+        "word_count": 4,
+        "language": "eng+spa",
+        "status": "success",
+    }
+    observation = format_observation("ocr", ocr_result)
+    check("OBSERVATION" in observation, "the observation must be marked")
+    check("ocr" in observation, "the observation must name the tool")
+    check("Detected text from scan" in observation, "text must be preserved")
+    check("char_count" in observation, "char_count must be included")
+    # Observation must contain valid JSON after the marker
+    json_part = observation.split("{", 1)[1]
+    parsed = json.loads("{" + json_part)
+    check(parsed["text"] == "Detected text from scan", "parsed text matches")
+    check(parsed["word_count"] == 4, "parsed word count matches")
+
+
+def test_observation_format_safe_truncation() -> None:
+    """Long string fields must be truncated without breaking JSON structure."""
+    huge_text = "A" * 10_000
+    observation = format_observation(
+        "host_cli",
+        {"status": "success", "stdout": huge_text},
+        max_field_length=500,
+    )
+    json_part = observation.split("{", 1)[1]
+    parsed = json.loads("{" + json_part)
+    check("truncated" in parsed["stdout"], "string was truncated")
+    check(len(parsed["stdout"]) < 600, "string was bounded")
+
+
 def test_tool_events() -> None:
     """The SSE telemetry payloads must carry the documented fields."""
     call = ToolCall(name="web_search", arguments={"query": "kuzu"})

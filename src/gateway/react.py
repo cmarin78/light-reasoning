@@ -168,19 +168,40 @@ def strip_tool_calls(text: str) -> str:
     return cleaned.strip()
 
 
-def format_observation(tool: str, result: Mapping[str, Any]) -> str:
-    """Render a tool result as the observation injected into the buffer."""
+def format_observation(
+    tool: str,
+    result: Mapping[str, Any],
+    max_field_length: int = 4000,
+) -> str:
+    """Render a tool result as the observation injected into the buffer.
+
+    Preserves all informative fields (text, stdout, stderr, output, results,
+    counts, etc.) while safely truncating excessively long string fields
+    before serialisation to preserve valid JSON formatting.
+    """
     status = str(result.get("status", "unknown"))
     payload: dict[str, Any] = {
         "tool": tool,
         "status": status,
     }
-    for key in ("stdout", "stderr", "output", "results", "total_found", "exit_code", "error"):
-        if key in result:
-            payload[key] = result[key]
+    skip_keys = {"tool", "status", "elapsed_ms"}
+    for key, value in result.items():
+        if key in skip_keys:
+            continue
+        if isinstance(value, str):
+            if len(value) > max_field_length:
+                payload[key] = (
+                    value[:max_field_length]
+                    + f"... [truncated {len(value) - max_field_length} chars]"
+                )
+            else:
+                payload[key] = value
+        else:
+            payload[key] = value
+
     return f"[OBSERVATION] tool={tool} status={status} " + json.dumps(
         payload, default=str
-    )[:2000]
+    )
 
 
 def tool_event_start(call: ToolCall) -> dict[str, Any]:

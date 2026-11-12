@@ -112,7 +112,7 @@ OCR_SCHEMA: Final[dict[str, Any]] = {
     "type": "function",
     "function": {
         "name": "ocr",
-        "description": "Extract text from an image, screenshot, or document scan using local Tesseract OCR. Supports English and Spanish.",
+        "description": "Extract text from an image, screenshot, or document scan using local Tesseract OCR. Supports English and Spanish. When an image path is provided in the user prompt, call this tool once with the image_path to extract the text, then synthesize your final response from the observation. Do not call this tool repeatedly on the same image.",
         "parameters": {
             "type": "object",
             "properties": {

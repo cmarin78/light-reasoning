@@ -313,11 +313,15 @@ async def _react_stream(
         parser = ToolCallStreamParser()
         session.client.last_tool_calls.clear()
         assistant_text = ""
+        # On the safety round (iteration == max_iterations), tools are omitted
+        # to guarantee the model synthesises a response instead of looping.
+        current_tools = tools if iteration < max_iterations else None
+
         async for chunk in session.stream_raw(
             prepared.prompt,
             max_tokens=max_tokens,
             temperature=temperature,
-            tools=tools,
+            tools=current_tools,
         ):
             safe = parser.feed(chunk)
             assistant_text += chunk
@@ -360,8 +364,8 @@ async def _react_stream(
             break
 
         if iteration >= max_iterations:
-            # Safety valve: stop the loop and let the model answer with what
-            # it has.
+            # Safety valve: stop the loop and record the assistant turn.
+            session.record_turn("ASSISTANT", assistant_text.strip(), universe_id)
             break
 
         session.record_turn("ASSISTANT", strip_tool_calls(assistant_text), universe_id)
