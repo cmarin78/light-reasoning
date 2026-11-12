@@ -295,3 +295,19 @@ def test_mcp_registry_workspace_tools_integration(tmp_path: Path) -> None:
     )
     assert insp_res["status"] == "success"
     assert "synap-prod-ar" in insp_res["content"]
+
+
+def test_workspace_smart_active_root_and_fallback_resolution(tmp_path: Path) -> None:
+    """WorkspaceIndexer remembers the active root when subsequent calls use default path='.'."""
+    ws_dir = tmp_path / "project_alpha"
+    _build_synthetic_multi_format_project(ws_dir, bulk_txt_count=3)
+    indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
+
+    # Step 1: Call get_map with explicit path -> sets active_root
+    map_res = indexer.get_map(ws_dir)
+    assert map_res["status"] == "success"
+
+    # Step 2: Call inspect with default workspace_path='.' -> resolves against active_root
+    insp = indexer.inspect("config.json")
+    assert insp["status"] == "success"
+    assert "synap-prod-ar" in insp["content"]

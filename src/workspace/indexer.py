@@ -187,6 +187,43 @@ class WorkspaceIndexer:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._indices: dict[str, dict[str, Any]] = {}
+        self._active_root: Path | None = None
+
+    def _resolve_root(self, raw_path: str | Path = ".") -> Path:
+        """Resolve a workspace directory across CWD, active root, HOME, and ancestor folders."""
+        clean = str(raw_path).strip()
+        if not clean or clean == ".":
+            if self._active_root is not None and self._active_root.is_dir():
+                return self._active_root
+            return Path.cwd().resolve()
+
+        p = Path(clean).expanduser()
+        if p.is_absolute():
+            return p.resolve()
+
+        # 1. Relative to current working directory
+        cwd_cand = (Path.cwd() / p).resolve()
+        if cwd_cand.exists():
+            return cwd_cand
+
+        # 2. Relative to user's HOME directory (e.g. "Documents/Projects/Antigravity/work-assistant/")
+        home_cand = (Path.home() / p).resolve()
+        if home_cand.exists():
+            return home_cand
+
+        # 3. Relative to active workspace root if set
+        if self._active_root is not None:
+            active_cand = (self._active_root / p).resolve()
+            if active_cand.exists():
+                return active_cand
+
+        # 4. Walk up ancestors of CWD (e.g. sibling project "work-assistant" or "Projects/...")
+        for ancestor in Path.cwd().resolve().parents:
+            anc_cand = (ancestor / p).resolve()
+            if anc_cand.exists():
+                return anc_cand
+
+        return cwd_cand
 
     def _cache_file(self, root: Path) -> Path:
         root_hash = hashlib.blake2b(
@@ -231,12 +268,13 @@ class WorkspaceIndexer:
     ) -> dict[str, Any]:
         """Index or incrementally update a workspace directory across all formats."""
         started = time.perf_counter()
-        root = Path(path).expanduser().resolve()
+        root = self._resolve_root(path)
         if not root.exists() or not root.is_dir():
             return {
                 "status": "error",
                 "error": f"Workspace directory does not exist: {path!r}",
             }
+        self._active_root = root
 
         previous = None if force else self._load_cached(root)
         prev_files: dict[str, dict[str, Any]] = (
@@ -809,7 +847,8 @@ class WorkspaceIndexer:
     # ------------------------------------------------------------------
     def get_map(self, path: str | Path = ".") -> dict[str, Any]:
         """Return a token-bounded (<800 tokens) structural atlas of the workspace."""
-        root = Path(path).expanduser().resolve()
+        root = self._resolve_root(path)
+        self._active_root = root
         index_data = self._load_cached(root)
         if index_data is None:
             res = self.index_workspace(root)
@@ -903,7 +942,7 @@ class WorkspaceIndexer:
         if not clean_query:
             return {"status": "error", "error": "Query cannot be empty"}
 
-        root = Path(path).expanduser().resolve()
+        root = self._resolve_root(path)
         index_data = self._load_cached(root)
         if index_data is None:
             res = self.index_workspace(root)
@@ -1135,9 +1174,15 @@ class WorkspaceIndexer:
         workspace_path: str | Path = ".",
     ) -> dict[str, Any]:
         """Read a surgical line slice (<= 150 lines) or symbol body from a file."""
-        root = Path(workspace_path).expanduser().resolve()
+        root = self._resolve_root(workspace_path)
         candidate = Path(file_path).expanduser()
         target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+
+        if not target.exists():
+            # Fallback: try resolving file_path across HOME / CWD / ancestors
+            alt = self._resolve_root(file_path)
+            if alt.is_file():
+                target = alt
 
         if not target.exists() or not target.is_file():
             return {

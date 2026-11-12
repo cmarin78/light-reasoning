@@ -277,6 +277,30 @@ def test_stream_parser_forwards_normal_text_with_tool_words() -> None:
     check(len(parser.calls) == 0, "no tool calls should be created for normal text")
 
 
+def test_stream_parser_intercepts_parenthesized_tool_calls() -> None:
+    """Tool calls wrapped in parentheses like (workspace_map){...} must be intercepted."""
+    parser = ToolCallStreamParser(known_tools=["workspace_map", "workspace_query"])
+    chunks = [
+        "(",
+        "workspace",
+        "_map",
+        ")",
+        '{"path": "Documents/Projects/Antigravity/work-assistant/"}',
+    ]
+    emitted = ""
+    for chunk in chunks:
+        emitted += parser.feed(chunk)
+    emitted += parser.flush()
+
+    check(emitted == "", f"parenthesized tool syntax must not leak, got {emitted!r}")
+    check(len(parser.calls) == 1, f"expected 1 parsed call, got {len(parser.calls)}")
+    check(parser.calls[0].name == "workspace_map", "call name must be workspace_map")
+    check(
+        parser.calls[0].arguments == {"path": "Documents/Projects/Antigravity/work-assistant/"},
+        "call arguments must match",
+    )
+
+
 # ----------------------------------------------------------------------
 # The loop
 # ----------------------------------------------------------------------

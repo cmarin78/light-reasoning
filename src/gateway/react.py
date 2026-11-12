@@ -182,22 +182,27 @@ def parse_tool_call_block(
     return ToolCall(name=name, arguments=arguments, raw=text)
 
 
-def _scan_bare_tool_calls(
-    text: str,
-    tools: tuple[str, ...],
-) -> list[ToolCall]:
-    """Extract bare tool calls like `web_search{"query": "..."}` or `{"name": "host_cli", ...}`."""
-    calls: list[ToolCall] = []
-    if not text or not tools:
-        return calls
+def _build_bare_tool_pattern(tools: tuple[str, ...]) -> re.Pattern[str]:
+    """Compile the regex matching bare or bracketed/parenthesized tool calls."""
     tools_pipe = "|".join(re.escape(t) for t in tools)
-    pattern = re.compile(
+    return re.compile(
         rf"(?:^|(?<=[\s\n]))(?:"
-        rf"(?P<bare_name>{tools_pipe})\s*(?:\(\s*)?\{{"
+        rf"(?:[\(\[\`\*]+\s*)?(?P<bare_name>{tools_pipe})(?:\s*[\)\]\`\*]+)?\s*(?:[\(\:]\s*)?\{{"
         rf"|"
         rf"(?:```(?:json)?\s*)?\{{\s*\"(?:name|tool)\"\s*:\s*\"(?P<json_name>{tools_pipe})\""
         rf")"
     )
+
+
+def _scan_bare_tool_calls(
+    text: str,
+    tools: tuple[str, ...],
+) -> list[ToolCall]:
+    """Extract bare tool calls like `web_search{"query": "..."}` or `(workspace_map){...}`."""
+    calls: list[ToolCall] = []
+    if not text or not tools:
+        return calls
+    pattern = _build_bare_tool_pattern(tools)
     pos = 0
     while pos < len(text):
         m = pattern.search(text, pos)
@@ -328,14 +333,7 @@ def strip_tool_calls(
     )
     cleaned = re.sub(r"</?tool_call>", "", cleaned)
 
-    tools_pipe = "|".join(re.escape(t) for t in tools)
-    pattern = re.compile(
-        rf"(?:^|(?<=[\s\n]))(?:"
-        rf"(?P<bare_name>{tools_pipe})\s*(?:\(\s*)?\{{"
-        rf"|"
-        rf"(?:```(?:json)?\s*)?\{{\s*\"(?:name|tool)\"\s*:\s*\"(?P<json_name>{tools_pipe})\""
-        rf")"
-    )
+    pattern = _build_bare_tool_pattern(tools)
     while True:
         m = pattern.search(cleaned)
         if not m:
@@ -442,14 +440,7 @@ class ToolCallStreamParser:
         self._known_tools: tuple[str, ...] = (
             tuple(known_tools) if known_tools is not None else DEFAULT_KNOWN_TOOLS
         )
-        tools_pipe = "|".join(re.escape(t) for t in self._known_tools)
-        self._tool_pattern = re.compile(
-            rf"(?:^|(?<=[\s\n]))(?:"
-            rf"(?P<bare_name>{tools_pipe})\s*(?:\(\s*)?\{{"
-            rf"|"
-            rf"(?:```(?:json)?\s*)?\{{\s*\"(?:name|tool)\"\s*:\s*\"(?P<json_name>{tools_pipe})\""
-            rf")"
-        )
+        self._tool_pattern = _build_bare_tool_pattern(self._known_tools)
 
     def feed(self, chunk: str) -> str:
         """Consume a streamed chunk and return the text safe to forward."""
@@ -551,8 +542,16 @@ class ToolCallStreamParser:
 
         if not keep:
             for t in self._known_tools:
-                candidates = [t[:i] for i in range(1, len(t) + 1)]
-                candidates.extend([t + "(", t + " (", t + "{", t + " {", t + ":", t + ": "])
+                base_forms = (t, f"({t}", f"[{t}", f"`{t}")
+                candidates: list[str] = ["(", "[", "`"]
+                for form in base_forms:
+                    candidates.extend(form[:i] for i in range(1, len(form) + 1))
+                candidates.extend([
+                    t + "(", t + " (", t + "{", t + " {", t + ":", t + ": ",
+                    f"({t})", f"({t})(", f"({t}) ",
+                    f"[{t}]", f"[{t}](", f"[{t}] ",
+                    f"`{t}`", f"`{t}`(", f"`{t}` ",
+                ])
                 for cand in candidates:
                     if self._buffer.endswith(cand):
                         pos = len(self._buffer) - len(cand)
