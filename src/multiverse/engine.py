@@ -196,6 +196,7 @@ class MultiverseEngine:
         candidate_concept_ids: Sequence[str],
         *,
         include_local: bool = False,
+        user_text: str | None = None,
     ) -> TransferQuery:
         """Resolve the cross-universe warnings that apply to a universe.
 
@@ -208,6 +209,7 @@ class MultiverseEngine:
             target_universe_id,
             candidates,
             include_local=include_local,
+            user_text=user_text,
         )
         block = self.dead_ends.render_warning_block(warnings)
         elapsed_ms = (time.perf_counter() - started) * 1000.0

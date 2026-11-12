@@ -1248,8 +1248,10 @@ class KuzuGraphEngine:
             {"ids": dead_ids},
         )
         origins: list[dict[str, Any]] = []
+        found_ids: set[str] = set()
         for row in rows:
             concept_id = str(row[0])
+            found_ids.add(concept_id)
             origins.append(
                 {
                     "concept_id": concept_id,
@@ -1261,7 +1263,35 @@ class KuzuGraphEngine:
                     "outcome_status": "FAILED_DEAD_END",
                 }
             )
+        for dead_id in dead_ids:
+            if dead_id not in found_ids:
+                origins.append(
+                    {
+                        "concept_id": dead_id,
+                        "concept_name": names.get(dead_id, dead_id),
+                        "origin_universe_id": "global",
+                        "summary": f"Dead-end concept: {names.get(dead_id, dead_id)}",
+                        "rationale": "Prohibited antipattern or security hazard.",
+                        "penalty_weight": penalties.get(dead_id, 2.0),
+                        "outcome_status": "FAILED_DEAD_END",
+                    }
+                )
         return origins
+
+    def fetch_all_dead_ends(self) -> list[dict[str, Any]]:
+        """Return all concepts recorded in state FAILED_DEAD_END with failure origins."""
+        rows = self._fetch(
+            """
+            MATCH (c:Concept)
+            WHERE c.state = $state
+            RETURN c.id
+            """,
+            {"state": STATE_FAILED_DEAD_END},
+        )
+        if not rows:
+            return []
+        ids = [str(row[0]) for row in rows]
+        return self.fetch_dead_end_origins(ids)
 
     def link_supersedes(
         self,

@@ -22,6 +22,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Iterable, Mapping, Sequence, overload
@@ -89,6 +90,10 @@ _STOPWORDS: Final[frozenset[str]] = frozenset(
         "does", "for", "from", "how", "in", "is", "it", "of", "on", "or",
         "that", "the", "this", "to", "was", "what", "when", "where", "which",
         "who", "why", "will", "with",
+        "de", "la", "el", "en", "un", "una", "unos", "unas", "con", "por",
+        "para", "como", "que", "los", "las", "y", "o", "pero", "si", "su",
+        "sus", "al", "del", "lo", "me", "te", "se", "nos", "mi", "tu",
+        "es", "son", "fue", "era", "muy", "ya", "mas",
     }
 )
 
@@ -117,9 +122,14 @@ def _stem(token: str) -> str:
 
 def _tokenize(text: str) -> list[str]:
     """Return the meaningful, stemmed lowercase tokens of a text."""
+    norm = "".join(
+        c
+        for c in unicodedata.normalize("NFKD", text)
+        if not unicodedata.combining(c)
+    ).lower()
     return [
         _stem(token)
-        for token in _TOKEN_PATTERN.findall(text.lower())
+        for token in _TOKEN_PATTERN.findall(norm)
         if token not in _STOPWORDS and len(token) > 1
     ]
 

@@ -22,6 +22,7 @@ import hashlib
 import json
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -106,7 +107,12 @@ class LocalHashEmbedder:
     def embed(self, text: str) -> np.ndarray:
         """Return the L2-normalised embedding of a text."""
         vector = np.zeros(self.dimensions, dtype=np.float32)
-        for token in _TOKEN_PATTERN.findall(text.lower()):
+        norm_text = "".join(
+            c
+            for c in unicodedata.normalize("NFKD", text)
+            if not unicodedata.combining(c)
+        ).lower()
+        for token in _TOKEN_PATTERN.findall(norm_text):
             if len(token) <= 1 or token in _STOPWORDS:
                 continue
             digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
@@ -428,7 +434,9 @@ class ChatSession:
         seed_candidates = list(seed_scores.keys())
         activated_candidates = [str(item["node_id"]) for item in activated]
         candidates = list(dict.fromkeys(seed_candidates + activated_candidates))
-        transfer = self.multiverse.transfer_context(target, candidates)
+        transfer = self.multiverse.transfer_context(
+            target, candidates, user_text=user_text
+        )
         transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
 
         context_started = time.perf_counter()

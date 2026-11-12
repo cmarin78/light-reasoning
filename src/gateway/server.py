@@ -786,6 +786,7 @@ def create_app(
         rationale = str(payload.get("rationale", "")).strip()
         penalty_weight = float(payload.get("penalty_weight", 2.0))
         domain = str(payload.get("domain", "security")).strip()
+        trigger_keywords = payload.get("trigger_keywords")
 
         if not concept_name:
             raise HTTPException(status_code=400, detail="concept_name is required")
@@ -802,6 +803,7 @@ def create_app(
             domain=domain,
             session=session,
             universe_id=universe_id,
+            trigger_keywords=trigger_keywords,
         )
         return result
 

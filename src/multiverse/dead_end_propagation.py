@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+import unicodedata
 from typing import Any, Final
 
 from storage.kuzu_graph import KuzuGraphEngine
@@ -121,6 +122,7 @@ class DeadEndPropagator:
         *,
         include_local: bool = False,
         include_neighbours: bool = True,
+        user_text: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return the dead-end warnings that apply to a universe.
 
@@ -131,10 +133,27 @@ class DeadEndPropagator:
         """
         if not target_universe_id:
             raise ValueError("target_universe_id must be a non-empty string")
-        if not candidate_concept_ids:
-            return []
 
         candidates = list(dict.fromkeys(candidate_concept_ids))
+
+        # Check explicit concept name or id matches in the user's prompt text
+        if user_text:
+            norm_q = "".join(
+                c
+                for c in unicodedata.normalize("NFKD", user_text)
+                if not unicodedata.combining(c)
+            ).lower()
+            all_dead = self.kuzu_engine.fetch_all_dead_ends()
+            for de in all_dead:
+                cid = str(de.get("concept_id", "")).lower()
+                cname = str(de.get("concept_name", "")).lower()
+                if (cid and cid in norm_q) or (cname and cname in norm_q):
+                    if cid not in candidates:
+                        candidates.append(cid)
+
+        if not candidates:
+            return []
+
         checked = set(candidates)
         if include_neighbours:
             for neighbour in self.kuzu_engine.fetch_concept_neighbours(candidates):

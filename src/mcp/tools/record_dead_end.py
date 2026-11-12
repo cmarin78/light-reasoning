@@ -4,17 +4,91 @@ from __future__ import annotations
 
 import logging
 import re
-import uuid
-from typing import Any, Final
+import unicodedata
+from typing import Any, Final, Sequence
 
 logger = logging.getLogger("synap.mcp.record_dead_end")
 
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_]+")
 
+#: Known domain trigger concepts for common antipatterns and hazardous libraries
+_DOMAIN_DEFAULT_TRIGGERS: Final[dict[str, list[str]]] = {
+    "pickle": [
+        "serializar",
+        "serializacion",
+        "deserializar",
+        "deserializacion",
+        "unpickle",
+        "guardar_objeto",
+        "caching",
+        "serialization",
+        "deserialization",
+    ],
+    "global_database_lock": [
+        "lock",
+        "database_lock",
+        "bloqueo",
+        "concurrencia",
+        "mutex",
+        "sincronizacion",
+        "table_lock",
+    ],
+}
+
+
+def _normalize(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
+
 
 def _slugify(text: str) -> str:
-    cleaned = _SLUG_RE.sub("_", text.strip().lower()).strip("_")
+    cleaned = _SLUG_RE.sub("_", _normalize(text).strip()).strip("_")
     return cleaned[:48] or "unnamed_dead_end"
+
+
+def _extract_triggers(
+    concept_name: str,
+    rationale: str,
+    explicit_triggers: Sequence[str] | str | None = None,
+) -> list[str]:
+    """Collect explicit and auto-inferred trigger concepts for graph bridging."""
+    triggers: list[str] = []
+
+    # 1. Add explicit triggers
+    if explicit_triggers:
+        if isinstance(explicit_triggers, str):
+            parts = [p.strip() for p in explicit_triggers.split(",") if p.strip()]
+            triggers.extend(parts)
+        else:
+            triggers.extend([str(t).strip() for t in explicit_triggers if str(t).strip()])
+
+    # 2. Add domain defaults for well-known concepts
+    name_slug = _slugify(concept_name)
+    if name_slug in _DOMAIN_DEFAULT_TRIGGERS:
+        for t in _DOMAIN_DEFAULT_TRIGGERS[name_slug]:
+            if t not in triggers:
+                triggers.append(t)
+
+    # 3. Extract key operation nouns/verbs from rationale
+    norm_rat = _normalize(rationale)
+    candidate_words = re.findall(r"[a-z0-9_]{5,}", norm_rat)
+    for word in candidate_words:
+        if any(
+            stem in word
+            for stem in (
+                "serializ",
+                "deserializ",
+                "bloqueo",
+                "concurren",
+                "sincroniz",
+                "overflow",
+                "injection",
+            )
+        ):
+            if word not in triggers:
+                triggers.append(word)
+
+    return triggers
 
 
 def record_dead_end(
@@ -24,6 +98,7 @@ def record_dead_end(
     domain: str = "failure",
     session: Any | None = None,
     universe_id: str = "univ-default",
+    trigger_keywords: Sequence[str] | str | None = None,
 ) -> dict[str, Any]:
     """Persist a disproven path, antipattern or prohibited library into the cognitive graph."""
     clean_name = concept_name.strip()
@@ -35,10 +110,11 @@ def record_dead_end(
 
     penalty = max(1.0, min(float(penalty_weight), 3.0))
     concept_id = _slugify(clean_name)
+    triggers = _extract_triggers(clean_name, clean_rationale, trigger_keywords)
 
     if session is not None:
         try:
-            # 1. Ensure the concept exists in KùzuDB in state FAILED_DEAD_END
+            # 1. Ensure the dead-end concept exists in KùzuDB in state FAILED_DEAD_END
             if hasattr(session, "graph"):
                 session.graph.upsert_concept(
                     concept_id=concept_id,
@@ -48,13 +124,38 @@ def record_dead_end(
                     penalty_weight=penalty,
                 )
 
-            # 2. Add embedding to USearch vector index for associative retrieval
-            if hasattr(session, "embedder") and hasattr(session, "vector_index"):
-                embed_text = f"{clean_name}: {clean_rationale}"
+                # 2. Topologically bridge related trigger concepts via CORRELATES_WITH edges
+                for trigger in triggers:
+                    trig_slug = _slugify(trigger)
+                    if trig_slug != concept_id and len(trig_slug) >= 3:
+                        session.graph.upsert_concept(
+                            concept_id=trig_slug,
+                            name=trigger,
+                            domain=domain,
+                            state="ACTIVE",
+                            penalty_weight=0.0,
+                        )
+                        session.graph.link_concepts(trig_slug, concept_id, weight=1.0)
+                        session.graph.link_concepts(concept_id, trig_slug, weight=1.0)
+                        if (
+                            getattr(session, "embedder", None) is not None
+                            and getattr(session, "vector_index", None) is not None
+                        ):
+                            session.vector_index.add(
+                                trig_slug, session.embedder.embed(trigger)
+                            )
+
+            # 3. Add embedding to USearch vector index with triggers included
+            if (
+                getattr(session, "embedder", None) is not None
+                and getattr(session, "vector_index", None) is not None
+            ):
+                triggers_text = " ".join(triggers)
+                embed_text = f"{clean_name} {triggers_text}: {clean_rationale}"
                 vector = session.embedder.embed(embed_text)
                 session.vector_index.add(concept_id, vector)
 
-            # 3. Propagate to multiverse dead-end tables (cross-universe transfer)
+            # 4. Propagate to multiverse dead-end tables (cross-universe transfer)
             if hasattr(session, "multiverse"):
                 session.multiverse.record_failure(
                     origin_universe_id=universe_id,
@@ -65,11 +166,12 @@ def record_dead_end(
                 )
 
             logger.info(
-                "Dead-end '%s' (id: %s) recorded in universe '%s' with penalty %.2f",
+                "Dead-end '%s' (id: %s) recorded in universe '%s' with penalty %.2f and triggers: %s",
                 clean_name,
                 concept_id,
                 universe_id,
                 penalty,
+                triggers,
             )
             return {
                 "status": "success",
@@ -77,7 +179,11 @@ def record_dead_end(
                 "name": clean_name,
                 "penalty_weight": penalty,
                 "universe_id": universe_id,
-                "message": f"Dead-end '{clean_name}' successfully recorded and propagated across all universes.",
+                "triggers": triggers,
+                "message": (
+                    f"Dead-end '{clean_name}' successfully recorded and topologically "
+                    f"bridged with triggers {triggers} across all universes."
+                ),
             }
         except Exception as exc:
             logger.exception("Failed to persist dead-end '%s': %s", clean_name, exc)
@@ -93,6 +199,7 @@ def record_dead_end(
         "name": clean_name,
         "penalty_weight": penalty,
         "universe_id": universe_id,
+        "triggers": triggers,
         "message": f"Dead-end '{clean_name}' registered (session-less mode).",
     }
 
@@ -127,6 +234,16 @@ RECORD_DEAD_END_SCHEMA: Final[dict[str, Any]] = {
                     "type": "string",
                     "description": "Domain category (e.g. 'security', 'architecture', 'database', 'performance').",
                     "default": "security",
+                },
+                "trigger_keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Related concepts, operations, functions, or trigger terms associated with this dead-end "
+                        "(e.g. ['serializar', 'serializacion', 'deserializacion', 'guardar objeto', 'unpickle']). "
+                        "These terms form topological CORRELATES_WITH edges in the graph and vector associations, "
+                        "ensuring questions about the problem domain immediately trigger warnings."
+                    ),
                 },
             },
             "required": ["concept_name", "rationale"],

@@ -232,6 +232,59 @@ def test_dead_end_transfer(
     check(len(local_with_flag.warnings) == 1, "local warnings are available on request")
 
 
+def test_dead_end_topological_bridging(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    engine.start_session("univ-bench", "Bench")
+    engine.start_session("univ-probe", "Probe")
+
+    from mcp.tools.record_dead_end import record_dead_end
+
+    class DummySession:
+        def __init__(self, g: KuzuGraphEngine, m: MultiverseEngine) -> None:
+            self.graph = g
+            self.multiverse = m
+            self.embedder = None
+            self.vector_index = None
+
+    session = DummySession(graph, engine)
+    res = record_dead_end(
+        concept_name="pickle",
+        rationale="La librería pickle tiene vulnerabilidades de seguridad de deserialización RCE.",
+        penalty_weight=2.0,
+        session=session,
+        universe_id="univ-bench",
+    )
+    check(res["status"] == "success", "record_dead_end must succeed")
+    check("serializar" in res["triggers"], "triggers must include serializar")
+
+    # 1. Topological neighbour test: univ-probe looks up candidate 'serializar'
+    transfer = engine.transfer_context("univ-probe", ["serializar"])
+    check(
+        len(transfer.warnings) == 1,
+        "univ-probe must receive warning for pickle via serializar neighbour",
+    )
+    check(transfer.warnings[0]["concept_id"] == "pickle", "warning concept must be pickle")
+    check("RCE" in transfer.warning_block, "warning block must contain rationale")
+
+    # 2. Text match test: prompt contains 'pickle' explicitly
+    transfer_text = engine.transfer_context(
+        "univ-probe", [], user_text="¿Por qué está prohibido pickle en producción?"
+    )
+    check(
+        len(transfer_text.warnings) == 1,
+        "univ-probe must catch explicit concept in user_text",
+    )
+    check(transfer_text.warnings[0]["concept_id"] == "pickle", "warning must match pickle")
+
+    # 3. Unrelated query must NOT trigger warnings
+    transfer_clean = engine.transfer_context(
+        "univ-probe", [], user_text="¿Qué es la ciencia de datos?"
+    )
+    check(len(transfer_clean.warnings) == 0, "unrelated query must produce zero warnings")
+
+
 # ----------------------------------------------------------------------
 # Conflict arbitration
 # ----------------------------------------------------------------------
@@ -409,6 +462,7 @@ def main() -> int:
                 lambda: test_universe_isolation(graph, wal, engine),
                 lambda: test_canonical_bridging(engine),
                 lambda: test_dead_end_transfer(graph, wal, engine),
+                lambda: test_dead_end_topological_bridging(graph, engine),
                 lambda: test_conflict_arbitration(graph, engine),
                 lambda: test_universe_branching(graph, engine),
             ]
