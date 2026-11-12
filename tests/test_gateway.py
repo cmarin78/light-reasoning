@@ -15,6 +15,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from typing import Any, Mapping
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
@@ -60,15 +61,21 @@ async def _call(
     body: bytes = b"",
 ) -> tuple[int, dict[str, str], bytes]:
     """Invoke the ASGI application and collect the response."""
+    if "?" in path:
+        url_path, query_str = path.split("?", 1)
+        query_bytes = query_str.encode("utf-8")
+    else:
+        url_path, query_bytes = path, b""
+
     scope: dict[str, Any] = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
         "http_version": "1.1",
         "method": method,
         "scheme": "http",
-        "path": path,
-        "raw_path": path.encode("utf-8"),
-        "query_string": b"",
+        "path": url_path,
+        "raw_path": url_path.encode("utf-8"),
+        "query_string": query_bytes,
         "root_path": "",
         "headers": [
             (key.lower().encode("latin-1"), value.encode("latin-1"))
@@ -390,6 +397,60 @@ def test_thread_persistence_lifecycle() -> None:
 
     status, _headers, _body = _request("DELETE", f"/api/threads/{thread_id}")
     assert status == 404, "deleting an unknown thread must report 404"
+
+
+def test_thread_api_search() -> None:
+    """The thread API must search threads by title and message content."""
+    t1_id = f"test-search-{int(time.time() * 1000)}-1"
+    t2_id = f"test-search-{int(time.time() * 1000)}-2"
+
+    p1 = {
+        "id": t1_id,
+        "universe_id": "univ-default",
+        "title": "Quantum algorithm exploration",
+        "messages": [
+            {"role": "user", "content": "How does Shor algorithm work?"},
+            {"role": "assistant", "content": "It finds prime factors in polynomial time."},
+        ],
+    }
+    p2 = {
+        "id": t2_id,
+        "universe_id": "univ-default",
+        "title": "Model optimization techniques",
+        "messages": [
+            {"role": "user", "content": "Explain weight pruning and sparse matrices."},
+            {"role": "assistant", "content": "Pruning removes redundant weights."},
+        ],
+    }
+
+    try:
+        _request("POST", "/api/threads", payload=p1)
+        _request("POST", "/api/threads", payload=p2)
+
+        # 1. Search by title keyword via ?q=
+        status, _headers, body = _request("GET", "/api/threads?q=quantum")
+        assert status == 200
+        threads = json.loads(body)["threads"]
+        assert len(threads) == 1
+        assert threads[0]["id"] == t1_id
+        assert "Quantum" in threads[0]["title"]
+
+        # 2. Search by message content keyword via dedicated /search endpoint
+        status, _headers, body = _request("GET", "/api/threads/search?q=pruning")
+        assert status == 200
+        threads = json.loads(body)["threads"]
+        assert len(threads) == 1
+        assert threads[0]["id"] == t2_id
+        assert "pruning" in threads[0]["snippet"].lower()
+
+        # 3. Search with no matches
+        status, _headers, body = _request("GET", "/api/threads?q=nonexistent_xyz_term")
+        assert status == 200
+        threads = json.loads(body)["threads"]
+        assert len(threads) == 0
+    finally:
+        _request("DELETE", f"/api/threads/{t1_id}")
+        _request("DELETE", f"/api/threads/{t2_id}")
 
 
 def test_thread_api_rejects_unsafe_ids() -> None:

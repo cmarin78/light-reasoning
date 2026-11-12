@@ -15,6 +15,7 @@ resolved universe).
 from __future__ import annotations
 
 import base64
+import builtins
 import json
 import logging
 import os
@@ -194,6 +195,68 @@ class ThreadStore:
                 )
         threads.sort(key=lambda item: int(item["updated_at"]), reverse=True)
         return threads
+
+    def search(self, query: str, limit: int = 50) -> builtins.list[dict[str, Any]]:
+        """Search stored threads by title, message content, or universe."""
+        clean_q = query.strip().lower()
+        if not clean_q:
+            return self.list()[:limit]
+
+        matches: builtins.list[dict[str, Any]] = []
+        with self._lock:
+            files = sorted(self.directory.glob("*.json"))
+            for path in files:
+                payload = self._read(path)
+                if payload is None:
+                    continue
+                title = str(payload.get("title", ""))
+                universe_id = str(payload.get("universe_id", ""))
+                messages = payload.get("messages") or []
+
+                matched_snippet = ""
+                score = 0
+
+                if clean_q in title.lower():
+                    score += 10
+                    matched_snippet = title
+                elif clean_q in universe_id.lower():
+                    score += 5
+                    matched_snippet = f"Universe: {universe_id}"
+
+                if isinstance(messages, list):
+                    for msg in messages:
+                        content = str(msg.get("display_content") or msg.get("content") or "")
+                        idx = content.lower().find(clean_q)
+                        if idx != -1:
+                            score += 2
+                            if not matched_snippet or score <= 2:
+                                start = max(0, idx - 30)
+                                end = min(len(content), idx + len(clean_q) + 40)
+                                snippet = content[start:end].replace("\n", " ").strip()
+                                if start > 0:
+                                    snippet = "…" + snippet
+                                if end < len(content):
+                                    snippet = snippet + "…"
+                                matched_snippet = snippet
+
+                if score > 0:
+                    matches.append(
+                        {
+                            "id": str(payload.get("id", path.stem)),
+                            "universe_id": universe_id,
+                            "title": title or "New chat",
+                            "message_count": len(messages),
+                            "created_at": int(payload.get("created_at", 0)),
+                            "updated_at": int(payload.get("updated_at", 0)),
+                            "snippet": matched_snippet,
+                            "score": score,
+                        }
+                    )
+        matches.sort(
+            key=lambda item: (item["score"], int(item["updated_at"])),
+            reverse=True,
+        )
+        return matches[:limit]
 
     def get(self, thread_id: str) -> dict[str, Any] | None:
         """Return a full thread, or ``None`` when it is unknown."""
@@ -606,9 +669,16 @@ def create_app(
         return {"status": "ok", "universe_id": universe_id}
 
     @app.get("/api/threads")
-    async def list_threads() -> dict[str, Any]:
-        """List the persisted conversation threads."""
+    async def list_threads(q: str | None = None) -> dict[str, Any]:
+        """List or search the persisted conversation threads."""
+        if q:
+            return {"threads": thread_store.search(q)}
         return {"threads": thread_store.list()}
+
+    @app.get("/api/threads/search")
+    async def search_threads(q: str = "") -> dict[str, Any]:
+        """Search stored conversation threads by query string."""
+        return {"threads": thread_store.search(q)}
 
     @app.post("/api/threads")
     async def upsert_thread(request: Request) -> dict[str, Any]:
