@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -66,9 +67,139 @@ app = typer.Typer(
 )
 
 
+@app.callback(invoke_without_command=True)
+def main_callback(
+    ctx: typer.Context,
+    tui: bool = typer.Option(
+        False,
+        "--tui",
+        help="Launch the Hermes interactive TUI integrated with Synap.",
+    ),
+    gateway_url: str = typer.Option(
+        DEFAULT_GATEWAY_URL,
+        "--gateway-url",
+        help="Synap Gateway base URL for TUI integration.",
+    ),
+) -> None:
+    """Synap: Universal Reasoning Graph & Infinite Context Orchestrator."""
+    if tui:
+        launch_hermes_tui(gateway_url=gateway_url)
+        raise typer.Exit(0)
+
+
 # ----------------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------------
+def _check_gateway_alive(gateway_url: str) -> bool:
+    """Return True if the Synap Gateway is responding to health checks."""
+    try:
+        req = urllib.request.Request(f"{gateway_url.rstrip('/')}/health")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            return bool(resp.status == 200)
+    except Exception:
+        return False
+
+
+def ensure_hermes_synap_profile(
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+    profile: str = "synap",
+) -> Path:
+    """Ensure the Hermes profile for Synap is configured and aligned."""
+    profile_dir = Path.home() / ".hermes" / "profiles" / profile
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    config_file = profile_dir / "config.yaml"
+
+    api_base = f"{gateway_url.rstrip('/')}/v1"
+    yaml_content = (
+        f"model:\n"
+        f"  default: synap-reasoning-engine\n"
+        f"  provider: custom\n"
+        f"  base_url: {api_base}\n"
+        f"  api_key: synap-local\n"
+        f"  streaming: true\n"
+        f"  context_length: 32768\n"
+        f"  max_tokens: 8192\n"
+        f"_config_version: 52\n"
+    )
+
+    if not config_file.exists():
+        if shutil.which("hermes") and not (profile_dir / "skills").exists():
+            try:
+                subprocess.run(
+                    [
+                        "hermes",
+                        "profile",
+                        "create",
+                        profile,
+                        "--no-alias",
+                        "--description",
+                        "Synap Cognitive Reasoning Engine",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            except Exception:
+                pass
+        config_file.write_text(yaml_content, encoding="utf-8")
+    else:
+        content = config_file.read_text(encoding="utf-8", errors="replace")
+        if "synap-reasoning-engine" not in content or api_base not in content:
+            config_file.write_text(yaml_content, encoding="utf-8")
+
+    return config_file
+
+
+def launch_hermes_tui(
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+    profile: str = "synap",
+    yolo: bool = False,
+) -> None:
+    """Launch the Hermes interactive TUI integrated with Synap Gateway."""
+    console = get_console()
+
+    hermes_bin = shutil.which("hermes")
+    if not hermes_bin:
+        console.print(
+            Panel(
+                Text(
+                    "Hermes Agent is not installed on this system.\n\n"
+                    "Install it via:\n"
+                    "  curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
+                    style="bold red",
+                ),
+                title="Hermes Not Found",
+                border_style="red",
+            )
+        )
+        raise typer.Exit(1)
+
+    alive = _check_gateway_alive(gateway_url)
+    if not alive:
+        console.print(
+            Text(
+                f"⚠ Warning: Synap Gateway is not responding at {gateway_url}.\n"
+                f"Make sure to start it in another terminal: synap api\n",
+                style="bold yellow",
+            )
+        )
+
+    ensure_hermes_synap_profile(gateway_url, profile)
+    console.print(
+        Text(
+            f"Launching Hermes TUI (Profile: '{profile}', Gateway: {gateway_url}/v1)...",
+            style="bold cyan",
+        )
+    )
+
+    cmd = [hermes_bin, "-p", profile, "--tui"]
+    if yolo:
+        cmd.append("--yolo")
+
+    try:
+        subprocess.run(cmd)
+    except KeyboardInterrupt:
+        pass
 def _server_state_path() -> Path:
     return Path(SERVER_STATE_PATH)
 
@@ -374,10 +505,17 @@ def chat(
     message: str = typer.Option(
         "", "--message", "-m", help="Send a single message and exit."
     ),
+    tui: bool = typer.Option(
+        False, "--tui", help="Launch Hermes interactive TUI connected to Synap."
+    ),
     db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
     wal_path: str = typer.Option(DEFAULT_WAL_PATH, help="DuckDB episodic log path."),
 ) -> None:
     """Start the interactive chat REPL inside a universe."""
+    if tui:
+        launch_hermes_tui(gateway_url=gateway_url)
+        return
+
     console = get_console()
     print_banner(console)
 
@@ -1058,6 +1196,20 @@ def status(
     table.add_row("Cognitive Storage", db_path, "[bold green]READY[/bold green]", storage_desc)
 
     console.print(table)
+
+
+@app.command(name="tui")
+def tui(
+    gateway_url: str = typer.Option(
+        DEFAULT_GATEWAY_URL, help="Synap Gateway base URL."
+    ),
+    profile: str = typer.Option("synap", help="Hermes profile name."),
+    yolo: bool = typer.Option(
+        False, "--yolo", help="Run Hermes in auto-approval mode."
+    ),
+) -> None:
+    """Launch the Hermes interactive TUI integrated with Synap Gateway."""
+    launch_hermes_tui(gateway_url=gateway_url, profile=profile, yolo=yolo)
 
 
 @app.command(name="api")
