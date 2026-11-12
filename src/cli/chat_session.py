@@ -105,7 +105,7 @@ class LocalHashEmbedder:
         self.dimensions = dimensions
 
     def embed(self, text: str) -> np.ndarray:
-        """Return the L2-normalised embedding of a text."""
+        """Return the L2-normalised embedding of a text using 4-probe CountSketch + stems."""
         vector = np.zeros(self.dimensions, dtype=np.float32)
         norm_text = "".join(
             c
@@ -115,10 +115,16 @@ class LocalHashEmbedder:
         for token in _TOKEN_PATTERN.findall(norm_text):
             if len(token) <= 1 or token in _STOPWORDS:
                 continue
-            digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
-            index = int.from_bytes(digest[:4], "little") % self.dimensions
-            sign = 1.0 if digest[4] & 1 else -1.0
-            vector[index] += sign
+            features: list[tuple[str, float]] = [(token, 1.0)]
+            if len(token) >= 6:
+                features.append((f"stem:{token[:6]}", 0.5))
+            for feat, weight in features:
+                digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=16).digest()
+                for k in range(4):
+                    chunk = int.from_bytes(digest[k * 4 : (k + 1) * 4], "little")
+                    index = (chunk & 0x7FFFFFFF) % self.dimensions
+                    sign = 1.0 if (chunk & 0x80000000) else -1.0
+                    vector[index] += sign * weight
         norm = float(np.linalg.norm(vector))
         if norm > 0.0:
             vector /= norm
@@ -355,11 +361,12 @@ class ChatSession:
         query: str,
         candidates: list[tuple[str, float]],
     ) -> list[tuple[str, float]]:
-        """Re-score the retrieved concepts against the question."""
-        if len(candidates) <= 1:
-            return candidates
+        """Re-score the retrieved concepts against the question and prune hash collisions."""
+        if not candidates:
+            return []
         ids = [key for key, _ in candidates]
         texts: dict[str, str] = {}
+        names_only: dict[str, str] = {}
         try:
             rows = self.graph.fetch_query(
                 "MATCH (c:Concept) WHERE c.id IN $ids RETURN c.id, c.name, c.domain",
@@ -368,8 +375,48 @@ class ChatSession:
             texts = {
                 str(row[0]): f"{row[1]} {row[2]} {row[0]}".strip() for row in rows
             }
+            names_only = {
+                str(row[0]): f"{row[1]} {row[0]}".strip() for row in rows
+            }
         except Exception:  # pragma: no cover - the graph is optional here
             texts = {}
+            names_only = {}
+
+        # When using LocalHashEmbedder, verify lexical/stem overlap to eliminate
+        # accidental birthday-paradox hash collisions (e.g., "tailscale" vs "serializacion").
+        if isinstance(self.embedder, LocalHashEmbedder):
+            norm_q = "".join(
+                c
+                for c in unicodedata.normalize("NFKD", query)
+                if not unicodedata.combining(c)
+            ).lower()
+            q_tokens = {
+                t for t in _TOKEN_PATTERN.findall(norm_q) if len(t) > 1 and t not in _STOPWORDS
+            }
+            q_stems = {t[:5] for t in q_tokens if len(t) >= 5}
+            verified: list[tuple[str, float]] = []
+            for key, score in candidates:
+                raw_label = names_only.get(key, key)
+                norm_c = "".join(
+                    c
+                    for c in unicodedata.normalize("NFKD", raw_label)
+                    if not unicodedata.combining(c)
+                ).lower()
+                c_tokens = {
+                    t
+                    for part in _TOKEN_PATTERN.findall(norm_c)
+                    for t in part.split("_")
+                    if len(t) > 1 and t not in _STOPWORDS
+                }
+                c_stems = {t[:5] for t in c_tokens if len(t) >= 5}
+                if (q_tokens & c_tokens) or (q_stems & c_stems):
+                    verified.append((key, score))
+            candidates = verified
+            if not candidates:
+                return []
+
+        if len(candidates) <= 1:
+            return candidates
         documents = [texts.get(key, key) for key, _ in candidates]
         order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
         return [candidates[index] for index in order]

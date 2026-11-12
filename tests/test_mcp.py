@@ -515,3 +515,33 @@ def test_gateway_api_create_dead_end_endpoint() -> None:
     matched = [d for d in dead_ends if d["concept_id"] == "arbitrary_eval_execution"]
     assert len(matched) >= 1
     assert matched[0]["penalty_weight"] == 2.2
+
+
+def test_dead_end_no_spurious_hash_collision_on_tailscale() -> None:
+    """Unrelated queries (e.g. 'tailscale') must never trigger 'pickle' dead-end via hash collision."""
+    payload = {
+        "concept_name": "pickle",
+        "rationale": "La librería pickle tiene vulnerabilidades de seguridad RCE por deserialización.",
+        "penalty_weight": 2.0,
+        "domain": "security",
+    }
+    status, _ = _request_api("POST", "/api/universes/univ-bench/dead-ends", payload=payload)
+    assert status == 200
+
+    session = _APP.state.session_manager.session()
+    # 1. Unrelated query ('tailscale' previously collided with 'serializacion' in bucket 309)
+    prep_tailscale = session.prepare_turn(
+        "buscame informacion online de que es tailscale y como funciona.",
+        "univ-default",
+    )
+    tailscale_warning_ids = [w["concept_id"] for w in prep_tailscale.warnings]
+    assert "pickle" not in tailscale_warning_ids
+
+    # 2. True serialization query in another universe MUST still trigger pickle dead-end
+    prep_serial = session.prepare_turn(
+        "¿Cómo puedo serializar un objeto complejo en Python?",
+        "univ-default",
+    )
+    serial_warning_ids = [w["concept_id"] for w in prep_serial.warnings]
+    assert "pickle" in serial_warning_ids
+

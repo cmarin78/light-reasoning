@@ -14,6 +14,7 @@ origin universe is ever read or copied.
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 import unicodedata
 from typing import Any, Final
@@ -145,9 +146,11 @@ class DeadEndPropagator:
             ).lower()
             all_dead = self.kuzu_engine.fetch_all_dead_ends()
             for de in all_dead:
-                cid = str(de.get("concept_id", "")).lower()
-                cname = str(de.get("concept_name", "")).lower()
-                if (cid and cid in norm_q) or (cname and cname in norm_q):
+                cid = str(de.get("concept_id", "")).lower().strip()
+                cname = str(de.get("concept_name", "")).lower().strip()
+                cid_match = bool(cid and re.search(rf"\b{re.escape(cid)}\b", norm_q))
+                cname_match = bool(cname and re.search(rf"\b{re.escape(cname)}\b", norm_q))
+                if cid_match or cname_match:
                     if cid not in candidates:
                         candidates.append(cid)
 
