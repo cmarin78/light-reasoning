@@ -156,14 +156,14 @@ Synap's memory dynamics rely on biological Hebbian learning principles adjusted 
 
 Between any two correlated concepts $C_i$ and $C_j$, the connection weight $W_{ij}(t)$ decays continuously over time unless reinforced through joint co-activation:
 
-$$W_{ij}(t) = W_{ij}(0) \cdot e^{-\lambda \Delta t} + \alpha \cdot \ln(1 + \text{co\_occurrences}_{ij})$$
+$$W_{ij}(t) = W_{ij}(0) \cdot e^{-\lambda \Delta t} + \alpha \cdot \ln(1 + \text{co-occurrences}_{ij})$$
 
 Where:
 - $W_{ij}(0)$: Synaptic baseline weight at initialization ($W \in [0, 1]$).
 - $\lambda$: Temporal decay coefficient ($\lambda = 0.015\ \text{hour}^{-1}$ for episodic memory, $\lambda = 0.001\ \text{hour}^{-1}$ for universal concepts).
 - $\Delta t$: Elapsed time in hours since the last co-activation: $t - t_{\text{last}}$.
 - $\alpha$: Reinforcement coefficient ($\alpha = 0.12$).
-- $\text{co\_occurrences}_{ij}$: Total number of shared activation events in the context buffer.
+- $\text{co-occurrences}_{ij}$ (`co_occurrences`): Total number of shared activation events in the context buffer.
 
 Edge weights are bounded by $W_{ij}(t) \in [0.01, 1.0]$. If $W_{ij}(t)$ falls below $0.01$, the edge is flagged for garbage-collection during periodic compaction.
 
@@ -183,8 +183,8 @@ Where:
 - $\sigma(x)$: Sigmoid clamping activation function: $\sigma(x) = \frac{1}{1 + e^{-x}}$.
 - $\gamma_i$: Penalty scalar assigned to node $i$ based on state:
   $$\gamma_i = \begin{cases} 
-  1.5 & \text{if } \text{state}(i) = \text{FAILED\_DEAD\_END} \\ 
-  0.5 & \text{if } \text{state}(i) = \text{SUPERSEDED} \\ 
+  1.5 & \text{if } \operatorname{state}(i) = \text{FAILED-DEAD-END} \\ 
+  0.5 & \text{if } \operatorname{state}(i) = \text{SUPERSEDED} \\ 
   0.0 & \text{otherwise} 
   \end{cases}$$
 - $P_i$: Intrinsic failure penalty score accumulated by node $i$.

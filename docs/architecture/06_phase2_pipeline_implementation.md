@@ -70,7 +70,7 @@ engine.decay_cycle(universe_id, current_time) -> {"updated_edges": int, "pruned_
 
 The weight law of the architecture doc is applied per edge:
 
-$$W_{ij}(t) = W_{ij}(0)\cdot e^{-\lambda\Delta t} + \alpha\cdot\ln(1 + \text{co\_occurrences}_{ij})$$
+$$W_{ij}(t) = W_{ij}(0)\cdot e^{-\lambda\Delta t} + \alpha\cdot\ln(1 + \text{co-occurrences}_{ij})$$
 
 `Δt` is the elapsed time in hours since the last co-activation. The Hebbian
 term is a bonus a pair *earns* by co-activating, so it is granted only when

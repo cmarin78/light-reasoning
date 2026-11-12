@@ -47,7 +47,7 @@ For a 14B model (e.g., Qwen 2.5 14B with 48 layers, 40 attention heads, 8 KV hea
   $$\text{Memory} = 2 \times 48 \times 8 \times 128 \times 60,000 \times 2\ \text{bytes} \approx 11.8\ \text{GB}$$
   *Result:* Model weights (9.2 GB) + FP16 KV Cache (11.8 GB) = **21.0 GB** $\rightarrow$ **OOM on 16 GB VRAM.**
 - **`Q4_0` / FP8 Quantized KV Cache:**
-  $$\text{Memory} = 2 \times 48 \times 8 \times 128 \times 60,000 \times 0.5\ \text{bytes} \approx 2.95\ \text{GB (Q4\_0)} \quad \text{or} \quad \approx 5.9\ \text{GB (FP8)}$$
+  $$\text{Memory} = 2 \times 48 \times 8 \times 128 \times 60,000 \times 0.5\ \text{bytes} \approx 2.95\ \text{GB (Q4-0)} \quad \text{or} \quad \approx 5.9\ \text{GB (FP8)}$$
   *Result:* Model weights (9.2 GB) + `Q4_0` KV Cache (3.0 GB) + Overhead (1.2 GB) = **13.4 GB** $\rightarrow$ **Fits comfortably in 16 GB VRAM.**
 
 ### 3.2 Production Server Configuration (`llama.cpp`)

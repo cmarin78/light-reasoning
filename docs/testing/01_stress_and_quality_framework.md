@@ -40,9 +40,9 @@ Evaluates whether a recorded regression in one universe prevents repeating the s
 
 ### 2.3 Hebbian Decay & Noise Pruning
 Verifies the decay formulation:
-$$W_{ij}(t) = W_{ij}(0) \cdot e^{-\lambda \Delta t} + \alpha \cdot \ln(1 + \text{co\_occurrences}_{ij})$$
+$$W_{ij}(t) = W_{ij}(0) \cdot e^{-\lambda \Delta t} + \alpha \cdot \ln(1 + \text{co-occurrences}_{ij})$$
 - **Pass Threshold:**
-  - Synthetic cold edges ($co\_occurrences = 0$, $\Delta t = 720\ \text{hours}$) must drop below $\text{prune\_threshold} = 0.01$.
+  - Synthetic cold edges (`co_occurrences = 0`, $\Delta t = 720\ \text{hours}$) must drop below `prune_threshold` ($0.01$).
   - Periodic background pruning clears cold edges without leaving dangling references in KùzuDB.
 
 ---
