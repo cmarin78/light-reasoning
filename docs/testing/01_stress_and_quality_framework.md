@@ -51,7 +51,7 @@ $$W_{ij}(t) = W_{ij}(0) \cdot e^{-\lambda \Delta t} + \alpha \cdot \ln(1 + \text
 
 ### 3.1 KV-Cache Saturation (RTX 4060 Ti 16 GB)
 - **Target:** Validate that 58,000 input tokens + 2,000 generation tokens remain strictly within 14.8 GB VRAM.
-- **Quantization:** FP8 / Q4_0 Paged KV Cache.
+- **Quantization:** FP8 / `Q4_0` Paged KV Cache.
 - **Test:** Generate continuous batches under synthetic maximum context; assert zero CUDA out-of-memory exceptions over 12 hours of continuous cycling.
 
 ### 3.2 Prefix Caching & TTFT Latency
@@ -84,7 +84,7 @@ $$W_{ij}(t) = W_{ij}(0) \cdot e^{-\lambda \Delta t} + \alpha \cdot \ln(1 + \text
 | :--- | :--- | :--- | :--- |
 | **QG-1: Warm TTFT** | **$< 800$ ms** at 60k context | `test_prefix_cache_latency.py` | Reject prompt prefix mutation; lock Zone 1 tokens. |
 | **QG-2: Generation Speed** | **$\ge 30$ tok/s** at 45k context | `test_vram_saturation.py` | Adjust speculative decoding draft model acceptance threshold. |
-| **QG-3: VRAM Ceiling** | **$\le 14.8$ GB** (Peak) | `test_vram_saturation.py` | Evict generation headroom; verify FP8/Q4_0 KV quantization. |
+| **QG-3: VRAM Ceiling** | **$\le 14.8$ GB** (Peak) | `test_vram_saturation.py` | Evict generation headroom; verify FP8/`Q4_0` KV quantization. |
 | **QG-4: Graph Traversal** | **$< 25$ ms** (2-Hop Walk) | `test_concurrent_workers.py` | Reduce frontier beam width; compact KùzuDB staging tables. |
 | **QG-5: Hallucination Rate** | **$< 2.0\%$** on cross-session facts| `eval_hallucination_rate.py` | Increase retrieval activation threshold $\theta_{\text{inject}}$. |
 | **QG-6: Dead-End Suppression**| **$100\%$** avoidance | `eval_retrieval_precision.py` | Escalate penalty weight $\gamma$ from 1.5 to 2.0. |

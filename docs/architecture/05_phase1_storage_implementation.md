@@ -1,7 +1,7 @@
 # Phase 1 Implementation: In-Process Storage Substrate
 
 Status: **implemented** — `src/storage/` implements the substrate described in
-[01_memory_and_graph_topology.md](01_memory_and_graph_topology.md).
+[Memory & Graph Topology](01_memory_and_graph_topology.md).
 
 This document records the delivered modules, their public contracts, the
 measured compliance numbers and the KùzuDB engine constraints that shaped the
@@ -40,9 +40,8 @@ KuzuGraphEngine(db_path="./data/kuzu_reasoning_graph", buffer_pool_gb=32, num_th
   accept mapping rows (`{"id": ..., "name": ...}`) and positional tuples
   (`(id, name, domain, state, penalty_weight)` /
   `(source_id, target_id, weight, decay_lambda[, timestamp])`).
-* Traversal: `traverse_spreading_activation(seed_scores, damping=0.65,
-  max_hops=2, threshold=0.42) -> list[dict]`. Every result carries `id` and
-  `node_id` (the same value), `name`, `state`, `score`, `penalty` and `hops`.
+* Traversal: `traverse_spreading_activation(seed_scores, damping=0.65, max_hops=2, threshold=0.42) -> list[dict]`.
+  Every result carries `id` and `node_id` (the same value), `name`, `state`, `score`, `penalty` and `hops`.
 
 The traversal implements the activation law of the architecture doc:
 
@@ -77,9 +76,8 @@ wal.append_event(event_id, universe_id, turn_index, role, content) -> str  # SHA
 wal.fetch_turns(universe_id, limit=50) -> list[dict]
 ```
 
-Schema: `events (id VARCHAR PRIMARY KEY, universe_id VARCHAR, turn_index
-INTEGER, role VARCHAR, content TEXT, timestamp BIGINT)`. The log is
-append-only; re-using an event id is rejected by the primary key. The graph
+Schema: `events (id VARCHAR PRIMARY KEY, universe_id VARCHAR, turn_index INTEGER, role VARCHAR, content TEXT, timestamp BIGINT)`.
+The log is append-only; re-using an event id is rejected by the primary key. The graph
 layer only stores a `content_hash` plus a `raw_storage_ref` pointer, so the
 lossless transcript is never duplicated into the graph.
 
@@ -166,4 +164,4 @@ the background workers:
 Phase 2 owns the asynchronous extraction workers, the Hebbian decay daemon
 and the multiverse bridging; the Phase 1 substrate only exposes the storage
 contracts those workers will drive. See
-[06_phase2_pipeline_implementation.md](06_phase2_pipeline_implementation.md).
+[Phase 2 Pipeline Implementation](06_phase2_pipeline_implementation.md).

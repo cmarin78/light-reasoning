@@ -2,7 +2,7 @@
 
 Status: **implemented** — `src/multiverse/` implements the multiverse
 described in
-[03_cross_session_multiverse.md](03_cross_session_multiverse.md).
+[Cross-Session Multiverse](03_cross_session_multiverse.md).
 
 ---
 

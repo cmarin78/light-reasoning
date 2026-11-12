@@ -2,10 +2,10 @@
 
 Status: **implemented** — `src/pipeline/` implements the background digestion
 path described in
-[01_memory_and_graph_topology.md](01_memory_and_graph_topology.md) (§5),
-[02_context_engine_and_ux_pipeline.md](02_context_engine_and_ux_pipeline.md) (§5.2)
+[Memory & Graph Topology](01_memory_and_graph_topology.md) (§5),
+[Context Engine & UX Pipeline](02_context_engine_and_ux_pipeline.md) (§5.2)
 and the extraction contract of
-[04_agent_protocol_synap_minimax.md](04_agent_protocol_synap_minimax.md) (§2.2).
+[Agent Protocol: Synap + MiniMax](04_agent_protocol_synap_minimax.md) (§2.2).
 
 ---
 
@@ -50,7 +50,7 @@ extractor.heuristic_extract(turn_text, universe_id) -> dict
 * `parse_and_validate` enforces the `MiniMaxTripleExtractionResponse` schema:
   required keys, concept/decision state enums, `penalty_weight ∈ [0, 2]`,
   relation type enum, relation `weight ∈ [0, 1]`, `outcome_status` enum. It
-  normalises every identifier to snake_case, collapses duplicates and raises
+  normalises every identifier to `snake_case`, collapses duplicates and raises
   `ExtractionValidationError` listing *all* violations at once.
 * `build_extraction_prompt` embeds the verbatim JSON schema, the state
   enums, the penalty semantics and the evicted turns.

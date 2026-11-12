@@ -42,11 +42,11 @@ the interface stays fully functional offline.
   the universe switcher (existing universes plus a create field), the gateway
   status pill and the graph counters. Collapses into an overlay below 860 px.
 * **Conversation threads** — every chat is persisted in `localStorage` under
-  `synap_chat_threads` as `{ id, universe_id, title, messages, created_at,
-  updated_at }` with `messages: [{ role, content, telemetry }]`. The title is
-  derived from the first user message (28 chars). Selecting a thread reloads
-  its full history, including the per-message telemetry and finish notice;
-  the hover delete button asks for confirmation and removes the thread.
+  `synap_chat_threads` as `{ id, universe_id, title, messages, created_at, updated_at }`
+  with `messages: [{ role, content, telemetry }]`. The title is derived from the first
+  user message (28 chars). Selecting a thread reloads its full history, including the
+  per-message telemetry and finish notice; the hover delete button asks for confirmation
+  and removes the thread.
 * **Multi-universe** — the Universes drawer below the chat history is
   collapsible; switching the universe keeps the active conversation and
   re-tags it with the new universe, so a thread can continue under another
@@ -75,11 +75,9 @@ the interface stays fully functional offline.
    OpenAI standard `choices[].delta.tool_calls` array;
 3. the gateway emits the telemetry frame
    `{"type": "tool_call_start", "tool": ..., "arguments": {...}}`;
-4. the tool runs through `default_registry.execute(name, args, universe_id,
-   session)` (the registry records the outcome in KùzuDB: a `Decision` for a
-   success, a `FAILED_DEAD_END` for a failure);
-5. the gateway emits `{"type": "tool_call_result", "tool": ..., "status": ...,
-   "output": ..., "duration_ms": ...}`;
+4. the tool runs through `default_registry.execute(name, args, universe_id, session)`
+   (the registry records the outcome in KùzuDB: a `Decision` for a success, a `FAILED_DEAD_END` for a failure);
+5. the gateway emits `{"type": "tool_call_result", "tool": ..., "status": ..., "output": ..., "duration_ms": ...}`;
 6. the observation is injected into the rolling buffer as a `TOOL` turn and
    the generation resumes so the model can synthesise the final answer from
    the evidence — at most **5** tool rounds per request.

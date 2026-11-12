@@ -39,7 +39,7 @@ gantt
 - **Verification Gates:**
   - 100,000 node creation benchmark executing in $< 2.5$ seconds.
   - 1-hop and 2-hop traversal query latency $< 20$ ms over 500,000 synthetic edges.
-- **Status:** implemented — see [05_phase1_storage_implementation.md](../architecture/05_phase1_storage_implementation.md).
+- **Status:** implemented — see [Phase 1 Storage Implementation](../architecture/05_phase1_storage_implementation.md).
   `tests/benchmark_phase1.py` measures 10,000 concepts + 25,000 edges in 0.64 s and a
   two-hop spreading activation in 8–12 ms.
 
@@ -52,13 +52,13 @@ gantt
 - **Verification Gates:**
   - Evicted turn processing time $< 1,500$ ms per turn.
   - Background extraction causes $0\%$ drop in concurrent LLM streaming generation rate.
-- **Status:** implemented — see [06_phase2_pipeline_implementation.md](../architecture/06_phase2_pipeline_implementation.md).
+- **Status:** implemented — see [Phase 2 Pipeline Implementation](../architecture/06_phase2_pipeline_implementation.md).
   `tests/benchmark_phase2.py` ingests 224 evicted turns with a 134 ms worst-case
   per-turn latency (budget 1,500 ms) and a 0.03 ms worst-case enqueue (budget 1 ms).
 
 ### Phase 3: KV-Cache Tuning & Prefix Cache Validation
 - **Deliverables:**
-  - Collocated `llama-server` runtime script running Qwen 2.5 14B Q4_K_M paired with Qwen 2.5 0.5B Q8_0 speculative draft model.
+  - Collocated `llama-server` runtime script running Qwen 2.5 14B `Q4_K_M` paired with Qwen 2.5 0.5B `Q8_0` speculative draft model.
   - FlashAttention-2 and PagedAttention configuration with `--cache-type-k q4_0` and `--cache-type-v q4_0`.
   - Static 4k-token Zone 1 prefix lock verification suite.
   - 60k dynamic context assembler with deterministic sorting for Zone 2 subgraphs.
@@ -66,7 +66,7 @@ gantt
   - Time to First Token (TTFT) $< 800$ ms on 60k context turns.
   - VRAM ceiling strictly $\le 14.8$ GB during continuous 8k output generation.
   - Speculative decoding acceptance rate $\gamma \ge 0.65$, yielding $>30$ tok/s generation.
-- **Status:** implemented — see [07_phase3_context_engine_implementation.md](../architecture/07_phase3_context_engine_implementation.md).
+- **Status:** implemented — see [Phase 3 Context Engine Implementation](../architecture/07_phase3_context_engine_implementation.md).
   `tests/benchmark_phase3.py` assembles the full working context in 0.60 ms
   (budget 5 ms) with a 645 ms warm TTFT (budget 800 ms) and 38.9 tok/s
   generation. The VRAM ceiling and the speculative acceptance rate require the
@@ -81,7 +81,7 @@ gantt
 - **Verification Gates:**
   - Zero cross-talk or episodic leakage between isolated universes.
   - 100% prevention rate on repeating previously recorded `FAILED_DEAD_END` actions in subsequent universes.
-- **Status:** implemented — see [08_phase4_multiverse_implementation.md](../architecture/08_phase4_multiverse_implementation.md).
+- **Status:** implemented — see [Phase 4 Multiverse Implementation](../architecture/08_phase4_multiverse_implementation.md).
   `tests/benchmark_phase4.py` resolves cross-universe warnings in 11.1 ms over a
   25,000-concept ontology shared by 50 universes (budget 15 ms) with zero
   episodic leakage between universes.
@@ -95,7 +95,7 @@ gantt
 - **Verification Gates:**
   - Fast path (embed → retrieve → spreading activation → warnings → context assembly) $< 50$ ms.
   - The console works offline via the `SimulatedTransport` fallback.
-- **Status:** implemented — see [09_synap_cli_implementation.md](../architecture/09_synap_cli_implementation.md).
+- **Status:** implemented — see [Synap CLI Implementation](../architecture/09_synap_cli_implementation.md).
   `tests/benchmark_cli.py` measures a 14.5 ms worst-case fast path over a
   2,000-concept graph (budget 50 ms).
 
@@ -106,7 +106,7 @@ gantt
 - **Verification Gates:**
   - `GET /` returns HTTP 200 with `text/html`.
   - `pytest tests/` passes 100 %; `mypy --strict src tests` reports no error.
-- **Status:** implemented — see [10_synap_gateway_ui_implementation.md](../architecture/10_synap_gateway_ui_implementation.md).
+- **Status:** implemented — see [Synap Gateway UI Implementation](../architecture/10_synap_gateway_ui_implementation.md).
   `pytest tests/` collects 37 tests, all passing.
 
 ### Retrieval Layer: CPU Cross-Encoder Reranker
@@ -117,7 +117,7 @@ gantt
 - **Verification Gates:**
   - Reranking latency $< 30$ ms for a batch of ten candidates; 0 MB of VRAM.
   - `mypy --strict src tests` reports no error.
-- **Status:** implemented — see [11_cpu_reranker_implementation.md](../architecture/11_cpu_reranker_implementation.md).
+- **Status:** implemented — see [CPU Reranker Implementation](../architecture/11_cpu_reranker_implementation.md).
   The lexical backend scores ten candidates in under a millisecond and the
   fast path stays at 1.5 ms; the ONNX backend activates with the optional
   `synap[rerank]` extra.

@@ -116,7 +116,7 @@ in well under a millisecond, so the < 50 ms fast-path budget is untouched
 * the **fallback** — no ONNX runtime, no model file, deterministic order;
 * the **latency** — ten candidates reranked in < 30 ms (worst case) and
   < 20 ms (average);
-* the **web_search integration** — a stubbed SearXNG pool is reranked, the
+* the **`web_search` integration** — a stubbed SearXNG pool is reranked, the
   result is truncated to `max_results` and carries the scores.
 
 ```bash

@@ -38,7 +38,7 @@ The 60k-token prefrontal window is partitioned into four functional zones:
 
 ## 3. Prefill Acceleration Strategy & Hardware Configurations
 
-To execute 60k context inference inside the 16 GB VRAM envelope of the RTX 4060 Ti, we combine **FlashAttention-2**, **Paged KV Cache**, and **KV-Cache Quantization (FP8 / Q4_0)**.
+To execute 60k context inference inside the 16 GB VRAM envelope of the RTX 4060 Ti, we combine **FlashAttention-2**, **Paged KV Cache**, and **KV-Cache Quantization (FP8 / `Q4_0`)**.
 
 ### 3.1 KV Cache Memory Calculations
 
@@ -46,9 +46,9 @@ For a 14B model (e.g., Qwen 2.5 14B with 48 layers, 40 attention heads, 8 KV hea
 - **FP16 KV Cache (Unquantized):**
   $$\text{Memory} = 2 \times 48 \times 8 \times 128 \times 60,000 \times 2\ \text{bytes} \approx 11.8\ \text{GB}$$
   *Result:* Model weights (9.2 GB) + FP16 KV Cache (11.8 GB) = **21.0 GB** $\rightarrow$ **OOM on 16 GB VRAM.**
-- **Q4_0 / FP8 Quantized KV Cache:**
+- **`Q4_0` / FP8 Quantized KV Cache:**
   $$\text{Memory} = 2 \times 48 \times 8 \times 128 \times 60,000 \times 0.5\ \text{bytes} \approx 2.95\ \text{GB (Q4\_0)} \quad \text{or} \quad \approx 5.9\ \text{GB (FP8)}$$
-  *Result:* Model weights (9.2 GB) + Q4_0 KV Cache (3.0 GB) + Overhead (1.2 GB) = **13.4 GB** $\rightarrow$ **Fits comfortably in 16 GB VRAM.**
+  *Result:* Model weights (9.2 GB) + `Q4_0` KV Cache (3.0 GB) + Overhead (1.2 GB) = **13.4 GB** $\rightarrow$ **Fits comfortably in 16 GB VRAM.**
 
 ### 3.2 Production Server Configuration (`llama.cpp`)
 

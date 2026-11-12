@@ -2,7 +2,7 @@
 
 Status: **implemented** — `src/inference/` implements the deterministic
 working context and the local inference path described in
-[02_context_engine_and_ux_pipeline.md](02_context_engine_and_ux_pipeline.md).
+[Context Engine & UX Pipeline](02_context_engine_and_ux_pipeline.md).
 
 ---
 
@@ -94,7 +94,7 @@ llama-server --model <main.gguf> --ctx-size 65536 --flash-attn
               --draft-p-min 0.75]
 ```
 
-Q4_0 KV cache keeps the 14B model inside the 16 GB VRAM envelope; the
+`Q4_0` KV cache keeps the 14B model inside the 16 GB VRAM envelope; the
 speculative flags are only added when a draft model is configured.
 
 ## 4. `InferenceClient`

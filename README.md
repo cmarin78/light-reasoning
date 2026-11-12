@@ -12,6 +12,7 @@
   [![CLI: Implemented](https://img.shields.io/badge/CLI-Synap%20Interactive%20Console%20Implemented-green.svg)](docs/architecture/09_synap_cli_implementation.md)
   [![Gateway: Implemented](https://img.shields.io/badge/Gateway-Embedded%20Chat%20UI%20Implemented-green.svg)](docs/architecture/10_synap_gateway_ui_implementation.md)
   [![Reranker: Implemented](https://img.shields.io/badge/Reranker-CPU%20Cross-Encoder%20Implemented-green.svg)](docs/architecture/11_cpu_reranker_implementation.md)
+  [![Dual-Memory: Procedural Heuristics](https://img.shields.io/badge/Dual--Memory-Declarative%20%2B%20Procedural-purple.svg)](docs/architecture/12_dual_memory_procedural_architecture.md)
   [![Hardware: Asymmetric Hybrid](https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-orange.svg)](PROJECT_CHARTER.md)
 </div>
 
@@ -120,7 +121,7 @@ Synap is specifically engineered to saturate asymmetric workstation hardware:
 
 | Component | Target Hardware | Allocation & Workload | Latency / Memory Boundaries |
 | :--- | :--- | :--- | :--- |
-| **GPU** | NVIDIA RTX 4060 Ti (16 GB VRAM) | • Main LLM: Qwen 2.5 14B Q4_K_M (~9.2 GB)<br>• Speculative Draft: Qwen 2.5 0.5B Q8_0 (~0.8 GB)<br>• Paged KV Cache: FP8/Q4_0 (~4.5 GB for 60k ctx)<br>• FlashAttention-2 execution | • VRAM Ceiling: **≤ 14.8 GB**<br>• Target TTFT: **< 800 ms**<br>• Inference: **25–40 tok/s** (speculative) |
+| **GPU** | NVIDIA RTX 4060 Ti (16 GB VRAM) | • Main LLM: Qwen 2.5 14B `Q4_K_M` (~9.2 GB)<br>• Speculative Draft: Qwen 2.5 0.5B `Q8_0` (~0.8 GB)<br>• Paged KV Cache: FP8/`Q4_0` (~4.5 GB for 60k ctx)<br>• FlashAttention-2 execution | • VRAM Ceiling: **≤ 14.8 GB**<br>• Target TTFT: **< 800 ms**<br>• Inference: **25–40 tok/s** (speculative) |
 | **CPU** | AMD Ryzen 9 9950X (16C / 32T) | • 8x Background extraction workers (Ray/Tokio pool)<br>• 4x Spreading activation & graph traversal threads<br>• 4x Dense vector embedding workers (ONNX AVX-512)<br>• 2x Memory consolidation & decay workers | • CPU Utilization: Elastic (10% idle, 85% batch peak)<br>• Background Extraction: **< 1500 ms / turn** |
 | **RAM** | 128 GB DDR5-5600 (System RAM) | • KùzuDB memory-mapped buffer pool (~32 GB)<br>• USearch / HNSW dense vector index resident (~16 GB)<br>• In-memory working cache & DuckDB ephemeral buffers (~16 GB)<br>• OS & background headroom (~64 GB) | • Subgraph retrieval: **< 35 ms**<br>• Total resident RAM: **~64 GB** |
 | **Storage** | Embedded In-Process Storage | • KùzuDB: In-process Cypher graph engine (no JVM, no Neo4j)<br>• DuckDB / SQLite WAL: Raw episodic turn telemetry<br>• NVMe PCIe 4.0: Zero network socket latency | • Graph query: Direct C++ memory-mapped read<br>• Disk footprint: Columnar compressed |
@@ -175,5 +176,6 @@ Explore the complete foundational architecture and development guides:
 - [09. Synap CLI & Runtime Orchestrator](docs/architecture/09_synap_cli_implementation.md) - Interactive REPL, session/graph/server commands, offline fallback.
 - [10. Synap Cognitive Gateway UI](docs/architecture/10_synap_gateway_ui_implementation.md) - Embedded ChatGPT-style SPA, OpenAI streaming protocol, universe routing.
 - [11. CPU Cross-Encoder Reranker](docs/architecture/11_cpu_reranker_implementation.md) - ONNX/lexical reranking of the web and associative retrieval channels.
+- [12. Dual-Memory Cognitive Architecture](docs/architecture/12_dual_memory_procedural_architecture.md) - Parallel declarative and procedural memory, KùzuDB task patterns, and Hebbian recipe reinforcement.
 - [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - Phased rollout and KPI metrics.
 - [QA & Stress Testing Framework](docs/testing/01_stress_and_quality_framework.md) - Cognitive NIAH, VRAM saturation, latency benchmarks.
