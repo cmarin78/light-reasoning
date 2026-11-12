@@ -387,7 +387,14 @@ async def _react_stream(
             break
 
         if iteration >= max_iterations:
-            # Safety valve: stop the loop and record the assistant turn.
+            # Safety valve: stop the loop, penalize active heuristics, and record turn.
+            if hasattr(session, "procedural"):
+                for rec in getattr(prepared, "procedural_heuristics", []):
+                    rec_id = rec.get("id")
+                    if rec_id:
+                        session.procedural.record_outcome(
+                            recipe_id=rec_id, success=False, penalty_delta=1.0
+                        )
             session.record_turn("ASSISTANT", assistant_text.strip(), universe_id)
             break
 
@@ -414,6 +421,18 @@ async def _react_stream(
             session.record_turn(
                 "TOOL", format_observation(call.name, result), universe_id
             )
+            # Procedural Memory feedback loop: reinforce or penalize matched recipes
+            if hasattr(session, "procedural"):
+                is_success = result.get("status") == "success"
+                for rec in getattr(prepared, "procedural_heuristics", []):
+                    rec_id = rec.get("id")
+                    if rec_id:
+                        session.procedural.record_outcome(
+                            recipe_id=rec_id,
+                            success=is_success,
+                            reward_delta=0.2 if is_success else 0.0,
+                            penalty_delta=0.5 if not is_success else 0.0,
+                        )
 
         # Rebuild the prompt so the resumed generation sees the observation.
         prepared = session.prepare_turn(user_text, universe_id)

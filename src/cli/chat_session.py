@@ -37,6 +37,7 @@ from pipeline.eviction_monitor import EvictionMonitor
 from retrieval.reranker import CognitiveReranker
 from storage.episodic_log import EpisodicWAL
 from storage.kuzu_graph import KuzuGraphEngine
+from storage.procedural_memory import ProceduralMemoryEngine
 from storage.vector_index import VectorIndex
 
 __all__ = ["ChatSession", "PreparedTurn", "LocalHashEmbedder", "SYSTEM_MANIFEST"]
@@ -189,6 +190,7 @@ class PreparedTurn:
     universe_id: str = ""
     seed_scores: dict[str, float] = field(default_factory=dict)
     activated: list[dict[str, Any]] = field(default_factory=list)
+    procedural_heuristics: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[dict[str, Any]] = field(default_factory=list)
     warning_block: str = ""
     zone_counts: dict[str, int] = field(default_factory=dict)
@@ -231,6 +233,7 @@ class ChatSession:
         self.vector_index = VectorIndex(dimensions=EMBEDDING_DIMENSIONS, capacity=100_000)
         self.wal = EpisodicWAL(wal_path)
         self.multiverse = MultiverseEngine(self.graph, self.vector_index)
+        self.procedural = ProceduralMemoryEngine(self.graph)
         self.eviction = EvictionMonitor(token_limit=31_520)
         self.assembler = ContextAssembler()
         self.pipeline = AsyncExtractionPipeline(self.graph, self.wal, max_workers=4)
@@ -440,11 +443,13 @@ class ChatSession:
             for w in transfer.warnings
             if str(w.get("concept_id", "")) not in active_ids
         ]
+        procedural_heuristics = self.procedural.retrieve_heuristics(user_text)
         prompt = self.assembler.assemble_context(
             SYSTEM_MANIFEST,
             activated + warning_rows,
             buffer_turns,
             user_text,
+            procedural_heuristics=procedural_heuristics,
         )
         zone_counts = self.assembler.validate_budget(prompt, strict=False)
         context_ms = (time.perf_counter() - context_started) * 1000.0
@@ -456,6 +461,7 @@ class ChatSession:
             universe_id=target,
             seed_scores=seed_scores,
             activated=activated,
+            procedural_heuristics=procedural_heuristics,
             warnings=list(transfer.warnings),
             warning_block=transfer.warning_block,
             zone_counts=zone_counts,
@@ -574,6 +580,10 @@ class ChatSession:
             "correlation_edges": self.graph.count_rows("CORRELATES_WITH"),
             "episodic_events": self.graph.count_rows("EpisodicEvent"),
             "decisions": self.graph.count_rows("Decision"),
+            "task_patterns": self.graph.count_rows("TaskPattern"),
+            "procedural_recipes": self.graph.count_rows("Recipe"),
+            "procedural_resolved_edges": self.graph.count_rows("RESOLVED_BY"),
+            "procedural_operates_edges": self.graph.count_rows("OPERATES_ON"),
             "pipeline_pending": self.pipeline.pending_tasks(),
             "pipeline_processed": pipeline_stats["batches_processed"],
             "pipeline_failed": pipeline_stats["batches_failed"],

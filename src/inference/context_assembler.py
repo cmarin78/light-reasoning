@@ -173,6 +173,7 @@ class ContextAssembler:
         self,
         activated_subgraph: Sequence[Mapping[str, Any]],
         budget_tokens: int,
+        procedural_heuristics: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[str, int, int]:
         """Render Zone 2; returns ``(text, tokens, omitted_rows)``.
 
@@ -189,15 +190,17 @@ class ContextAssembler:
             if str(row.get("state", "")) == DEAD_END_STATE
         ]
 
-        text = self._render_subgraph_text(rows, dead_ends)
+        text = self._render_subgraph_text(rows, dead_ends, procedural_heuristics)
         tokens = self.count_tokens(text)
         omitted = 0
         if budget_tokens > 0 and tokens > budget_tokens and rows:
-            overhead = self.count_tokens(self._render_subgraph_text([], dead_ends))
+            overhead = self.count_tokens(
+                self._render_subgraph_text([], dead_ends, procedural_heuristics)
+            )
             per_row = max(1.0, (tokens - overhead) / len(rows))
             keep = max(0, int((budget_tokens - overhead) // per_row))
             kept = rows[:keep]
-            text = self._render_subgraph_text(kept, dead_ends)
+            text = self._render_subgraph_text(kept, dead_ends, procedural_heuristics)
             tokens = self.count_tokens(text)
             omitted = len(rows) - len(kept)
         return text, tokens, omitted
@@ -206,8 +209,35 @@ class ContextAssembler:
         self,
         rows: Sequence[Mapping[str, Any]],
         dead_ends: Sequence[Mapping[str, Any]],
+        procedural_heuristics: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
         lines: list[str] = [ZONE_MARKERS[2], ""]
+        if procedural_heuristics:
+            lines.append("### 🛠️ PROCEDURAL RECIPES (LEARNED STRATEGIES & HEURISTICS)")
+            active_rec = [
+                r
+                for r in procedural_heuristics
+                if str(r.get("state", "")) != DEAD_END_STATE
+                and float(r.get("reward_weight", 1.0)) >= float(r.get("penalty_weight", 0.0))
+            ]
+            dead_rec = [
+                r
+                for r in procedural_heuristics
+                if str(r.get("state", "")) == DEAD_END_STATE
+                or float(r.get("penalty_weight", 0.0)) > float(r.get("reward_weight", 1.0))
+            ]
+            for rec in active_rec:
+                name = str(rec.get("name", rec.get("id", "")))
+                guide = str(rec.get("guidelines", "")).strip()
+                reward = float(rec.get("reward_weight", 1.0))
+                lines.append(f"- [VERIFIED RECIPE] **{name}** (score {reward:.2f}): {guide}")
+            for rec in dead_rec:
+                name = str(rec.get("name", rec.get("id", "")))
+                guide = str(rec.get("guidelines", "")).strip()
+                penalty = float(rec.get("penalty_weight", 1.0))
+                lines.append(f"- [⚠️ PROCEDURAL DEAD-END] **{name}** (penalty {penalty:.2f}): {guide}")
+            lines.append("")
+
         if dead_ends:
             lines.append(DEAD_END_HEADING)
             for row in dead_ends:
@@ -326,6 +356,7 @@ class ContextAssembler:
         activated_subgraph: list[dict[str, Any]],
         episodic_turns: list[dict[str, Any]],
         user_prompt: str,
+        procedural_heuristics: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
         """Render the complete four-zone working context.
 
@@ -345,7 +376,7 @@ class ContextAssembler:
             max(0, input_budget - prefix_tokens - reserve),
         )
         subgraph_text, subgraph_tokens, _omitted = self.render_subgraph(
-            activated_subgraph, subgraph_budget
+            activated_subgraph, subgraph_budget, procedural_heuristics
         )
 
         buffer_budget = min(

@@ -49,8 +49,22 @@ FRONTIER_MIN_ACTIVATION: Final[float] = 0.1
 #: Base activation score assigned to freshly created concepts.
 BASE_ACTIVATION_SCORE: Final[float] = 0.5
 
-NODE_TABLES: Final[tuple[str, ...]] = ("Universe", "Concept", "EpisodicEvent", "Decision")
-REL_TABLES: Final[tuple[str, ...]] = ("CONTAINS", "ACTIVATES", "CORRELATES_WITH", "RESULTED_IN")
+NODE_TABLES: Final[tuple[str, ...]] = (
+    "Universe",
+    "Concept",
+    "EpisodicEvent",
+    "Decision",
+    "TaskPattern",
+    "Recipe",
+)
+REL_TABLES: Final[tuple[str, ...]] = (
+    "CONTAINS",
+    "ACTIVATES",
+    "CORRELATES_WITH",
+    "RESULTED_IN",
+    "RESOLVED_BY",
+    "OPERATES_ON",
+)
 
 #: Internal scratch tables used by the bulk write paths. They are created once
 #: and reused: KùzuDB's DDL takes a catalog lock, so creating and dropping a
@@ -156,6 +170,46 @@ SCHEMA_DDL: Final[tuple[str, ...]] = (
         FROM Decision TO Decision,
         impact_score DOUBLE,
         resolved_at INT64
+    )
+    """,
+    """
+    CREATE NODE TABLE IF NOT EXISTS TaskPattern (
+        id STRING,
+        name STRING,
+        signature STRING,
+        domain STRING,
+        created_at INT64,
+        success_count INT32,
+        failure_count INT32,
+        PRIMARY KEY (id)
+    )
+    """,
+    """
+    CREATE NODE TABLE IF NOT EXISTS Recipe (
+        id STRING,
+        name STRING,
+        tool_sequence STRING,
+        guidelines STRING,
+        state STRING,
+        reward_weight DOUBLE,
+        penalty_weight DOUBLE,
+        last_used INT64,
+        execution_count INT32,
+        PRIMARY KEY (id)
+    )
+    """,
+    """
+    CREATE REL TABLE IF NOT EXISTS RESOLVED_BY (
+        FROM TaskPattern TO Recipe,
+        weight DOUBLE,
+        last_reinforced INT64,
+        success_rate DOUBLE
+    )
+    """,
+    """
+    CREATE REL TABLE IF NOT EXISTS OPERATES_ON (
+        FROM Recipe TO Concept,
+        relevance DOUBLE
     )
     """,
 )
@@ -527,6 +581,96 @@ class KuzuGraphEngine:
             },
         )
 
+    def upsert_task_pattern(
+        self,
+        pattern_id: str,
+        name: str,
+        signature: str,
+        domain: str = "general",
+        success_count: int = 0,
+        failure_count: int = 0,
+    ) -> None:
+        """Create or update a procedural task pattern node."""
+        self._execute(
+            """
+            MERGE (p:TaskPattern {id: $pattern_id})
+            ON CREATE SET
+                p.name = $name,
+                p.signature = $signature,
+                p.domain = $domain,
+                p.created_at = $timestamp,
+                p.success_count = $success_count,
+                p.failure_count = $failure_count
+            ON MATCH SET
+                p.name = $name,
+                p.signature = $signature,
+                p.domain = $domain,
+                p.success_count = $success_count,
+                p.failure_count = $failure_count
+            """,
+            {
+                "pattern_id": pattern_id,
+                "name": name,
+                "signature": signature,
+                "domain": domain,
+                "success_count": int(success_count),
+                "failure_count": int(failure_count),
+                "timestamp": self._now_ms(),
+            },
+        )
+
+    def upsert_recipe(
+        self,
+        recipe_id: str,
+        name: str,
+        tool_sequence: list[str] | str,
+        guidelines: str,
+        state: str = STATE_VALIDATED,
+        reward_weight: float = 1.0,
+        penalty_weight: float = 0.0,
+        execution_count: int = 0,
+    ) -> None:
+        """Create or update an operational recipe/heuristic node."""
+        seq_str = (
+            json.dumps(tool_sequence)
+            if isinstance(tool_sequence, list)
+            else str(tool_sequence)
+        )
+        self._execute(
+            """
+            MERGE (r:Recipe {id: $recipe_id})
+            ON CREATE SET
+                r.name = $name,
+                r.tool_sequence = $tool_sequence,
+                r.guidelines = $guidelines,
+                r.state = $state,
+                r.reward_weight = $reward_weight,
+                r.penalty_weight = $penalty_weight,
+                r.last_used = $timestamp,
+                r.execution_count = $execution_count
+            ON MATCH SET
+                r.name = $name,
+                r.tool_sequence = $tool_sequence,
+                r.guidelines = $guidelines,
+                r.state = $state,
+                r.reward_weight = $reward_weight,
+                r.penalty_weight = $penalty_weight,
+                r.last_used = $timestamp,
+                r.execution_count = $execution_count
+            """,
+            {
+                "recipe_id": recipe_id,
+                "name": name,
+                "tool_sequence": seq_str,
+                "guidelines": guidelines,
+                "state": state,
+                "reward_weight": float(reward_weight),
+                "penalty_weight": float(penalty_weight),
+                "execution_count": int(execution_count),
+                "timestamp": self._now_ms(),
+            },
+        )
+
     # ------------------------------------------------------------------
     # Edge upserts
     # ------------------------------------------------------------------
@@ -646,6 +790,57 @@ class KuzuGraphEngine:
                 "target_id": target_id,
                 "impact_score": float(impact_score),
                 "outcome_status": outcome_status,
+            },
+        )
+
+    def link_resolved_by(
+        self,
+        pattern_id: str,
+        recipe_id: str,
+        weight: float = 1.0,
+        success_rate: float = 1.0,
+    ) -> None:
+        """Link a task pattern to an implementing recipe."""
+        self._execute(
+            """
+            MATCH (p:TaskPattern {id: $pattern_id}), (r:Recipe {id: $recipe_id})
+            MERGE (p)-[rel:RESOLVED_BY]->(r)
+            ON CREATE SET
+                rel.weight = $weight,
+                rel.last_reinforced = $timestamp,
+                rel.success_rate = $success_rate
+            ON MATCH SET
+                rel.weight = $weight,
+                rel.last_reinforced = $timestamp,
+                rel.success_rate = $success_rate
+            """,
+            {
+                "pattern_id": pattern_id,
+                "recipe_id": recipe_id,
+                "weight": float(weight),
+                "success_rate": float(success_rate),
+                "timestamp": self._now_ms(),
+            },
+        )
+
+    def link_operates_on(
+        self,
+        recipe_id: str,
+        concept_id: str,
+        relevance: float = 1.0,
+    ) -> None:
+        """Link a procedural recipe to a declarative concept it acts upon."""
+        self._execute(
+            """
+            MATCH (r:Recipe {id: $recipe_id}), (c:Concept {id: $concept_id})
+            MERGE (r)-[rel:OPERATES_ON]->(c)
+            ON CREATE SET rel.relevance = $relevance
+            ON MATCH SET rel.relevance = $relevance
+            """,
+            {
+                "recipe_id": recipe_id,
+                "concept_id": concept_id,
+                "relevance": float(relevance),
             },
         )
 
@@ -1529,6 +1724,165 @@ class KuzuGraphEngine:
             "penalty_weight": float(row[4]),
             "activation_score": float(row[5]),
         }
+
+    def get_task_pattern(self, pattern_id: str) -> dict[str, Any] | None:
+        """Return a single TaskPattern node, or None when absent."""
+        rows = self._fetch(
+            """
+            MATCH (p:TaskPattern {id: $id})
+            RETURN p.id, p.name, p.signature, p.domain, p.created_at,
+                   coalesce(p.success_count, 0), coalesce(p.failure_count, 0)
+            """,
+            {"id": pattern_id},
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        return {
+            "id": str(row[0]),
+            "name": str(row[1]),
+            "signature": str(row[2]),
+            "domain": str(row[3]),
+            "created_at": int(row[4]),
+            "success_count": int(row[5]),
+            "failure_count": int(row[6]),
+        }
+
+    def get_recipe(self, recipe_id: str) -> dict[str, Any] | None:
+        """Return a single Recipe node, or None when absent."""
+        rows = self._fetch(
+            """
+            MATCH (r:Recipe {id: $id})
+            RETURN r.id, r.name, r.tool_sequence, r.guidelines, r.state,
+                   coalesce(r.reward_weight, 1.0), coalesce(r.penalty_weight, 0.0),
+                   coalesce(r.last_used, 0), coalesce(r.execution_count, 0)
+            """,
+            {"id": recipe_id},
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        tools: list[str] = []
+        try:
+            tools = json.loads(str(row[2]))
+        except Exception:
+            tools = [str(row[2])] if str(row[2]) else []
+        return {
+            "id": str(row[0]),
+            "name": str(row[1]),
+            "tool_sequence": tools,
+            "guidelines": str(row[3]),
+            "state": str(row[4]),
+            "reward_weight": float(row[5]),
+            "penalty_weight": float(row[6]),
+            "last_used": int(row[7]),
+            "execution_count": int(row[8]),
+        }
+
+    def get_recipes_for_pattern(self, pattern_id: str) -> list[dict[str, Any]]:
+        """Fetch all recipes linked to a task pattern ordered by net weight."""
+        rows = self._fetch(
+            """
+            MATCH (p:TaskPattern {id: $pattern_id})-[rel:RESOLVED_BY]->(r:Recipe)
+            RETURN r.id, r.name, r.tool_sequence, r.guidelines, r.state,
+                   coalesce(r.reward_weight, 1.0), coalesce(r.penalty_weight, 0.0),
+                   coalesce(rel.weight, 1.0)
+            ORDER BY (coalesce(r.reward_weight, 1.0) - coalesce(r.penalty_weight, 0.0)) DESC
+            """,
+            {"pattern_id": pattern_id},
+        )
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            tools: list[str] = []
+            try:
+                tools = json.loads(str(row[2]))
+            except Exception:
+                tools = [str(row[2])] if str(row[2]) else []
+            results.append({
+                "id": str(row[0]),
+                "name": str(row[1]),
+                "tool_sequence": tools,
+                "guidelines": str(row[3]),
+                "state": str(row[4]),
+                "reward_weight": float(row[5]),
+                "penalty_weight": float(row[6]),
+                "rel_weight": float(row[7]),
+            })
+        return results
+
+    def get_all_procedural_recipes(self) -> list[dict[str, Any]]:
+        """Return all recipes across the procedural memory graph."""
+        rows = self._fetch(
+            """
+            MATCH (r:Recipe)
+            RETURN r.id, r.name, r.tool_sequence, r.guidelines, r.state,
+                   coalesce(r.reward_weight, 1.0), coalesce(r.penalty_weight, 0.0),
+                   coalesce(r.execution_count, 0)
+            ORDER BY (coalesce(r.reward_weight, 1.0) - coalesce(r.penalty_weight, 0.0)) DESC
+            """
+        )
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            tools: list[str] = []
+            try:
+                tools = json.loads(str(row[2]))
+            except Exception:
+                tools = [str(row[2])] if str(row[2]) else []
+            results.append({
+                "id": str(row[0]),
+                "name": str(row[1]),
+                "tool_sequence": tools,
+                "guidelines": str(row[3]),
+                "state": str(row[4]),
+                "reward_weight": float(row[5]),
+                "penalty_weight": float(row[6]),
+                "execution_count": int(row[7]),
+            })
+        return results
+
+    def reinforce_recipe(
+        self,
+        recipe_id: str,
+        success: bool,
+        reward_delta: float = 0.2,
+        penalty_delta: float = 0.5,
+    ) -> None:
+        """Reinforce or penalize a recipe based on outcome."""
+        rec = self.get_recipe(recipe_id)
+        if not rec:
+            return
+        reward = rec["reward_weight"]
+        penalty = rec["penalty_weight"]
+        count = rec["execution_count"] + 1
+        state = rec["state"]
+
+        if success:
+            reward += reward_delta
+            if state == STATE_FAILED_DEAD_END and reward > penalty * 1.5:
+                state = STATE_VALIDATED
+        else:
+            penalty += penalty_delta
+            if penalty >= 2.0 and penalty > reward * 1.5:
+                state = STATE_FAILED_DEAD_END
+
+        self._execute(
+            """
+            MATCH (r:Recipe {id: $recipe_id})
+            SET r.reward_weight = $reward,
+                r.penalty_weight = $penalty,
+                r.execution_count = $count,
+                r.state = $state,
+                r.last_used = $timestamp
+            """,
+            {
+                "recipe_id": recipe_id,
+                "reward": float(reward),
+                "penalty": float(penalty),
+                "count": int(count),
+                "state": state,
+                "timestamp": self._now_ms(),
+            },
+        )
 
     def fetch_ids(
         self,
