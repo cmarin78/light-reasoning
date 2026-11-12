@@ -204,6 +204,79 @@ def test_stream_parser_holds_back_the_markup() -> None:
     check(parser.calls[0].name == "web_search", "the collected call must be parsed")
 
 
+def test_parses_bare_tool_calls() -> None:
+    """Bare tool call syntax emitted by fine-tuned models must be recognized."""
+    raw1 = 'web_search{"query":"propiedades fisicas y quimicas del hidrogeno para estudio"}'
+    calls1 = parse_tool_calls(raw1)
+    check(len(calls1) == 1, f"expected 1 call, got {len(calls1)}")
+    check(calls1[0].name == "web_search", f"expected web_search, got {calls1[0].name}")
+    check(
+        calls1[0].arguments == {"query": "propiedades fisicas y quimicas del hidrogeno para estudio"},
+        "arguments must match query",
+    )
+    check(strip_tool_calls(raw1) == "", "bare tool call must be stripped cleanly")
+
+    raw2 = 'web_search({"query":"teoria de la relatividad explicada"})'
+    calls2 = parse_tool_calls(raw2)
+    check(len(calls2) == 1, f"expected 1 call, got {len(calls2)}")
+    check(calls2[0].name == "web_search", f"expected web_search, got {calls2[0].name}")
+    check(
+        calls2[0].arguments == {"query": "teoria de la relatividad explicada"},
+        "arguments must match query",
+    )
+    check(strip_tool_calls(raw2) == "", "bare tool call with parens must be stripped")
+
+    raw_mixed = 'Voy a investigar.\nweb_search{"query":"relatividad"}\nEso es todo.'
+    check(len(parse_tool_calls(raw_mixed)) == 1, "must extract call from multi-line text")
+    check(
+        strip_tool_calls(raw_mixed) == "Voy a investigar.\n\nEso es todo.",
+        "must strip bare tool call leaving surround text",
+    )
+
+
+def test_stream_parser_holds_back_bare_tool_call() -> None:
+    """A streamed bare tool call must not leak chunk-by-chunk to the user."""
+    parser = ToolCallStreamParser(known_tools=["web_search", "ocr"])
+    chunks = [
+        "web",
+        "_search",
+        '{"query":',
+        '"propiedades del hidrogeno"}',
+    ]
+    emitted = ""
+    for chunk in chunks:
+        emitted += parser.feed(chunk)
+    emitted += parser.flush()
+
+    check(emitted == "", f"no bare tool markup should be emitted to user, got {emitted!r}")
+    check(len(parser.calls) == 1, f"expected 1 parsed call, got {len(parser.calls)}")
+    check(parser.calls[0].name == "web_search", "call name must be web_search")
+    check(
+        parser.calls[0].arguments == {"query": "propiedades del hidrogeno"},
+        "call arguments must match",
+    )
+
+
+def test_stream_parser_forwards_normal_text_with_tool_words() -> None:
+    """Normal conversational text mentioning tool-like words must stream through."""
+    parser = ToolCallStreamParser(known_tools=["web_search", "ocr"])
+    chunks = [
+        "web",
+        " development is ",
+        "fascinating and rewarding.",
+    ]
+    emitted = ""
+    for chunk in chunks:
+        emitted += parser.feed(chunk)
+    emitted += parser.flush()
+
+    check(
+        emitted == "web development is fascinating and rewarding.",
+        f"normal text must be preserved, got {emitted!r}",
+    )
+    check(len(parser.calls) == 0, "no tool calls should be created for normal text")
+
+
 # ----------------------------------------------------------------------
 # The loop
 # ----------------------------------------------------------------------
@@ -253,6 +326,51 @@ def test_react_loop_executes_the_tool_and_feeds_back() -> None:
         len(session.client.prompts) == 2,
         "the generation must resume after the tool call",
     )
+
+
+def test_react_loop_executes_bare_tool_call_and_feeds_back() -> None:
+    """A bare tool call without <tool_call> tags must execute and feed back."""
+    executed: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_search(**kwargs: Any) -> dict[str, Any]:
+        executed.append(("web_search", dict(kwargs)))
+        return {"status": "success", "results": [{"title": "Hydrogen Properties"}], "total_found": 1}
+
+    default_registry.register("web_search", fake_search, {"type": "function"})
+    try:
+        session = FakeSession(
+            scripts=[
+                'web_search{"query":"propiedades fisicas y quimicas del hidrogeno"}',
+                "El hidrógeno es el elemento químico más ligero de la tabla periódica.",
+            ]
+        )
+        session.client.scripts = session.scripts
+        frames = asyncio.run(_collect_frames(session))
+    finally:
+        original = default_registry.get_tool("web_search")
+        assert original is not None
+        default_registry.register("web_search", original[0], original[1])
+
+    check(len(executed) == 1, f"bare tool call must run once, ran {len(executed)} times")
+    check(
+        executed[0][1] == {"query": "propiedades fisicas y quimicas del hidrogeno"},
+        "arguments must reach the tool",
+    )
+
+    starts = [f for f in frames if f.get("type") == "tool_call_start"]
+    results = [f for f in frames if f.get("type") == "tool_call_result"]
+    check(len(starts) == 1, "start event must be emitted for bare tool call")
+    check(starts[0]["tool"] == "web_search", "start event must name web_search")
+    check(len(results) == 1, "result event must be emitted for bare tool call")
+
+    # Content deltas should ONLY contain the final answer, not the raw tool call!
+    text_deltas = "".join(
+        f["choices"][0]["delta"].get("content", "")
+        for f in frames
+        if "choices" in f and f["choices"]
+    )
+    check("web_search" not in text_deltas, f"raw tool call leaked in deltas: {text_deltas!r}")
+    check("hidrógeno" in text_deltas, "final answer must be present in deltas")
 
 
 def test_react_loop_respects_the_iteration_limit() -> None:

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Mapping, Sequence
 
 __all__ = [
+    "DEFAULT_KNOWN_TOOLS",
     "ToolCall",
     "ToolCallStreamParser",
     "MAX_TOOL_ITERATIONS",
@@ -37,6 +38,14 @@ __all__ = [
 
 #: Maximum number of tool iterations in a single ReAct loop.
 MAX_TOOL_ITERATIONS: Final[int] = 5
+
+#: Default tool names recognized for bare tool calls when no registry is supplied.
+DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = (
+    "web_search",
+    "host_cli",
+    "docker_sandbox",
+    "ocr",
+)
 
 #: Opening marker of the inline tool-call dialect.
 TOOL_CALL_MARKER: Final[str] = "<tool_call>"
@@ -107,15 +116,32 @@ def extract_balanced_json(s: str) -> tuple[str | None, int]:
     return None, 0
 
 
-def parse_tool_call_block(block: str) -> ToolCall | None:
-    """Parse the JSON body of a single ``<tool_call>`` block."""
+def parse_tool_call_block(
+    block: str,
+    default_name: str | None = None,
+) -> ToolCall | None:
+    """Parse the JSON body or shorthand syntax of a tool invocation."""
     text = block.strip()
     if not text:
         return None
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            text = "\n".join(lines[1:-1]).strip()
+
     payload: Any = None
+    inferred_name: str | None = default_name
+
     try:
         payload = json.loads(text)
     except json.JSONDecodeError:
+        brace_idx = text.find("{")
+        if brace_idx > 0:
+            prefix = text[:brace_idx].strip()
+            prefix_clean = re.sub(r"[\s(:=]+$", "", prefix).strip()
+            if re.match(r"^[a-zA-Z0-9_-]+$", prefix_clean):
+                inferred_name = prefix_clean
+
         extracted, _ = extract_balanced_json(text)
         if extracted:
             try:
@@ -124,27 +150,87 @@ def parse_tool_call_block(block: str) -> ToolCall | None:
                 return None
         else:
             return None
+
     if not isinstance(payload, Mapping):
         return None
+
     name = str(payload.get("name") or payload.get("tool") or "").strip()
+    if not name and isinstance(payload.get("function"), Mapping):
+        name = str(payload["function"].get("name") or "").strip()
+    if not name and inferred_name:
+        name = inferred_name.strip()
+
     if not name:
         return None
-    arguments = _loads_arguments(
-        payload.get("arguments", payload.get("parameters", payload.get("args")))
-    )
+
+    if "arguments" in payload or "parameters" in payload or "args" in payload:
+        raw_args = payload.get("arguments", payload.get("parameters", payload.get("args")))
+        arguments = _loads_arguments(raw_args)
+    elif isinstance(payload.get("function"), Mapping) and "arguments" in payload["function"]:
+        arguments = _loads_arguments(payload["function"]["arguments"])
+    elif inferred_name and name == inferred_name:
+        arguments = _loads_arguments(payload)
+    else:
+        arguments = {}
+
     return ToolCall(name=name, arguments=arguments, raw=text)
 
 
-def parse_tool_calls(text: str) -> list[ToolCall]:
+def _scan_bare_tool_calls(
+    text: str,
+    tools: tuple[str, ...],
+) -> list[ToolCall]:
+    """Extract bare tool calls like `web_search{"query": "..."}` or `web_search({...})`."""
+    calls: list[ToolCall] = []
+    if not text or not tools:
+        return calls
+    pattern = re.compile(
+        rf"(?:^|(?<=[\s\n]))(?P<name>{'|'.join(re.escape(t) for t in tools)})\s*(?:\(\s*)?\{{"
+    )
+    pos = 0
+    while pos < len(text):
+        m = pattern.search(text, pos)
+        if not m:
+            break
+        tool_name = m.group("name")
+        start_idx = m.start()
+        brace_pos = text.find("{", start_idx)
+        if brace_pos < 0:
+            pos = m.end()
+            continue
+        json_str, json_end = extract_balanced_json(text[brace_pos:])
+        if json_str is not None:
+            end_idx = brace_pos + json_end
+            if end_idx < len(text) and text[end_idx] == ")":
+                end_idx += 1
+            raw_block = text[start_idx:end_idx]
+            call = parse_tool_call_block(raw_block, default_name=tool_name)
+            if call is not None:
+                calls.append(call)
+            pos = end_idx
+        else:
+            pos = m.end()
+    return calls
+
+
+def parse_tool_calls(
+    text: str,
+    known_tools: Sequence[str] | None = None,
+) -> list[ToolCall]:
     """Return every inline tool call contained in ``text``."""
     calls: list[ToolCall] = []
     if not text:
         return calls
+    tools = tuple(known_tools) if known_tools is not None else DEFAULT_KNOWN_TOOLS
     remainder = text
     while True:
         start = remainder.find(TOOL_CALL_MARKER)
         if start < 0:
             break
+        head = remainder[:start]
+        if head.strip():
+            calls.extend(_scan_bare_tool_calls(head, tools))
+
         remainder = remainder[start + len(TOOL_CALL_MARKER) :]
         end = remainder.find(TOOL_CALL_END)
         if end >= 0:
@@ -157,7 +243,8 @@ def parse_tool_calls(text: str) -> list[ToolCall]:
         # Tolerant extraction: balanced JSON without standard closing tag
         json_str, json_end = extract_balanced_json(remainder)
         if json_str is not None:
-            call = parse_tool_call_block(json_str)
+            prefix = remainder[: remainder.find("{")].strip()
+            call = parse_tool_call_block(prefix + json_str)
             if call is not None:
                 calls.append(call)
             after = remainder[json_end:].lstrip()
@@ -167,6 +254,10 @@ def parse_tool_calls(text: str) -> list[ToolCall]:
             remainder = after
             continue
         break
+
+    if remainder.strip():
+        calls.extend(_scan_bare_tool_calls(remainder, tools))
+
     return calls
 
 
@@ -206,16 +297,41 @@ def parse_openai_tool_calls(payload: Mapping[str, Any]) -> list[ToolCall]:
     return calls
 
 
-def strip_tool_calls(text: str) -> str:
-    """Remove the inline tool-call blocks from a model answer."""
-    if not text or TOOL_CALL_MARKER not in text:
-        return text
+def strip_tool_calls(
+    text: str,
+    known_tools: Sequence[str] | None = None,
+) -> str:
+    """Remove both inline <tool_call> tags and bare tool-call blocks from text."""
+    if not text:
+        return ""
+    tools = tuple(known_tools) if known_tools is not None else DEFAULT_KNOWN_TOOLS
     cleaned = re.sub(
         re.escape(TOOL_CALL_MARKER) + r".*?" + re.escape(TOOL_CALL_END),
         "",
         text,
         flags=re.DOTALL,
     )
+    cleaned = re.sub(r"</?tool_call>", "", cleaned)
+
+    pattern = re.compile(
+        rf"(?:^|(?<=[\s\n]))({'|'.join(re.escape(t) for t in tools)})\s*(?:\(\s*)?\{{"
+    )
+    while True:
+        m = pattern.search(cleaned)
+        if not m:
+            break
+        start_idx = m.start()
+        brace_pos = cleaned.find("{", start_idx)
+        if brace_pos < 0:
+            break
+        json_str, json_end = extract_balanced_json(cleaned[brace_pos:])
+        if json_str is not None:
+            end_idx = brace_pos + json_end
+            if end_idx < len(cleaned) and cleaned[end_idx] == ")":
+                end_idx += 1
+            cleaned = cleaned[:start_idx] + cleaned[end_idx:]
+        else:
+            break
     return cleaned.strip()
 
 
@@ -290,14 +406,21 @@ def tool_event_result(
 class ToolCallStreamParser:
     """Incrementally extracts inline tool calls from a token stream.
 
-    The parser forwards only the *safe* text: everything after a
-    ``<tool_call>`` marker is held back until the block is complete, so the
-    raw tool markup never reaches the chat view.
+    The parser forwards only the *safe* text: everything that looks like an
+    in-flight tool call (either <tool_call> markup or bare tool names like
+    web_search{...}) is held back until the block is complete, so the raw
+    tool syntax never reaches the chat view.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, known_tools: Sequence[str] | None = None) -> None:
         self._buffer = ""
         self.calls: list[ToolCall] = []
+        self._known_tools: tuple[str, ...] = (
+            tuple(known_tools) if known_tools is not None else DEFAULT_KNOWN_TOOLS
+        )
+        self._tool_pattern = re.compile(
+            rf"(?:^|(?<=[\s\n]))(?P<name>{'|'.join(re.escape(t) for t in self._known_tools)})\s*(?:\(\s*)?\{{"
+        )
 
     def feed(self, chunk: str) -> str:
         """Consume a streamed chunk and return the text safe to forward."""
@@ -309,12 +432,12 @@ class ToolCallStreamParser:
     def flush(self) -> str:
         """Finish the stream and return any remaining safe text."""
         remainder = self._drain(final=True)
-        # A truncated block at the end of the stream is reported as text.
         remainder += self._buffer
         self._buffer = ""
         return remainder
 
     def _drain(self, final: bool) -> str:
+        # 1. Standard <tool_call> marker
         index = self._buffer.find(TOOL_CALL_MARKER)
         if index >= 0:
             head = self._buffer[:index]
@@ -328,7 +451,6 @@ class ToolCallStreamParser:
                 return head + self._drain(final)
 
             if final:
-                # Tolerant extraction when generation is complete without standard closing tag
                 json_str, _ = extract_balanced_json(rest)
                 if json_str is not None:
                     call = parse_tool_call_block(json_str)
@@ -339,19 +461,71 @@ class ToolCallStreamParser:
 
             self._buffer = TOOL_CALL_MARKER + rest
             return head
+
+        # 2. Bare tool call (e.g. web_search{"query": ...})
+        m = self._tool_pattern.search(self._buffer)
+        if m:
+            head = self._buffer[: m.start()]
+            tool_start = m.start()
+            tool_name = m.group("name")
+            brace_pos = self._buffer.find("{", tool_start)
+            json_str, json_end = extract_balanced_json(self._buffer[brace_pos:])
+            if json_str is not None:
+                end_pos = brace_pos + json_end
+                if end_pos < len(self._buffer) and self._buffer[end_pos] == ")":
+                    end_pos += 1
+                raw_block = self._buffer[tool_start:end_pos]
+                call = parse_tool_call_block(raw_block, default_name=tool_name)
+                if call is not None:
+                    self.calls.append(call)
+                self._buffer = self._buffer[end_pos:]
+                return head + self._drain(final)
+
+            if final:
+                json_str_tol, json_end_tol = extract_balanced_json(self._buffer[brace_pos:])
+                if json_str_tol is not None:
+                    call = parse_tool_call_block(
+                        self._buffer[tool_start : brace_pos + json_end_tol],
+                        default_name=tool_name,
+                    )
+                    if call is not None:
+                        self.calls.append(call)
+                    self._buffer = self._buffer[brace_pos + json_end_tol :]
+                    return head + self._drain(final)
+                out = self._buffer
+                self._buffer = ""
+                return out
+
+            self._buffer = self._buffer[tool_start:]
+            return head
+
         if final:
             out = self._buffer
             self._buffer = ""
             return out
+
+        # 3. Check in-flight candidate prefixes at the buffer tail
         keep = 0
         for prefix in _MARKER_PREFIXES:
             if self._buffer.endswith(prefix):
                 keep = len(prefix)
                 break
+
+        if not keep:
+            for t in self._known_tools:
+                candidates = [t[:i] for i in range(1, len(t) + 1)]
+                candidates.extend([t + "(", t + " (", t + "{", t + " {", t + ":", t + ": "])
+                for cand in candidates:
+                    if self._buffer.endswith(cand):
+                        pos = len(self._buffer) - len(cand)
+                        if pos == 0 or self._buffer[pos - 1].isspace():
+                            keep = max(keep, len(cand))
+
         if keep:
             out = self._buffer[:-keep]
             self._buffer = self._buffer[-keep:]
             return out
+
         out = self._buffer
         self._buffer = ""
         return out

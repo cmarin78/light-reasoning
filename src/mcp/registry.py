@@ -37,6 +37,11 @@ class MCPRegistry:
         self.register("docker_sandbox", docker_sandbox, DOCKER_SANDBOX_SCHEMA)
         self.register("ocr", ocr, OCR_SCHEMA)
 
+    @property
+    def tool_names(self) -> list[str]:
+        """Return the names of all currently registered tools."""
+        return list(self._tools.keys())
+
     def register(
         self,
         name: str,

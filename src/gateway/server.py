@@ -333,7 +333,7 @@ async def _react_stream(
     # assistant turns and the tool observations.
     session.record_turn("USER", user_text, universe_id)
     for iteration in range(max_iterations + 1):
-        parser = ToolCallStreamParser()
+        parser = ToolCallStreamParser(known_tools=default_registry.tool_names)
         session.client.last_tool_calls.clear()
         assistant_text = ""
         # On the safety round (iteration == max_iterations), tools are omitted
@@ -391,7 +391,11 @@ async def _react_stream(
             session.record_turn("ASSISTANT", assistant_text.strip(), universe_id)
             break
 
-        session.record_turn("ASSISTANT", strip_tool_calls(assistant_text), universe_id)
+        session.record_turn(
+            "ASSISTANT",
+            strip_tool_calls(assistant_text, known_tools=default_registry.tool_names),
+            universe_id,
+        )
         for call in calls:
             yield _tool_frame(
                 completion_id, created_time, model_name, tool_event_start(call)

@@ -214,7 +214,9 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
         "\n[AVAILABLE TOOLS]\n"
         + "\n".join(lines)
         + "\nWhen you need to call a tool, you MUST emit immediately:\n"
-        '<tool_call>{"name": "<tool>", "arguments": {...}}</tool_call>\n'
+        '<tool_call>{"name": "<tool_name>", "arguments": <json_object>}</tool_call>\n'
+        "CRITICAL: Always wrap tool calls inside <tool_call>...</tool_call> tags. "
+        "Do NOT emit raw tool names like web_search{...}. "
         "Do not describe or talk about calling the tool. Directly emit the <tool_call> block.\n"
     )
     system_marker = "<|im_start|>system\n"
