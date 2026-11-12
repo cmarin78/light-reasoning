@@ -122,13 +122,14 @@ gantt
   fast path stays at 1.5 ms; the ONNX backend activates with the optional
   `synap[rerank]` extra.
 
-### Future Horizon: Multimodal Sensory Subsystems (Voice, Audition & Vision)
-- **Concept:** Endow Synap with real-time bidirectional perceptual channels operating asynchronously alongside the text cognitive loop.
+### Future Horizon: Multimodal Sensory Subsystems & Biometric Personalization
+- **Concept:** Endow Synap with real-time bidirectional perceptual channels and persistent biometric identity recognition, allowing direct spoken dialogue, facial recognition, and continuous personalization from shared interaction history.
 - **Subsystems:**
   - **Audition (STT & Audio Streaming):** Low-latency local transcription (e.g. Whisper.cpp / Moonshine ONNX on CPU) feeding episodic user turns directly into the gateway.
   - **Voice (TTS Synthesizer):** Expressive local neural text-to-speech (e.g. Piper / Kokoro ONNX) streaming audio tokens concurrent with text generation.
-  - **Vision (VLM & Image Grounding):** Multimodal visual feature extraction (e.g. MiniCPM-V / Qwen2-VL quantized projector) mapped into declarative graph concepts without polluting the invariant Zone 1 KV cache.
-- **Design Constraint:** Audio and vision preprocessing offloaded strictly to CPU / AVX-512 and peripheral threads, preserving the dedicated 14.8 GB GPU VRAM envelope for 14B LLM inference.
+  - **Vision & Facial Recognition (Identity Grounding):** Lightweight edge biometric feature extraction (e.g. InsightFace / MobileFaceNet ONNX on CPU) mapping detected faces into persistent `User` nodes in KùzuDB.
+  - **Continuous Personalization (Dialogue Learning):** Dialogue turns and extracted concepts/decisions linked directly to the identified `User` entity, applying Hebbian reinforcement to adapt to user preferences and idioms over time.
+- **Design Constraint:** Biometric, audio, and visual preprocessing offloaded strictly to CPU / AVX-512 and peripheral threads, injecting concise declarative identity into Zone 2 while preserving the dedicated 14.8 GB GPU VRAM envelope and 100% of the Zone 1 KV cache prefix.
 - **Status:** planned (future roadmap).
 
 ---
