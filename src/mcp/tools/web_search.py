@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import concurrent.futures
+import http.client
 import json
 import logging
+import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,18 +36,101 @@ MAX_POOL_SIZE: Final[int] = 15
 #: The cross-encoder is loaded once and shared by every call.
 _RERANKER: Final[CognitiveReranker] = CognitiveReranker()
 
+#: Cache of recently verified URLs so stream-time link sanitization is instant.
+_VERIFIED_URL_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _create_ipv4_connection(
+    address: tuple[str, int],
+    timeout: float | None = None,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """Connect using IPv4 (AF_INET) to avoid broken IPv6 routes (Errno 113)."""
+    host, port = address
+    last_err: Exception | None = None
+    for res in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+        af, socktype, proto, _, sa = res
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if timeout is not None:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except Exception as err:
+            last_err = err
+            if sock is not None:
+                sock.close()
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"IPv4 resolution produced no addresses for {host}:{port}")
+
+
+class _IPv4HTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        self.sock = _create_ipv4_connection((self.host, self.port), self.timeout)
+
+
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        sock = _create_ipv4_connection((self.host, self.port), self.timeout)
+        ctx = ssl.create_default_context()
+        self.sock = ctx.wrap_socket(sock, server_hostname=self.host)
+
+
+class _IPv4HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_IPv4HTTPConnection, req)
+
+
+class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(
+            _IPv4HTTPSConnection, req, context=ssl.create_default_context()
+        )
+
+
+_IPV4_OPENER: Final[urllib.request.OpenerDirector] = urllib.request.build_opener(
+    _IPv4HTTPHandler(), _IPv4HTTPSHandler()
+)
+_STDLIB_URLOPEN: Final[Any] = urllib.request.urlopen
+
+
+def _open_url_with_ipv4_fallback(
+    req: urllib.request.Request, timeout: float
+) -> Any:
+    """Open URL with standard urlopen, falling back to IPv4 on Errno 113 / unreachable."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except Exception as exc:
+        if urllib.request.urlopen is _STDLIB_URLOPEN and (
+            "113" in str(exc)
+            or "No route to host" in str(exc)
+            or "Network is unreachable" in str(exc)
+        ):
+            return _IPV4_OPENER.open(req, timeout=timeout)
+        raise
+
 
 def verify_source_url(
     url: str,
     timeout: float = DEFAULT_VERIFY_TIMEOUT_SEC,
+    use_cache: bool = False,
 ) -> dict[str, Any]:
     """Verify whether a single source URL is live, reachable, and not broken.
 
-    Performs a lightweight GET request with standard browser headers and a
-    byte range to verify connectivity without downloading full payloads.
-    Resolves redirects to the canonical live URL.
+    Performs a lightweight GET request with standard browser headers, reading
+    only the first 512 bytes to verify connectivity without downloading full
+    payloads, and falls back to IPv4 when the host has unrouted IPv6.
     """
     clean_url = url.strip()
+    if use_cache and clean_url in _VERIFIED_URL_CACHE:
+        return dict(_VERIFIED_URL_CACHE[clean_url])
+
     parsed = urllib.parse.urlparse(clean_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return {
@@ -58,11 +144,46 @@ def verify_source_url(
         "User-Agent": BROWSER_USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "es,en;q=0.9",
-        "Range": "bytes=0-1024",
     }
+
+    # For YouTube watch/short links in live mode, oEmbed accurately rejects non-existent videos
+    host_lower = parsed.netloc.lower()
+    if urllib.request.urlopen is _STDLIB_URLOPEN and (
+        ("youtube.com" in host_lower and parsed.path == "/watch")
+        or "youtu.be" in host_lower
+    ):
+        oembed_url = (
+            "https://www.youtube.com/oembed?format=json&url="
+            + urllib.parse.quote(clean_url, safe="")
+        )
+        oembed_req = urllib.request.Request(oembed_url, headers=headers)
+        try:
+            with _open_url_with_ipv4_fallback(oembed_req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                alive = 200 <= status < 400
+                res = {
+                    "url": clean_url,
+                    "alive": alive,
+                    "status_code": int(status),
+                    "reason": "ok" if alive else f"HTTP {status}",
+                }
+                _VERIFIED_URL_CACHE[clean_url] = res
+                return dict(res)
+        except urllib.error.HTTPError as exc:
+            res = {
+                "url": clean_url,
+                "alive": False,
+                "status_code": exc.code,
+                "reason": f"HTTP {exc.code}",
+            }
+            _VERIFIED_URL_CACHE[clean_url] = res
+            return dict(res)
+        except Exception:
+            pass
+
     req = urllib.request.Request(clean_url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with _open_url_with_ipv4_fallback(req, timeout=timeout) as response:
             status = getattr(response, "status", 200)
             final_url = response.geturl() if hasattr(response, "geturl") else clean_url
             try:
@@ -70,26 +191,32 @@ def verify_source_url(
             except Exception:
                 pass
             alive = 200 <= status < 400
-            return {
+            res = {
                 "url": str(final_url),
                 "alive": alive,
                 "status_code": int(status),
                 "reason": "ok" if alive else f"HTTP {status}",
             }
+            _VERIFIED_URL_CACHE[clean_url] = res
+            _VERIFIED_URL_CACHE[str(final_url)] = res
+            return dict(res)
     except urllib.error.HTTPError as exc:
-        return {
+        res = {
             "url": clean_url,
             "alive": False,
             "status_code": exc.code,
             "reason": f"HTTP {exc.code}",
         }
+        _VERIFIED_URL_CACHE[clean_url] = res
+        return dict(res)
     except Exception as exc:
-        return {
+        res = {
             "url": clean_url,
             "alive": False,
             "status_code": None,
             "reason": str(exc),
         }
+        return dict(res)
 
 
 def verify_sources_pool(

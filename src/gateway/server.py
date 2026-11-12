@@ -396,7 +396,10 @@ async def _react_stream(
     # assistant turns and the tool observations.
     session.record_turn("USER", user_text, universe_id)
     for iteration in range(max_iterations + 1):
-        parser = ToolCallStreamParser(known_tools=default_registry.tool_names)
+        parser = ToolCallStreamParser(
+            known_tools=default_registry.tool_names,
+            verify_links=not bool(getattr(session, "offline_simulation", False)),
+        )
         session.client.last_tool_calls.clear()
         assistant_text = ""
         # On the safety round (iteration == max_iterations), tools are omitted

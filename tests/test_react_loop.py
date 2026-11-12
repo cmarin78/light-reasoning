@@ -312,6 +312,7 @@ def test_react_loop_executes_the_tool_and_feeds_back() -> None:
         executed.append(("web_search", dict(kwargs)))
         return {"status": "success", "results": [{"title": "KùzuDB"}], "total_found": 1}
 
+    original = default_registry.get_tool("web_search")
     default_registry.register("web_search", fake_tool, {"type": "function"})
     try:
         session = FakeSession(
@@ -325,9 +326,8 @@ def test_react_loop_executes_the_tool_and_feeds_back() -> None:
         session.client.scripts = session.scripts
         frames = asyncio.run(_collect_frames(session))
     finally:
-        original = default_registry.get_tool("web_search")
-        assert original is not None
-        default_registry.register("web_search", original[0], original[1])
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
 
     check(len(executed) == 1, f"the tool must run once, ran {len(executed)} times")
     check(executed[0][1] == {"query": "kuzu"}, "the arguments must reach the tool")
@@ -360,6 +360,7 @@ def test_react_loop_executes_bare_tool_call_and_feeds_back() -> None:
         executed.append(("web_search", dict(kwargs)))
         return {"status": "success", "results": [{"title": "Hydrogen Properties"}], "total_found": 1}
 
+    original = default_registry.get_tool("web_search")
     default_registry.register("web_search", fake_search, {"type": "function"})
     try:
         session = FakeSession(
@@ -371,9 +372,8 @@ def test_react_loop_executes_bare_tool_call_and_feeds_back() -> None:
         session.client.scripts = session.scripts
         frames = asyncio.run(_collect_frames(session))
     finally:
-        original = default_registry.get_tool("web_search")
-        assert original is not None
-        default_registry.register("web_search", original[0], original[1])
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
 
     check(len(executed) == 1, f"bare tool call must run once, ran {len(executed)} times")
     check(
@@ -405,6 +405,7 @@ def test_react_loop_respects_the_iteration_limit() -> None:
         executions.append("call")
         return {"status": "success", "output": "again"}
 
+    original = default_registry.get_tool("web_search")
     default_registry.register("web_search", looping_tool, {"type": "function"})
     try:
         session = FakeSession(
@@ -417,9 +418,8 @@ def test_react_loop_respects_the_iteration_limit() -> None:
         session.client.scripts = session.scripts
         asyncio.run(_collect_frames(session))
     finally:
-        original = default_registry.get_tool("web_search")
-        assert original is not None
-        default_registry.register("web_search", original[0], original[1])
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
 
     check(
         len(executions) == MAX_TOOL_ITERATIONS,
@@ -497,7 +497,12 @@ def test_endpoint_streams_the_tool_events() -> None:
     def fake_tool(**kwargs: Any) -> dict[str, Any]:
         return {"status": "success", "output": {"echo": kwargs.get("query", "")}}
 
-    default_registry.register("web_search", fake_tool, {"type": "function"})
+    original = default_registry.get_tool("web_search")
+    default_registry.register(
+        "web_search",
+        fake_tool,
+        {"type": "function", "function": {"name": "web_search", "description": "mock", "parameters": {"type": "object"}}},
+    )
     try:
         app = create_app(
             db_path="./data/kuzu_reasoning_graph",
@@ -540,9 +545,8 @@ def test_endpoint_streams_the_tool_events() -> None:
         # httpx is optional: fall back to the raw ASGI harness.
         frames = []
     finally:
-        original = default_registry.get_tool("web_search")
-        assert original is not None
-        default_registry.register("web_search", original[0], original[1])
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
 
     if frames:
         types = [frame.get("type") for frame in frames]
@@ -555,6 +559,43 @@ def test_endpoint_streams_the_tool_events() -> None:
         )
         check("Final answer." in answer, "the final answer must be streamed")
         check("tool_call" not in answer, "the raw tool markup must not be streamed")
+
+
+def test_stream_parser_strips_dead_markdown_links() -> None:
+    """When verify_links=True, live markdown links are kept and dead 404 links are stripped."""
+    from mcp.tools.web_search import _VERIFIED_URL_CACHE
+
+    _VERIFIED_URL_CACHE["https://headscale.net/"] = {
+        "url": "https://headscale.net/",
+        "alive": True,
+        "status_code": 200,
+        "reason": "ok",
+    }
+    _VERIFIED_URL_CACHE["https://github.com/headscale/headscale"] = {
+        "url": "https://github.com/headscale/headscale",
+        "alive": False,
+        "status_code": 404,
+        "reason": "HTTP 404",
+    }
+    parser = ToolCallStreamParser(verify_links=True)
+    chunks = [
+        "Ver [Sitio oficial](https://head",
+        "scale.net/) y [Repo roto](https://github.com/head",
+        "scale/headscale).",
+    ]
+    emitted = "".join(parser.feed(c) for c in chunks) + parser.flush()
+    check(
+        "[Sitio oficial](https://headscale.net/)" in emitted,
+        "live link must be preserved",
+    )
+    check(
+        "https://github.com/headscale/headscale" not in emitted,
+        "dead 404 link URL must be stripped",
+    )
+    check(
+        "Repo roto" in emitted,
+        "anchor text of dead link must be preserved",
+    )
 
 
 def main() -> int:

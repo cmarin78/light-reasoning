@@ -31,6 +31,7 @@ __all__ = [
     "parse_openai_tool_calls",
     "parse_tool_call_block",
     "strip_tool_calls",
+    "sanitize_markdown_links",
     "format_observation",
     "tool_event_start",
     "tool_event_result",
@@ -425,6 +426,32 @@ def tool_event_result(
     }
 
 
+_MD_LINK_RE: Final[re.Pattern[str]] = re.compile(
+    r"\[(?P<label>[^\[\]\n]+)\]\((?P<url>https?://[^\s\)\n]+)\)"
+)
+_INCOMPLETE_MD_LINK_RE: Final[re.Pattern[str]] = re.compile(
+    r"\[[^\[\]\n]{1,160}\]\([^\)\n]{0,240}$"
+)
+
+
+def sanitize_markdown_links(text: str) -> str:
+    """Verify markdown links `[label](https://...)` and strip dead (404/unreachable) URLs."""
+    if "](" not in text or "http" not in text:
+        return text
+    from mcp.tools.web_search import verify_source_url
+
+    def _replace(match: re.Match[str]) -> str:
+        label = match.group("label")
+        url = match.group("url")
+        check = verify_source_url(url, timeout=2.0, use_cache=True)
+        if check.get("alive"):
+            canonical = str(check.get("url") or url)
+            return f"[{label}]({canonical})"
+        return label
+
+    return _MD_LINK_RE.sub(_replace, text)
+
+
 class ToolCallStreamParser:
     """Incrementally extracts inline tool calls from a token stream.
 
@@ -434,27 +461,37 @@ class ToolCallStreamParser:
     tool syntax never reaches the chat view.
     """
 
-    def __init__(self, known_tools: Sequence[str] | None = None) -> None:
+    def __init__(
+        self,
+        known_tools: Sequence[str] | None = None,
+        verify_links: bool = False,
+    ) -> None:
         self._buffer = ""
         self.calls: list[ToolCall] = []
         self._known_tools: tuple[str, ...] = (
             tuple(known_tools) if known_tools is not None else DEFAULT_KNOWN_TOOLS
         )
         self._tool_pattern = _build_bare_tool_pattern(self._known_tools)
+        self._verify_links = verify_links
 
     def feed(self, chunk: str) -> str:
         """Consume a streamed chunk and return the text safe to forward."""
         if not chunk:
             return ""
         self._buffer += chunk
-        return self._drain(final=False)
+        out = self._drain(final=False)
+        return sanitize_markdown_links(out) if (self._verify_links and out) else out
 
     def flush(self) -> str:
         """Finish the stream and return any remaining safe text."""
         remainder = self._drain(final=True)
         remainder += self._buffer
         self._buffer = ""
-        return remainder
+        return (
+            sanitize_markdown_links(remainder)
+            if (self._verify_links and remainder)
+            else remainder
+        )
 
     def _drain(self, final: bool) -> str:
         # 1. Standard <tool_call> marker
@@ -571,6 +608,16 @@ class ToolCallStreamParser:
                     if pos == 0 or self._buffer[pos - 1].isspace():
                         keep = max(keep, len(cand))
                         break
+
+        if not keep and self._verify_links:
+            m_link = _INCOMPLETE_MD_LINK_RE.search(self._buffer)
+            if m_link:
+                keep = len(self._buffer) - m_link.start()
+            elif "[" in self._buffer:
+                last_bracket = self._buffer.rfind("[")
+                tail_slice = self._buffer[last_bracket:]
+                if "\n" not in tail_slice and "]" not in tail_slice and len(tail_slice) <= 120:
+                    keep = len(tail_slice)
 
         if keep:
             out = self._buffer[:-keep]

@@ -50,7 +50,8 @@ SYSTEM_MANIFEST: Final[str] = (
     "Zone 1 immutable prefix | Zone 2 activated subgraph | Zone 3 rolling buffer | Zone 4 prompt\n"
     "Extraction contract: MiniMaxTripleExtractionResponse\n"
     "Dead ends are first-class citizens: never re-attempt a FAILED_DEAD_END path.\n"
-    "Evidence hierarchy: execution > static analysis > user input > generation."
+    "Evidence hierarchy: execution > static analysis > user input > generation.\n"
+    "Link integrity: NEVER fabricate or guess URLs from memory; only cite URLs verified by web_search or verify_source."
 )
 
 #: Dimensionality of the concept embeddings.
