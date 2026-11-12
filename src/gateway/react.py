@@ -78,15 +78,52 @@ def _loads_arguments(value: Any) -> dict[str, Any]:
     return {}
 
 
+def extract_balanced_json(s: str) -> tuple[str | None, int]:
+    """Extract the first balanced JSON object {...} starting from s."""
+    start = s.find("{")
+    if start < 0:
+        return None, 0
+    depth = 0
+    in_string = False
+    escape = False
+    for i in range(start, len(s)):
+        c = s[i]
+        if escape:
+            escape = False
+            continue
+        if c == "\\":
+            escape = True
+            continue
+        if c == '"':
+            in_string = not in_string
+            continue
+        if not in_string:
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return s[start : i + 1], i + 1
+    return None, 0
+
+
 def parse_tool_call_block(block: str) -> ToolCall | None:
     """Parse the JSON body of a single ``<tool_call>`` block."""
     text = block.strip()
     if not text:
         return None
+    payload: Any = None
     try:
         payload = json.loads(text)
     except json.JSONDecodeError:
-        return None
+        extracted, _ = extract_balanced_json(text)
+        if extracted:
+            try:
+                payload = json.loads(extracted)
+            except json.JSONDecodeError:
+                return None
+        else:
+            return None
     if not isinstance(payload, Mapping):
         return None
     name = str(payload.get("name") or payload.get("tool") or "").strip()
@@ -110,12 +147,26 @@ def parse_tool_calls(text: str) -> list[ToolCall]:
             break
         remainder = remainder[start + len(TOOL_CALL_MARKER) :]
         end = remainder.find(TOOL_CALL_END)
-        if end < 0:
-            break
-        call = parse_tool_call_block(remainder[:end])
-        if call is not None:
-            calls.append(call)
-        remainder = remainder[end + len(TOOL_CALL_END) :]
+        if end >= 0:
+            call = parse_tool_call_block(remainder[:end])
+            if call is not None:
+                calls.append(call)
+            remainder = remainder[end + len(TOOL_CALL_END) :]
+            continue
+
+        # Tolerant extraction: balanced JSON without standard closing tag
+        json_str, json_end = extract_balanced_json(remainder)
+        if json_str is not None:
+            call = parse_tool_call_block(json_str)
+            if call is not None:
+                calls.append(call)
+            after = remainder[json_end:].lstrip()
+            for tag in (TOOL_CALL_END, TOOL_CALL_MARKER, "</toolcall>"):
+                if after.startswith(tag):
+                    after = after[len(tag) :].lstrip()
+            remainder = after
+            continue
+        break
     return calls
 
 
@@ -269,17 +320,25 @@ class ToolCallStreamParser:
             head = self._buffer[:index]
             rest = self._buffer[index + len(TOOL_CALL_MARKER) :]
             end = rest.find(TOOL_CALL_END)
-            if end < 0:
-                if final:
-                    self._buffer = ""
-                    return head
-                self._buffer = TOOL_CALL_MARKER + rest
+            if end >= 0:
+                call = parse_tool_call_block(rest[:end])
+                if call is not None:
+                    self.calls.append(call)
+                self._buffer = rest[end + len(TOOL_CALL_END) :]
+                return head + self._drain(final)
+
+            if final:
+                # Tolerant extraction when generation is complete without standard closing tag
+                json_str, _ = extract_balanced_json(rest)
+                if json_str is not None:
+                    call = parse_tool_call_block(json_str)
+                    if call is not None:
+                        self.calls.append(call)
+                self._buffer = ""
                 return head
-            call = parse_tool_call_block(rest[:end])
-            if call is not None:
-                self.calls.append(call)
-            self._buffer = rest[end + len(TOOL_CALL_END) :]
-            return head + self._drain(final)
+
+            self._buffer = TOOL_CALL_MARKER + rest
+            return head
         if final:
             out = self._buffer
             self._buffer = ""

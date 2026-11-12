@@ -213,8 +213,9 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
     block = (
         "\n[AVAILABLE TOOLS]\n"
         + "\n".join(lines)
-        + "\nTo call a tool emit exactly: "
+        + "\nWhen you need to call a tool, you MUST emit immediately:\n"
         '<tool_call>{"name": "<tool>", "arguments": {...}}</tool_call>\n'
+        "Do not describe or talk about calling the tool. Directly emit the <tool_call> block.\n"
     )
     system_marker = "<|im_start|>system\n"
     if system_marker in prompt:
