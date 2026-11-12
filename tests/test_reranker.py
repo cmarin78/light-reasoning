@@ -186,7 +186,9 @@ def test_web_search_integration() -> None:
     captured: dict[str, Any] = {}
 
     def fake_urlopen(request: Any, timeout: float = 0.0) -> _Response:
-        captured["url"] = request.full_url
+        url_val = getattr(request, "full_url", str(request))
+        if "q=" in url_val or "search" in url_val:
+            captured["url"] = url_val
         return _Response(json.dumps(payload).encode("utf-8"))
 
     with patch("urllib.request.urlopen", fake_urlopen):

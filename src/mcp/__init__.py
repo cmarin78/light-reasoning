@@ -4,12 +4,14 @@ from .registry import MCPRegistry, default_registry
 from .tools.docker_sandbox import docker_sandbox
 from .tools.host_cli import host_cli
 from .tools.ocr import ocr
-from .tools.web_search import web_search
+from .tools.web_search import verify_source, verify_source_url, web_search
 
 __all__ = [
     "MCPRegistry",
     "default_registry",
     "web_search",
+    "verify_source",
+    "verify_source_url",
     "host_cli",
     "docker_sandbox",
     "ocr",

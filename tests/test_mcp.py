@@ -25,9 +25,18 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from gateway.server import create_app  # noqa: E402
-from mcp import default_registry, docker_sandbox, host_cli, ocr, web_search  # noqa: E402
+from mcp import (  # noqa: E402
+    default_registry,
+    docker_sandbox,
+    host_cli,
+    ocr,
+    verify_source,
+    verify_source_url,
+    web_search,
+)
 from mcp.registry import MCPRegistry  # noqa: E402
 from mcp.tools.record_dead_end import record_dead_end  # noqa: E402
+from mcp.tools.web_search import verify_sources_pool  # noqa: E402
 
 
 # =========================================================================
@@ -57,6 +66,137 @@ def test_web_search_unreachable_endpoint() -> None:
         assert res["status"] == "error"
         assert "Search failed" in res["error"]
         assert res["results"] == []
+
+
+def test_verify_source_url_validation() -> None:
+    """verify_source_url handles scheme checks, valid HTTP status, and redirects."""
+    # Invalid scheme or missing host
+    bad_scheme = verify_source_url("ftp://example.com")
+    assert not bad_scheme["alive"]
+    assert bad_scheme["reason"] == "invalid_url_scheme_or_host"
+
+    empty_url = verify_source_url("")
+    assert not empty_url["alive"]
+
+    # Mocked valid 200 response
+    mock_resp = MagicMock()
+    mock_resp.status = 200
+    mock_resp.geturl.return_value = "https://example.com/canonical"
+    mock_resp.read.return_value = b"<html>ok</html>"
+    mock_resp.__enter__.return_value = mock_resp
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        res = verify_source_url("http://example.com/redirect")
+        assert res["alive"] is True
+        assert res["status_code"] == 200
+        assert res["url"] == "https://example.com/canonical"
+
+
+def test_verify_source_url_broken_and_http_errors() -> None:
+    """verify_source_url correctly catches 404, 500, and connection timeouts."""
+    import urllib.error
+
+    # 404 Not Found
+    http_404 = urllib.error.HTTPError(
+        url="http://example.com/missing",
+        code=404,
+        msg="Not Found",
+        hdrs=MagicMock(),
+        fp=None,
+    )
+    with patch("urllib.request.urlopen", side_effect=http_404):
+        res = verify_source_url("http://example.com/missing")
+        assert res["alive"] is False
+        assert res["status_code"] == 404
+        assert "HTTP 404" in res["reason"]
+
+    # Network timeout / DNS failure
+    with patch("urllib.request.urlopen", side_effect=TimeoutError("Request timed out")):
+        res_timeout = verify_source_url("http://dead-domain-1234.com")
+        assert res_timeout["alive"] is False
+        assert "timed out" in res_timeout["reason"]
+
+
+def test_verify_sources_pool_filters_broken() -> None:
+    """verify_sources_pool separates live URLs from broken/unreachable ones."""
+    pool = [
+        {"title": "Good Source", "url": "https://example.com/good", "snippet": "Useful"},
+        {"title": "Dead Source", "url": "https://example.com/broken", "snippet": "Old"},
+    ]
+
+    def mock_verify(url: str, timeout: float = 2.5) -> dict[str, Any]:
+        if "good" in url:
+            return {"url": url, "alive": True, "status_code": 200, "reason": "ok"}
+        return {"url": url, "alive": False, "status_code": 404, "reason": "HTTP 404"}
+
+    with patch("mcp.tools.web_search.verify_source_url", side_effect=mock_verify):
+        verified, broken = verify_sources_pool(pool)
+        assert len(verified) == 1
+        assert verified[0]["title"] == "Good Source"
+        assert verified[0]["verified"] is True
+        assert verified[0]["status_code"] == 200
+
+        assert len(broken) == 1
+        assert broken[0]["title"] == "Dead Source"
+        assert broken[0]["verified"] is False
+        assert "HTTP 404" in broken[0]["error"]
+
+
+def test_web_search_filters_broken_sources_end_to_end() -> None:
+    """web_search discards broken URLs from SearXNG pool and only returns verified ones."""
+    searxng_payload = {
+        "results": [
+            {
+                "title": "Broken Article",
+                "url": "https://site.org/dead-link-404",
+                "content": "This link is dead",
+                "engine": "google",
+            },
+            {
+                "title": "Healthy Documentation",
+                "url": "https://site.org/docs",
+                "content": "Official reliable documentation",
+                "engine": "google",
+            },
+        ]
+    }
+
+    mock_searxng_resp = MagicMock()
+    mock_searxng_resp.read.return_value = json.dumps(searxng_payload).encode("utf-8")
+    mock_searxng_resp.__enter__.return_value = mock_searxng_resp
+
+    def mock_verify_url(url: str, timeout: float = 2.5) -> dict[str, Any]:
+        if "dead-link" in url:
+            return {"url": url, "alive": False, "status_code": 404, "reason": "HTTP 404"}
+        return {"url": url, "alive": True, "status_code": 200, "reason": "ok"}
+
+    with patch("urllib.request.urlopen", return_value=mock_searxng_resp):
+        with patch("mcp.tools.web_search.verify_source_url", side_effect=mock_verify_url):
+            result = web_search("query test", max_results=5, verify_sources=True)
+            assert result["status"] == "success"
+            assert result["total_found"] == 1
+            assert result["verified_sources"] == 1
+            assert result["filtered_unverified"] == 1
+            assert len(result["results"]) == 1
+            assert result["results"][0]["url"] == "https://site.org/docs"
+            assert result["results"][0]["verified"] is True
+
+
+def test_verify_source_mcp_tool_execution() -> None:
+    """verify_source tool is registered in MCPRegistry and returns status."""
+    res_valid = default_registry.execute(
+        "verify_source", {"url": "https://example.com"}
+    )
+    assert "url" in res_valid
+    assert "alive" in res_valid
+    assert "status" in res_valid
+
+    # Invalid scheme
+    res_bad = default_registry.execute(
+        "verify_source", {"url": "invalid://not-a-web-url"}
+    )
+    assert res_bad["status"] == "error"
+    assert res_bad["alive"] is False
 
 
 # =========================================================================

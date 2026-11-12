@@ -12,7 +12,12 @@ from .tools.docker_sandbox import DOCKER_SANDBOX_SCHEMA, docker_sandbox
 from .tools.host_cli import HOST_CLI_SCHEMA, host_cli
 from .tools.ocr import OCR_SCHEMA, ocr
 from .tools.record_dead_end import RECORD_DEAD_END_SCHEMA, record_dead_end
-from .tools.web_search import WEB_SEARCH_SCHEMA, web_search
+from .tools.web_search import (
+    VERIFY_SOURCE_SCHEMA,
+    WEB_SEARCH_SCHEMA,
+    verify_source,
+    web_search,
+)
 
 logger = logging.getLogger("synap.mcp.registry")
 
@@ -34,6 +39,7 @@ class MCPRegistry:
 
     def _register_builtins(self) -> None:
         self.register("web_search", web_search, WEB_SEARCH_SCHEMA)
+        self.register("verify_source", verify_source, VERIFY_SOURCE_SCHEMA)
         self.register("host_cli", host_cli, HOST_CLI_SCHEMA)
         self.register("docker_sandbox", docker_sandbox, DOCKER_SANDBOX_SCHEMA)
         self.register("ocr", ocr, OCR_SCHEMA)

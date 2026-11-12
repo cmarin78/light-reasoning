@@ -42,6 +42,7 @@ MAX_TOOL_ITERATIONS: Final[int] = 5
 #: Default tool names recognized for bare tool calls when no registry is supplied.
 DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = (
     "web_search",
+    "verify_source",
     "host_cli",
     "docker_sandbox",
     "ocr",
