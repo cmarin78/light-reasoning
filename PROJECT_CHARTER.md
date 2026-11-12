@@ -60,7 +60,7 @@ graph LR
 
     subgraph SoftwareMapping ["System Software Stack"]
         direction TB
-        LLMRuntime["llama.cpp / vLLM Instance<br>• Main Model: Qwen 2.5 14B Q4_K_M (9.2 GB)<br>• Draft Model: Qwen 2.5 0.5B Q8_0 (0.8 GB)<br>• Paged KV Cache: FP8/Q4_0 (4.5 GB)"]
+        LLMRuntime["llama.cpp Master/Worker Cluster<br>• Master: Qwen 2.5 14B Q4_K_M (RTX 4060 Ti, 9.2 GB)<br>• Worker: Qwen 2.5 3B Q8_0 (Ryzen 9950X, 0 MB VRAM)<br>• Paged KV Cache: Q8_0 / FlashAttention-2"]
         AsyncPool["Multi-Threaded Worker Pool<br>• 8x Causal Graph Extraction (Tokio/Ray)<br>• 4x Spreading Activation Engine<br>• 4x ONNX / AVX-512 Vector Embedders"]
         StorageEngine["Embedded Storage Engines<br>• KùzuDB (Graph Buffer Pool: 32 GB)<br>• USearch / HNSW Index (16 GB)<br>• DuckDB Ephemeral WAL (16 GB)"]
         PersistLayer["Persistent State Files<br>• Kùzu Columnar Files<br>• Parquet & DuckDB WAL"]

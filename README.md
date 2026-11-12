@@ -115,6 +115,24 @@ Standard industry approaches attempt to expand LLM context windows to 1M+ tokens
 
 ---
 
+## Live Platform Deployment & Model Topology
+
+Synap runs on an asymmetric multi-model topology saturating both GPU and CPU:
+
+| Service / Node | Endpoint | Model / Engine | Hardware Execution | Role & Responsibility |
+| :--- | :--- | :--- | :--- | :--- |
+| **Master Reasoning Engine** | `http://127.0.0.1:8081` | `Qwen 2.5 14B Instruct (Q4_K_M)` | NVIDIA RTX 4060 Ti 16GB (FlashAttention-2, `Q8_0` KV cache, 32k context) | Deliberate reasoning, ReAct tool execution, code generation, and conversational synthesis |
+| **Worker Extraction Engine** | `http://127.0.0.1:8082` | `Qwen 2.5 3B Instruct (Q8_0)` | AMD Ryzen 9 9950X (8 threads, AVX-512, 16k context, 0 MB VRAM) | Asynchronous triple extraction, background schema validation, and knowledge distillation |
+| **Cognitive Gateway & UI** | `http://127.0.0.1:8000` | FastAPI + Embedded Tokyo Night SPA | In-process Python 3.12 / AsyncIO | 4-zone deterministic context assembler, session routing, tool stream interception |
+| **Web Intelligence** | `http://127.0.0.1:8088` | SearXNG (Docker sandbox) | Local network container | Private, zero-latency real-time web search and source retrieval |
+| **Dual-Memory Substrate** | Local NVMe (`./data/`) | KùzuDB (v0.8+) + DuckDB (v1.1+) | 128 GB DDR5 memory-mapped | Parallel Declarative (Concepts/WAL) and Procedural (TaskPatterns/Recipes) memory |
+
+### Client Integrations
+* **Embedded Web UI (`http://127.0.0.1:8000`):** Single-page chat interface featuring inline message editing, response retry/regeneration, one-click clipboard copy, and real-time cognitive telemetry pills.
+* **Oh My Pi (`omp`):** CLI developer agent integrated via dedicated profile `~/.omp/profiles/synap/` with client auto-compaction disabled (`compaction.enabled = false`) and expanded 131k virtual window to let Synap govern prefix caching and infinite context retention.
+
+---
+
 ## Target Hardware Topology Matrix
 
 Synap is specifically engineered to saturate asymmetric workstation hardware:
