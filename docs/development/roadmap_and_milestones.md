@@ -122,6 +122,15 @@ gantt
   fast path stays at 1.5 ms; the ONNX backend activates with the optional
   `synap[rerank]` extra.
 
+### Future Horizon: Multimodal Sensory Subsystems (Voice, Audition & Vision)
+- **Concept:** Endow Synap with real-time bidirectional perceptual channels operating asynchronously alongside the text cognitive loop.
+- **Subsystems:**
+  - **Audition (STT & Audio Streaming):** Low-latency local transcription (e.g. Whisper.cpp / Moonshine ONNX on CPU) feeding episodic user turns directly into the gateway.
+  - **Voice (TTS Synthesizer):** Expressive local neural text-to-speech (e.g. Piper / Kokoro ONNX) streaming audio tokens concurrent with text generation.
+  - **Vision (VLM & Image Grounding):** Multimodal visual feature extraction (e.g. MiniCPM-V / Qwen2-VL quantized projector) mapped into declarative graph concepts without polluting the invariant Zone 1 KV cache.
+- **Design Constraint:** Audio and vision preprocessing offloaded strictly to CPU / AVX-512 and peripheral threads, preserving the dedicated 14.8 GB GPU VRAM envelope for 14B LLM inference.
+- **Status:** planned (future roadmap).
+
 ---
 
 ## 3. Key Performance Indicators (KPIs) and Target Envelopes
