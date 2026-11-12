@@ -230,7 +230,7 @@ def ensure_omp_synap_profile(
                     {
                         "id": "synap-reasoning-engine",
                         "name": "Synap Cognitive Reasoning Engine",
-                        "contextWindow": 65536,
+                        "contextWindow": 131072,
                         "maxTokens": 8192,
                     }
                 ],
@@ -259,7 +259,7 @@ def ensure_omp_synap_profile(
         except Exception:
             pass
 
-    # 3. Profile config.yml setting default modelRole
+    # 3. Profile config.yml setting default modelRole and disabling client-side compaction
     profile_config_file = profile_agent_dir / "config.yml"
     config_yaml_content = (
         "modelRoles:\n"
@@ -269,6 +269,8 @@ def ensure_omp_synap_profile(
         "  shape: band\n"
         "theme:\n"
         "  dark: titanium\n"
+        "compaction:\n"
+        "  enabled: false\n"
     )
     profile_config_file.write_text(config_yaml_content, encoding="utf-8")
 
