@@ -180,19 +180,24 @@ def _scan_bare_tool_calls(
     text: str,
     tools: tuple[str, ...],
 ) -> list[ToolCall]:
-    """Extract bare tool calls like `web_search{"query": "..."}` or `web_search({...})`."""
+    """Extract bare tool calls like `web_search{"query": "..."}` or `{"name": "host_cli", ...}`."""
     calls: list[ToolCall] = []
     if not text or not tools:
         return calls
+    tools_pipe = "|".join(re.escape(t) for t in tools)
     pattern = re.compile(
-        rf"(?:^|(?<=[\s\n]))(?P<name>{'|'.join(re.escape(t) for t in tools)})\s*(?:\(\s*)?\{{"
+        rf"(?:^|(?<=[\s\n]))(?:"
+        rf"(?P<bare_name>{tools_pipe})\s*(?:\(\s*)?\{{"
+        rf"|"
+        rf"(?:```(?:json)?\s*)?\{{\s*\"(?:name|tool)\"\s*:\s*\"(?P<json_name>{tools_pipe})\""
+        rf")"
     )
     pos = 0
     while pos < len(text):
         m = pattern.search(text, pos)
         if not m:
             break
-        tool_name = m.group("name")
+        tool_name = m.group("bare_name") or m.group("json_name")
         start_idx = m.start()
         brace_pos = text.find("{", start_idx)
         if brace_pos < 0:
@@ -203,6 +208,10 @@ def _scan_bare_tool_calls(
             end_idx = brace_pos + json_end
             if end_idx < len(text) and text[end_idx] == ")":
                 end_idx += 1
+            if text[end_idx:].lstrip().startswith("```"):
+                fence_idx = text.find("```", end_idx)
+                if fence_idx >= 0:
+                    end_idx = fence_idx + 3
             raw_block = text[start_idx:end_idx]
             call = parse_tool_call_block(raw_block, default_name=tool_name)
             if call is not None:
@@ -313,8 +322,13 @@ def strip_tool_calls(
     )
     cleaned = re.sub(r"</?tool_call>", "", cleaned)
 
+    tools_pipe = "|".join(re.escape(t) for t in tools)
     pattern = re.compile(
-        rf"(?:^|(?<=[\s\n]))({'|'.join(re.escape(t) for t in tools)})\s*(?:\(\s*)?\{{"
+        rf"(?:^|(?<=[\s\n]))(?:"
+        rf"(?P<bare_name>{tools_pipe})\s*(?:\(\s*)?\{{"
+        rf"|"
+        rf"(?:```(?:json)?\s*)?\{{\s*\"(?:name|tool)\"\s*:\s*\"(?P<json_name>{tools_pipe})\""
+        rf")"
     )
     while True:
         m = pattern.search(cleaned)
@@ -329,6 +343,10 @@ def strip_tool_calls(
             end_idx = brace_pos + json_end
             if end_idx < len(cleaned) and cleaned[end_idx] == ")":
                 end_idx += 1
+            if cleaned[end_idx:].lstrip().startswith("```"):
+                fence_idx = cleaned.find("```", end_idx)
+                if fence_idx >= 0:
+                    end_idx = fence_idx + 3
             cleaned = cleaned[:start_idx] + cleaned[end_idx:]
         else:
             break
@@ -418,8 +436,13 @@ class ToolCallStreamParser:
         self._known_tools: tuple[str, ...] = (
             tuple(known_tools) if known_tools is not None else DEFAULT_KNOWN_TOOLS
         )
+        tools_pipe = "|".join(re.escape(t) for t in self._known_tools)
         self._tool_pattern = re.compile(
-            rf"(?:^|(?<=[\s\n]))(?P<name>{'|'.join(re.escape(t) for t in self._known_tools)})\s*(?:\(\s*)?\{{"
+            rf"(?:^|(?<=[\s\n]))(?:"
+            rf"(?P<bare_name>{tools_pipe})\s*(?:\(\s*)?\{{"
+            rf"|"
+            rf"(?:```(?:json)?\s*)?\{{\s*\"(?:name|tool)\"\s*:\s*\"(?P<json_name>{tools_pipe})\""
+            rf")"
         )
 
     def feed(self, chunk: str) -> str:
@@ -462,18 +485,22 @@ class ToolCallStreamParser:
             self._buffer = TOOL_CALL_MARKER + rest
             return head
 
-        # 2. Bare tool call (e.g. web_search{"query": ...})
+        # 2. Bare tool call (e.g. web_search{"query": ...} or {"name": "host_cli", ...})
         m = self._tool_pattern.search(self._buffer)
         if m:
             head = self._buffer[: m.start()]
             tool_start = m.start()
-            tool_name = m.group("name")
+            tool_name = m.group("bare_name") or m.group("json_name")
             brace_pos = self._buffer.find("{", tool_start)
             json_str, json_end = extract_balanced_json(self._buffer[brace_pos:])
             if json_str is not None:
                 end_pos = brace_pos + json_end
                 if end_pos < len(self._buffer) and self._buffer[end_pos] == ")":
                     end_pos += 1
+                if self._buffer[end_pos:].lstrip().startswith("```"):
+                    fence_idx = self._buffer.find("```", end_pos)
+                    if fence_idx >= 0:
+                        end_pos = fence_idx + 3
                 raw_block = self._buffer[tool_start:end_pos]
                 call = parse_tool_call_block(raw_block, default_name=tool_name)
                 if call is not None:
@@ -484,13 +511,18 @@ class ToolCallStreamParser:
             if final:
                 json_str_tol, json_end_tol = extract_balanced_json(self._buffer[brace_pos:])
                 if json_str_tol is not None:
+                    end_pos = brace_pos + json_end_tol
+                    if self._buffer[end_pos:].lstrip().startswith("```"):
+                        fence_idx = self._buffer.find("```", end_pos)
+                        if fence_idx >= 0:
+                            end_pos = fence_idx + 3
                     call = parse_tool_call_block(
-                        self._buffer[tool_start : brace_pos + json_end_tol],
+                        self._buffer[tool_start:end_pos],
                         default_name=tool_name,
                     )
                     if call is not None:
                         self.calls.append(call)
-                    self._buffer = self._buffer[brace_pos + json_end_tol :]
+                    self._buffer = self._buffer[end_pos:]
                     return head + self._drain(final)
                 out = self._buffer
                 self._buffer = ""
@@ -520,6 +552,20 @@ class ToolCallStreamParser:
                         pos = len(self._buffer) - len(cand)
                         if pos == 0 or self._buffer[pos - 1].isspace():
                             keep = max(keep, len(cand))
+
+        if not keep:
+            json_tail_candidates = [
+                '{"name":', '{"name": ', '{"name"', '{"name',
+                '{"tool":', '{"tool": ', '{"tool"', '{"tool',
+                '{"', '{',
+                '```json\n{', '```json\n', '```json', '```\n{', '```\n', '```'
+            ]
+            for cand in json_tail_candidates:
+                if self._buffer.endswith(cand):
+                    pos = len(self._buffer) - len(cand)
+                    if pos == 0 or self._buffer[pos - 1].isspace():
+                        keep = max(keep, len(cand))
+                        break
 
         if keep:
             out = self._buffer[:-keep]
