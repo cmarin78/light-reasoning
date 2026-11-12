@@ -571,6 +571,12 @@ def test_stream_parser_strips_dead_markdown_links() -> None:
         "status_code": 200,
         "reason": "ok",
     }
+    _VERIFIED_URL_CACHE["https://headscale.net/docs/"] = {
+        "url": "https://headscale.net/docs/",
+        "alive": False,
+        "status_code": 404,
+        "reason": "HTTP 404",
+    }
     _VERIFIED_URL_CACHE["https://github.com/headscale/headscale"] = {
         "url": "https://github.com/headscale/headscale",
         "alive": False,
@@ -579,18 +585,18 @@ def test_stream_parser_strips_dead_markdown_links() -> None:
     }
     parser = ToolCallStreamParser(verify_links=True)
     chunks = [
-        "Ver [Sitio oficial](https://head",
-        "scale.net/) y [Repo roto](https://github.com/head",
+        "Ver [Docs](https://head",
+        "scale.net/docs/) y [Repo roto](https://github.com/head",
         "scale/headscale).",
     ]
     emitted = "".join(parser.feed(c) for c in chunks) + parser.flush()
     check(
-        "[Sitio oficial](https://headscale.net/)" in emitted,
-        "live link must be preserved",
+        "[Docs](https://headscale.net/)" in emitted,
+        "dead sub-path on live dedicated domain must repair to canonical root URL",
     )
     check(
         "https://github.com/headscale/headscale" not in emitted,
-        "dead 404 link URL must be stripped",
+        "dead 404 link URL on shared platform must be stripped",
     )
     check(
         "Repo roto" in emitted,

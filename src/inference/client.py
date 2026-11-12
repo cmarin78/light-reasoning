@@ -218,6 +218,12 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
         "CRITICAL: Always wrap tool calls inside <tool_call>...</tool_call> tags. "
         "Do NOT emit raw tool names like web_search{...}. "
         "Do not describe or talk about calling the tool. Directly emit the <tool_call> block.\n"
+        "MANDATORY GROUNDING RULE: Whenever the user asks about a software project, open-source alternative, "
+        "documentation, repository, or installation/deployment steps (including follow-up questions like "
+        "'y acerca de X?', 'que alternativas hay?', or 'como puedo hacer una prueba de concepto de X?') "
+        "and its verified URLs or commands are NOT already present in an [OBSERVATION] in this conversation, "
+        "you MUST call `web_search` FIRST before answering. NEVER guess URLs, GitHub orgs/repos, Docker images, "
+        "or CLI commands from memory, and NEVER list plain-text bullet items under 'enlaces' without a verified URL.\n"
     )
     system_marker = "<|im_start|>system\n"
     if system_marker in prompt:

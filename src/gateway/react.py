@@ -432,12 +432,31 @@ _MD_LINK_RE: Final[re.Pattern[str]] = re.compile(
 _INCOMPLETE_MD_LINK_RE: Final[re.Pattern[str]] = re.compile(
     r"\[[^\[\]\n]{1,160}\]\([^\)\n]{0,240}$"
 )
+_SHARED_HOST_PLATFORMS: Final[frozenset[str]] = frozenset({
+    "github.com",
+    "www.github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "youtube.com",
+    "www.youtube.com",
+    "youtu.be",
+    "reddit.com",
+    "www.reddit.com",
+    "medium.com",
+    "stackoverflow.com",
+    "hub.docker.com",
+    "ghcr.io",
+    "pypi.org",
+    "www.npmjs.com",
+    "storage.googleapis.com",
+})
 
 
 def sanitize_markdown_links(text: str) -> str:
-    """Verify markdown links `[label](https://...)` and strip dead (404/unreachable) URLs."""
+    """Verify markdown links `[label](https://...)` and strip or repair dead (404) URLs."""
     if "](" not in text or "http" not in text:
         return text
+    import urllib.parse
     from mcp.tools.web_search import verify_source_url
 
     def _replace(match: re.Match[str]) -> str:
@@ -447,6 +466,22 @@ def sanitize_markdown_links(text: str) -> str:
         if check.get("alive"):
             canonical = str(check.get("url") or url)
             return f"[{label}]({canonical})"
+        # If a deep path on a dedicated project domain (e.g. https://headscale.net/docs/)
+        # is 404, check whether the domain root (https://headscale.net/) is live.
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.netloc.lower()
+        if (
+            parsed.scheme in ("http", "https")
+            and host
+            and host not in _SHARED_HOST_PLATFORMS
+            and not host.endswith(".github.io")
+            and parsed.path not in ("", "/")
+        ):
+            root_url = f"{parsed.scheme}://{parsed.netloc}/"
+            root_check = verify_source_url(root_url, timeout=2.0, use_cache=True)
+            if root_check.get("alive"):
+                canonical_root = str(root_check.get("url") or root_url)
+                return f"[{label}]({canonical_root})"
         return label
 
     return _MD_LINK_RE.sub(_replace, text)
