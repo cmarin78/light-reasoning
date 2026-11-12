@@ -117,7 +117,7 @@ def ensure_hermes_synap_profile(
         f"  base_url: {api_base}\n"
         f"  api_key: synap-local\n"
         f"  streaming: true\n"
-        f"  context_length: 32768\n"
+        f"  context_length: 65536\n"
         f"  max_tokens: 8192\n"
         f"_config_version: 52\n"
     )
