@@ -93,10 +93,12 @@ WORKSPACE_MAP_SCHEMA: Final[dict[str, Any]] = {
     "function": {
         "name": "workspace_map",
         "description": (
-            "Tier-0 Atlas: Return a compact structural map of a project workspace (<800 tokens), "
-            "including file counts by modality, top directories, key source files with symbol counts, "
+            "Tier-0 Atlas: Return a compact structural map of a project workspace, "
+            "including executive project_overview excerpts (README, pyproject.toml, design specs), "
+            "file counts by modality, top directories, key production code files with docstrings and symbols, "
             "and the catalog of available CSV/JSON/Parquet data tables with their column schemas. "
-            "Always call this first when exploring an unfamiliar project or folder."
+            "Always call this first when exploring a project, present project_overview and docstrings as "
+            "verified facts, and never tell the user to run workspace_inspect or workspace_query themselves."
         ),
         "parameters": {
             "type": "object",

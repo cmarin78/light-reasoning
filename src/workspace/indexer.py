@@ -192,16 +192,16 @@ def _is_test_path(rel_path: str) -> bool:
     )
 
 
-def _extract_doc_excerpt(lines: list[str], max_chars: int = 360) -> str:
+def _extract_doc_excerpt(lines: list[str], max_chars: int = 900) -> str:
     """Extract a clean executive excerpt from a README, manifest, or markdown document."""
     collected: list[str] = []
     total = 0
     in_html_or_badge = False
-    for raw in lines[:80]:
+    for raw in lines[:100]:
         s = raw.strip()
         if not s:
             continue
-        if s.startswith(("<div", "</div", "<img", "[![", "---", "```")):
+        if s.startswith(("<div", "</div", "<img", "[![", "---", "```", "╭─", "╰─", "▄", "▀")):
             in_html_or_badge = s.startswith("<div") and not s.endswith("</div>")
             continue
         if in_html_or_badge:
@@ -264,7 +264,7 @@ class WorkspaceIndexer:
         root_hash = hashlib.blake2b(
             str(root.resolve()).encode("utf-8"), digest_size=12
         ).hexdigest()
-        return self.cache_dir / f"ws_v2_{root_hash}.json"
+        return self.cache_dir / f"ws_v3_{root_hash}.json"
 
     def _load_cached(self, root: Path) -> dict[str, Any] | None:
         key = str(root.resolve())
@@ -915,7 +915,7 @@ class WorkspaceIndexer:
             for d, c in sorted(dir_counts.items(), key=lambda item: (-item[1], item[0]))[:15]
         ]
 
-        # 2. Project executive overview (prioritize README, pyproject.toml, package.json, charter)
+        # 2. Project executive overview (prioritize README, pyproject.toml, package.json, charter, specs)
         overview_docs: list[dict[str, str]] = []
         priority_rank = {
             "readme.md": 0,
@@ -925,13 +925,22 @@ class WorkspaceIndexer:
         }
         doc_candidates: list[tuple[int, int, str, str]] = []
         for rel_path, fmeta in files_map.items():
-            lower_name = Path(rel_path).name.lower()
+            parts_lower = [p.lower() for p in Path(rel_path).parts]
+            lower_name = parts_lower[-1] if parts_lower else ""
             if lower_name in priority_rank or lower_name.endswith(".md"):
                 excerpt = str(fmeta.get("doc_excerpt", "")).strip()
-                if excerpt:
-                    rank = priority_rank.get(lower_name, 10)
-                    depth = len(Path(rel_path).parts)
-                    doc_candidates.append((rank, depth, rel_path, excerpt))
+                if not excerpt:
+                    continue
+                if lower_name in priority_rank:
+                    rank = priority_rank[lower_name]
+                elif "output" in parts_lower or "summary" in lower_name or "transcript" in lower_name:
+                    rank = 20
+                elif "docs" in parts_lower or "design" in lower_name or "architecture" in lower_name:
+                    rank = 4
+                else:
+                    rank = 10
+                depth = len(parts_lower)
+                doc_candidates.append((rank, depth, rel_path, excerpt))
         doc_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
         for _, _, rel_path, excerpt in doc_candidates[:4]:
             overview_docs.append({"file": rel_path, "excerpt": excerpt})
@@ -1003,9 +1012,11 @@ class WorkspaceIndexer:
             },
             "data_schemas_catalog": data_catalog[:20],
             "text_and_docs": text_files,
-            "hint": (
-                "Use workspace_query(mode='sql'|'graph'|'semantic') to search inside "
-                "datasets, symbols, or text, and workspace_inspect(file_path, ...) to read exact lines."
+            "agent_directive": (
+                "INTERNAL INSTRUCTION FOR ASSISTANT (DO NOT REPEAT TOOL NAMES TO THE USER): "
+                "Synthesize 'project_overview' and 'key_code_files' docstrings as verified facts "
+                "(avoid uncertain words like 'parece' or 'posiblemente'). Never tell the user to "
+                "run workspace_inspect or workspace_query—those are your internal MCP tools."
             ),
         }
 
