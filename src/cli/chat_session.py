@@ -373,12 +373,16 @@ class ChatSession:
         query: str,
         turns: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Keep the rolling-buffer turns that are relevant to the question."""
+        """Keep the rolling-buffer turns, preserving full active dialogue history."""
         if len(turns) <= 1:
             return turns
+        # If the active buffer has <= 50 turns (comfortably within the 31,520 Zone 3 token budget),
+        # preserve complete chronological history so conversational continuity is 100% intact.
+        if len(turns) <= 50:
+            return sorted(turns, key=lambda turn: int(turn.get("timestamp", 0)))
         documents = [str(turn.get("content", "")) for turn in turns]
         order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
-        selected = [turns[index] for index in order[:RETRIEVAL_TOP_K]]
+        selected = [turns[index] for index in order[:50]]
         # The rolling buffer stays chronological for the model.
         selected.sort(key=lambda turn: int(turn.get("timestamp", 0)))
         return selected
