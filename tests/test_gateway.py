@@ -113,10 +113,14 @@ def _request(
     *,
     headers: Mapping[str, str] | None = None,
     payload: Mapping[str, Any] | None = None,
+    raw_body: bytes | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
-    body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    if raw_body is not None:
+        body = raw_body
+    else:
+        body = json.dumps(payload).encode("utf-8") if payload is not None else b""
     request_headers = dict(headers or {})
-    if payload is not None:
+    if payload is not None and "Content-Type" not in request_headers:
         request_headers.setdefault("Content-Type", "application/json")
     return asyncio.run(_call(method, path, headers=request_headers, body=body))
 
@@ -431,6 +435,31 @@ def test_upload_file_endpoint_image() -> None:
     assert data["size_bytes"] == len(fake_png)
 
 
+def test_upload_file_endpoint_multipart() -> None:
+    """POST /api/upload must accept multipart/form-data from browser FormData."""
+    boundary = "----WebKitFormBoundarySynapTest12345"
+    content = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    raw = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="browser_capture.png"\r\n'
+        f"Content-Type: image/png\r\n\r\n"
+    ).encode("ascii") + content + f"\r\n--{boundary}--\r\n".encode("ascii")
+
+    status, _headers, body = _request(
+        "POST",
+        "/api/upload",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        raw_body=raw,
+    )
+    assert status == 200, f"Multipart upload returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["status"] == "ok"
+    assert data["filename"] == "browser_capture.png"
+    assert data["file_type"] == "image"
+    assert data["ocr_available"] is True
+    assert os.path.isfile(data["file_path"])
+
+
 def test_upload_file_endpoint_text() -> None:
     """POST /api/upload must store text and return content snippet."""
     import base64
@@ -488,6 +517,7 @@ def main() -> int:
         test_chat_completions_non_streaming,
         test_empty_messages_are_rejected,
         test_upload_file_endpoint_image,
+        test_upload_file_endpoint_multipart,
         test_upload_file_endpoint_text,
         test_get_uploaded_file,
     )

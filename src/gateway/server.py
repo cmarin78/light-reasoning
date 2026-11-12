@@ -26,11 +26,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncGenerator, Final, Mapping, Sequence
 
-from fastapi import FastAPI, Header, HTTPException, Request, UploadFile
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.datastructures import UploadFile as StarletteUploadFile
+from fastapi import UploadFile as FastAPIUploadFile
 
 from cli.chat_session import ChatSession
 from mcp.registry import default_registry
@@ -605,7 +607,7 @@ def create_app(
         if "multipart/form-data" in content_type:
             form = await request.form()
             file_item = form.get("file")
-            if not isinstance(file_item, UploadFile):
+            if not isinstance(file_item, (FastAPIUploadFile, StarletteUploadFile)):
                 raise HTTPException(status_code=400, detail="Missing 'file' field in multipart form")
             filename = str(file_item.filename or "upload.bin")
             raw_bytes = await file_item.read()
