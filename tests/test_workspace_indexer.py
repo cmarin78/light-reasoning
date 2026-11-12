@@ -158,15 +158,29 @@ def test_workspace_multi_format_indexing_and_incremental_delta(tmp_path: Path) -
 
 
 def test_workspace_tier0_map_and_schemas(tmp_path: Path) -> None:
-    """workspace_map returns a compact structural atlas including CSV/JSON schemas."""
+    """workspace_map returns a compact structural atlas including overview, docstrings, and CSV/JSON schemas."""
     ws_dir = tmp_path / "project"
     _build_synthetic_multi_format_project(ws_dir, bulk_txt_count=25)
+    # Add an .egg-info directory that must be ignored and a test file that must be separated
+    egg_dir = ws_dir / "pkg.egg-info"
+    egg_dir.mkdir(parents=True, exist_ok=True)
+    (egg_dir / "SOURCES.txt").write_text("ignored\n", encoding="utf-8")
+    tests_dir = ws_dir / "tests"
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    (tests_dir / "test_processor.py").write_text(
+        "def test_a() -> None: pass\ndef test_b() -> None: pass\n", encoding="utf-8"
+    )
+
     indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
 
     atlas = indexer.get_map(ws_dir)
     assert atlas["status"] == "success"
-    assert atlas["total_files"] == 32
-    assert len(atlas["key_code_files"]) == 2
+    assert atlas["total_files"] == 33
+    assert len(atlas["project_overview"]) >= 1
+    assert atlas["test_suite_summary"]["test_file_count"] == 1
+    # Production files appear before test files in key_code_files
+    assert atlas["key_code_files"][0]["file"] == "src/payments/processor.py"
+    assert "fraud detection" in atlas["key_code_files"][0].get("docstring", "")
 
     schemas = {s["table_alias"]: s for s in atlas["data_schemas_catalog"]}
     assert "transactions_2026" in schemas

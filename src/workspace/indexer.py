@@ -180,6 +180,41 @@ def _make_table_alias(rel_path: str, used_aliases: set[str]) -> str:
     return candidate
 
 
+def _is_test_path(rel_path: str) -> bool:
+    """Return True if a relative file path belongs to a test suite."""
+    parts = [p.lower() for p in Path(rel_path).parts]
+    if any(p in ("tests", "test", "__tests__", "spec", "specs") for p in parts[:-1]):
+        return True
+    fname = parts[-1] if parts else ""
+    return (
+        fname.startswith("test_")
+        or fname.endswith(("_test.py", "_test.go", ".test.ts", ".spec.ts", ".test.js", ".spec.js"))
+    )
+
+
+def _extract_doc_excerpt(lines: list[str], max_chars: int = 360) -> str:
+    """Extract a clean executive excerpt from a README, manifest, or markdown document."""
+    collected: list[str] = []
+    total = 0
+    in_html_or_badge = False
+    for raw in lines[:80]:
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith(("<div", "</div", "<img", "[![", "---", "```")):
+            in_html_or_badge = s.startswith("<div") and not s.endswith("</div>")
+            continue
+        if in_html_or_badge:
+            if "</div>" in s:
+                in_html_or_badge = False
+            continue
+        collected.append(s)
+        total += len(s) + 1
+        if total >= max_chars:
+            break
+    return " | ".join(collected)[:max_chars]
+
+
 class WorkspaceIndexer:
     """Tri-modal workspace indexer and 3-tier progressive zoom explorer."""
 
@@ -229,7 +264,7 @@ class WorkspaceIndexer:
         root_hash = hashlib.blake2b(
             str(root.resolve()).encode("utf-8"), digest_size=12
         ).hexdigest()
-        return self.cache_dir / f"ws_{root_hash}.json"
+        return self.cache_dir / f"ws_v2_{root_hash}.json"
 
     def _load_cached(self, root: Path) -> dict[str, Any] | None:
         key = str(root.resolve())
@@ -295,11 +330,13 @@ class WorkspaceIndexer:
 
         file_candidates: list[tuple[Path, str, str]] = []
         for dirpath, dirnames, filenames in os.walk(root):
-            # Prune ignored directories in-place
+            # Prune ignored and build/packaging directories in-place
             dirnames[:] = sorted(
                 d
                 for d in dirnames
-                if d not in IGNORED_DIRS and not d.startswith(".git")
+                if d not in IGNORED_DIRS
+                and not d.startswith(".git")
+                and not d.endswith(".egg-info")
             )
             for fname in sorted(filenames):
                 if fname.startswith("."):
@@ -447,13 +484,15 @@ class WorkspaceIndexer:
         imports: list[str] = []
 
         if full_path.suffix.lower() == ".py":
-            symbols, imports = self._parse_python_ast(text, lines)
+            symbols, imports, module_doc = self._parse_python_ast(text, lines)
         else:
             symbols, imports = self._parse_polyglot_regex(lines)
+            module_doc = ""
 
         chunks = self._build_line_chunks(lines, rel_path, "code")
         return {
             "line_count": line_count,
+            "module_doc": module_doc,
             "symbols": symbols,
             "imports": imports,
             "chunks": chunks,
@@ -461,14 +500,18 @@ class WorkspaceIndexer:
 
     def _parse_python_ast(
         self, source: str, lines: list[str]
-    ) -> tuple[list[dict[str, Any]], list[str]]:
-        """Extract classes, functions, methods, imports, and calls from Python AST."""
+    ) -> tuple[list[dict[str, Any]], list[str], str]:
+        """Extract classes, functions, methods, imports, and module docstring from Python AST."""
         symbols: list[dict[str, Any]] = []
         imports: list[str] = []
         try:
             tree = ast.parse(source)
         except SyntaxError:
-            return self._parse_polyglot_regex(lines)
+            syms, imps = self._parse_polyglot_regex(lines)
+            return syms, imps, ""
+
+        raw_mod_doc = ast.get_docstring(tree) or ""
+        module_doc = " ".join(raw_mod_doc.strip().splitlines()[:2])[:180] if raw_mod_doc else ""
 
         for node in ast.iter_child_nodes(tree):
             if isinstance(node, ast.Import):
@@ -497,7 +540,7 @@ class WorkspaceIndexer:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         symbols.append(self._format_py_func(item, parent_class=node.name))
 
-        return symbols, sorted(set(imports))[:40]
+        return symbols, sorted(set(imports))[:40], module_doc
 
     def _format_py_func(
         self,
@@ -783,12 +826,14 @@ class WorkspaceIndexer:
         try:
             text = full_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            return {"line_count": 0, "chunks": []}
+            return {"line_count": 0, "doc_excerpt": "", "chunks": []}
 
         lines = text.splitlines()
         chunks = self._build_line_chunks(lines, rel_path, "text")
+        excerpt = _extract_doc_excerpt(lines)
         return {
             "line_count": len(lines),
+            "doc_excerpt": excerpt,
             "chunks": chunks,
         }
 
@@ -870,20 +915,52 @@ class WorkspaceIndexer:
             for d, c in sorted(dir_counts.items(), key=lambda item: (-item[1], item[0]))[:15]
         ]
 
-        # 2. Key code files (sorted by symbol density)
-        code_files: list[dict[str, Any]] = []
+        # 2. Project executive overview (prioritize README, pyproject.toml, package.json, charter)
+        overview_docs: list[dict[str, str]] = []
+        priority_rank = {
+            "readme.md": 0,
+            "project_charter.md": 1,
+            "pyproject.toml": 2,
+            "package.json": 3,
+        }
+        doc_candidates: list[tuple[int, int, str, str]] = []
+        for rel_path, fmeta in files_map.items():
+            lower_name = Path(rel_path).name.lower()
+            if lower_name in priority_rank or lower_name.endswith(".md"):
+                excerpt = str(fmeta.get("doc_excerpt", "")).strip()
+                if excerpt:
+                    rank = priority_rank.get(lower_name, 10)
+                    depth = len(Path(rel_path).parts)
+                    doc_candidates.append((rank, depth, rel_path, excerpt))
+        doc_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _, _, rel_path, excerpt in doc_candidates[:4]:
+            overview_docs.append({"file": rel_path, "excerpt": excerpt})
+
+        # 3. Separate Production Code Modules from Test Suite
+        prod_code_files: list[dict[str, Any]] = []
+        test_code_files: list[dict[str, Any]] = []
         for rel_path, fmeta in files_map.items():
             if fmeta.get("modality") == "code":
                 syms = fmeta.get("symbols", [])
-                code_files.append({
+                entry: dict[str, Any] = {
                     "file": rel_path,
                     "lines": fmeta.get("line_count", 0),
                     "symbol_count": len(syms),
                     "top_symbols": [s.get("name") for s in syms[:6]],
-                })
-        code_files.sort(key=lambda x: (-int(x["symbol_count"]), str(x["file"])))
+                }
+                mod_doc = str(fmeta.get("module_doc", "")).strip()
+                if mod_doc:
+                    entry["docstring"] = mod_doc
+                if _is_test_path(rel_path):
+                    test_code_files.append(entry)
+                else:
+                    prod_code_files.append(entry)
 
-        # 3. Structured & Tabular Datasets Catalog (.csv, .tsv, .parquet, .json, .jsonl)
+        prod_code_files.sort(key=lambda x: (-int(x["symbol_count"]), str(x["file"])))
+        test_code_files.sort(key=lambda x: (-int(x["symbol_count"]), str(x["file"])))
+        key_code_files = (prod_code_files + test_code_files)[:15]
+
+        # 4. Structured & Tabular Datasets Catalog (.csv, .tsv, .parquet, .json, .jsonl)
         data_catalog: list[dict[str, Any]] = []
         for rel_path, fmeta in files_map.items():
             schema = fmeta.get("schema")
@@ -899,7 +976,7 @@ class WorkspaceIndexer:
                     ],
                 })
 
-        # 4. Documentation & Text files summary
+        # 5. Documentation & Text files summary
         text_files = [
             {
                 "file": rel_path,
@@ -917,8 +994,13 @@ class WorkspaceIndexer:
             "modality_counts": index_data.get("modality_counts", {}),
             "total_symbols": index_data.get("total_symbols", 0),
             "total_schemas": index_data.get("total_schemas", 0),
+            "project_overview": overview_docs,
             "top_directories": top_directories,
-            "key_code_files": code_files[:15],
+            "key_code_files": key_code_files,
+            "test_suite_summary": {
+                "test_file_count": len(test_code_files),
+                "top_test_files": [t["file"] for t in test_code_files[:5]],
+            },
             "data_schemas_catalog": data_catalog[:20],
             "text_and_docs": text_files,
             "hint": (
