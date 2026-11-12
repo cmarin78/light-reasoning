@@ -93,7 +93,11 @@ WEB_SEARCH_SCHEMA: Final[dict[str, Any]] = {
     "type": "function",
     "function": {
         "name": "web_search",
-        "description": "Search the web for up-to-date technical documentation, libraries, facts, and live information.",
+        "description": (
+            "Search the web for up-to-date technical documentation, libraries, educational programs, "
+            "facts, and live information. Always synthesize the retrieved URLs as clickable Markdown links "
+            "([Title](url) or [link text](url)) in the final answer so the user can visit them directly."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
