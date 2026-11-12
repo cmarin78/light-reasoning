@@ -195,5 +195,7 @@ Explore the complete foundational architecture and development guides:
 - [10. Synap Cognitive Gateway UI](docs/architecture/10_synap_gateway_ui_implementation.md) - Embedded ChatGPT-style SPA, OpenAI streaming protocol, universe routing.
 - [11. CPU Cross-Encoder Reranker](docs/architecture/11_cpu_reranker_implementation.md) - ONNX/lexical reranking of the web and associative retrieval channels.
 - [12. Dual-Memory Cognitive Architecture](docs/architecture/12_dual_memory_procedural_architecture.md) - Parallel declarative and procedural memory, KùzuDB task patterns, and Hebbian recipe reinforcement.
+- [13. Multimodal Sensory & Biometric Architecture](docs/architecture/13_multimodal_sensory_and_biometric_architecture.md) - Asymmetric CPU sensory peripherals for audition (STT/TTS), vision, and biometric identity grounding.
+- [14. Universal Workspace Indexer & Multi-Format Explorer](docs/architecture/14_universal_workspace_indexer_architecture.md) - Tri-modal indexing (KùzuDB + DuckDB + USearch) and 3-tier progressive zoom for exploring massive codebases, CSV, JSON, and text datasets.
 - [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - Phased rollout and KPI metrics.
 - [QA & Stress Testing Framework](docs/testing/01_stress_and_quality_framework.md) - Cognitive NIAH, VRAM saturation, latency benchmarks.

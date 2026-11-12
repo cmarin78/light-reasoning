@@ -130,7 +130,16 @@ gantt
   - **Vision & Facial Recognition (Identity Grounding):** Lightweight edge biometric feature extraction (e.g. InsightFace / MobileFaceNet ONNX on CPU) mapping detected faces into persistent `User` nodes in KùzuDB.
   - **Continuous Personalization (Dialogue Learning):** Dialogue turns and extracted concepts/decisions linked directly to the identified `User` entity, applying Hebbian reinforcement to adapt to user preferences and idioms over time.
 - **Design Constraint:** Biometric, audio, and visual preprocessing offloaded strictly to CPU / AVX-512 and peripheral threads, injecting concise declarative identity into Zone 2 while preserving the dedicated 14.8 GB GPU VRAM envelope and 100% of the Zone 1 KV cache prefix.
-- **Status:** planned (future roadmap).
+- **Status:** planned (future roadmap) — see [Multimodal Sensory & Biometric Identity Architecture](../architecture/13_multimodal_sensory_and_biometric_architecture.md).
+
+### Future Horizon: Universal Workspace Indexer & Multi-Format Project Explorer
+- **Concept:** Enable Synap to explore projects containing thousands of heterogeneous files (source code, `.txt`, `.md`, `.json`, `.jsonl`, `.csv`, `.parquet`, `.log`) without context saturation or VRAM overhead.
+- **Subsystems:**
+  - **Code AST & Symbol Skeletonizer:** Extracts class/function signatures, docstrings, and `DEPENDS_ON` / `INVOKES` edges into **KùzuDB**.
+  - **DuckDB Zero-Copy Tabular Profiler:** Extracts column schemas, statistical summaries (`SUMMARIZE`), and executes analytical SQL queries directly over `.csv`, `.json`, and `.parquet` datasets without dumping rows into the LLM context.
+  - **Offset-Indexed Semantic Chunker:** Splits unstructured `.txt`, `.md`, and `.log` files into 512-token windows indexed in **USearch HNSW** + **CPU Cross-Encoder Reranker** with byte-offset pointers.
+  - **3-Tier Progressive Zoom MCP Protocol:** `workspace_map` (Atlas) $\rightarrow$ `workspace_query` (Compass: SQL / Cypher / Hybrid) $\rightarrow$ `workspace_inspect` (Microscope: surgical line slices), strictly bounding observations to $\le 1,200$ tokens per call.
+- **Status:** specification complete — see [Universal Workspace Indexer Architecture](../architecture/14_universal_workspace_indexer_architecture.md).
 
 ---
 
