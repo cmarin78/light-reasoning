@@ -277,6 +277,46 @@ def test_hermes_tui_integration(tmp_path: Any = None) -> None:
         check(call_args == ["/bin/hermes", "-p", "mock-profile", "--tui", "--yolo"], "must call hermes with correct flags")
 
 
+def test_omp_integration(tmp_path: Any = None) -> None:
+    """Ensure Oh My Pi profile provisioning and launch invocation work."""
+    from unittest.mock import patch
+    from cli.main import ensure_omp_synap_profile
+
+    target_dir = Path(tempfile.mkdtemp(prefix="omp_test_"))
+    try:
+        with patch("pathlib.Path.home", return_value=target_dir):
+            models_file = ensure_omp_synap_profile(
+                gateway_url="http://127.0.0.1:8000",
+                profile="test-synap",
+            )
+            check(models_file.is_file(), "models.json file must be created")
+            text = models_file.read_text(encoding="utf-8")
+            check("synap-reasoning-engine" in text, "must specify synap-reasoning-engine")
+            check("http://127.0.0.1:8000/v1" in text, "must configure gateway v1 base URL")
+
+            cfg_file = target_dir / ".omp" / "profiles" / "test-synap" / "agent" / "config.yml"
+            check(cfg_file.is_file(), "config.yml must be created")
+            check("synap/synap-reasoning-engine" in cfg_file.read_text(encoding="utf-8"), "config must set default modelRole")
+    finally:
+        shutil.rmtree(target_dir, ignore_errors=True)
+
+    # Test CLI invocation --help
+    res = runner.invoke(app, ["omp", "--help"])
+    check(res.exit_code == 0, "synap omp --help must succeed")
+    check("Launch the Oh My Pi" in res.output, "help text must match")
+
+    # Test launch execution delegating to subprocess.run
+    with patch("shutil.which", return_value="/bin/omp"), \
+         patch("urllib.request.urlopen") as mock_url, \
+         patch("subprocess.run") as mock_subproc:
+        mock_url.return_value.__enter__.return_value.status = 200
+        run_res = runner.invoke(app, ["omp", "--profile", "mock-synap", "-m", "hello"])
+        check(run_res.exit_code == 0, f"omp run failed: {run_res.output}")
+        check(mock_subproc.called, "subprocess.run must be called")
+        call_args = mock_subproc.call_args[0][0]
+        check(call_args == ["/bin/omp", "--profile", "mock-synap", "-p", "hello"], "must call omp with correct flags")
+
+
 def _run_checks(checks: "list[Callable[[], None]]") -> None:
     """Run the checks, collecting the failures for the script-mode summary."""
     for check_call in checks:
@@ -298,6 +338,7 @@ def main() -> int:
                 lambda: test_chat_session_lifecycle(workdir),
                 test_display_helpers,
                 test_hermes_tui_integration,
+                test_omp_integration,
             ]
         )
     finally:

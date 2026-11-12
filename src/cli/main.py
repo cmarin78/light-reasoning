@@ -75,15 +75,23 @@ def main_callback(
         "--tui",
         help="Launch the Hermes interactive TUI integrated with Synap.",
     ),
+    omp: bool = typer.Option(
+        False,
+        "--omp",
+        help="Launch Oh My Pi (omp) integrated with Synap.",
+    ),
     gateway_url: str = typer.Option(
         DEFAULT_GATEWAY_URL,
         "--gateway-url",
-        help="Synap Gateway base URL for TUI integration.",
+        help="Synap Gateway base URL for external integrations.",
     ),
 ) -> None:
     """Synap: Universal Reasoning Graph & Infinite Context Orchestrator."""
     if tui:
         launch_hermes_tui(gateway_url=gateway_url)
+        raise typer.Exit(0)
+    if omp:
+        launch_omp(gateway_url=gateway_url)
         raise typer.Exit(0)
 
 
@@ -196,6 +204,119 @@ def launch_hermes_tui(
     if yolo:
         cmd.append("--yolo")
 
+    try:
+        subprocess.run(cmd)
+    except KeyboardInterrupt:
+        pass
+
+
+def ensure_omp_synap_profile(
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+    profile: str = "synap",
+) -> Path:
+    """Ensure the Oh My Pi (omp) profile and models catalog are configured for Synap."""
+    omp_home = Path.home() / ".omp"
+    profile_agent_dir = omp_home / "profiles" / profile / "agent"
+    profile_agent_dir.mkdir(parents=True, exist_ok=True)
+
+    api_base = f"{gateway_url.rstrip('/')}/v1"
+    models_payload = {
+        "providers": {
+            "synap": {
+                "baseUrl": api_base,
+                "apiKey": "synap-local",
+                "api": "openai-completions",
+                "models": [
+                    {
+                        "id": "synap-reasoning-engine",
+                        "name": "Synap Cognitive Reasoning Engine",
+                        "contextWindow": 65536,
+                        "maxTokens": 8192,
+                    }
+                ],
+            }
+        }
+    }
+    models_json_str = json.dumps(models_payload, indent=2)
+
+    # 1. Profile models.json
+    profile_models_file = profile_agent_dir / "models.json"
+    profile_models_file.write_text(models_json_str, encoding="utf-8")
+
+    # 2. Global agent models.json (so omp models find synap works everywhere)
+    global_agent_dir = omp_home / "agent"
+    global_agent_dir.mkdir(parents=True, exist_ok=True)
+    global_models_file = global_agent_dir / "models.json"
+    if not global_models_file.exists():
+        global_models_file.write_text(models_json_str, encoding="utf-8")
+    else:
+        try:
+            current_raw = global_models_file.read_text(encoding="utf-8")
+            current_data = json.loads(current_raw)
+            if isinstance(current_data, dict) and "providers" in current_data:
+                current_data["providers"]["synap"] = models_payload["providers"]["synap"]
+                global_models_file.write_text(json.dumps(current_data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    # 3. Profile config.yml setting default modelRole
+    profile_config_file = profile_agent_dir / "config.yml"
+    config_yaml_content = (
+        "modelRoles:\n"
+        "  default: synap/synap-reasoning-engine\n"
+        "symbolPreset: unicode\n"
+        "composer:\n"
+        "  shape: band\n"
+        "theme:\n"
+        "  dark: titanium\n"
+    )
+    profile_config_file.write_text(config_yaml_content, encoding="utf-8")
+
+    return profile_models_file
+
+
+def launch_omp(
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+    profile: str = "synap",
+    extra_args: list[str] | None = None,
+) -> None:
+    """Launch the Oh My Pi (omp) interactive CLI integrated with Synap Gateway."""
+    console = get_console()
+
+    omp_bin = shutil.which("omp")
+    if not omp_bin:
+        console.print(
+            Panel(
+                Text(
+                    "Oh My Pi (omp) is not installed on this system.\n\n"
+                    "Make sure omp is installed and available in PATH.",
+                    style="bold red",
+                ),
+                title="omp Not Found",
+                border_style="red",
+            )
+        )
+        raise typer.Exit(1)
+
+    alive = _check_gateway_alive(gateway_url)
+    if not alive:
+        console.print(
+            Text(
+                f"⚠ Warning: Synap Gateway is not responding at {gateway_url}.\n"
+                f"Make sure to start it in another terminal: synap api\n",
+                style="bold yellow",
+            )
+        )
+
+    ensure_omp_synap_profile(gateway_url, profile)
+    console.print(
+        Text(
+            f"Launching Oh My Pi (Profile: '{profile}', Model: synap/synap-reasoning-engine, Gateway: {gateway_url}/v1)...",
+            style="bold cyan",
+        )
+    )
+
+    cmd = [omp_bin, "--profile", profile, *(extra_args or [])]
     try:
         subprocess.run(cmd)
     except KeyboardInterrupt:
@@ -508,12 +629,18 @@ def chat(
     tui: bool = typer.Option(
         False, "--tui", help="Launch Hermes interactive TUI connected to Synap."
     ),
+    omp: bool = typer.Option(
+        False, "--omp", help="Launch Oh My Pi (omp) connected to Synap."
+    ),
     db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
     wal_path: str = typer.Option(DEFAULT_WAL_PATH, help="DuckDB episodic log path."),
 ) -> None:
     """Start the interactive chat REPL inside a universe."""
     if tui:
         launch_hermes_tui(gateway_url=gateway_url)
+        return
+    if omp:
+        launch_omp(gateway_url=gateway_url)
         return
 
     console = get_console()
@@ -1210,6 +1337,23 @@ def tui(
 ) -> None:
     """Launch the Hermes interactive TUI integrated with Synap Gateway."""
     launch_hermes_tui(gateway_url=gateway_url, profile=profile, yolo=yolo)
+
+
+@app.command(name="omp")
+def omp(
+    gateway_url: str = typer.Option(
+        DEFAULT_GATEWAY_URL, help="Synap Gateway base URL."
+    ),
+    profile: str = typer.Option("synap", help="Oh My Pi profile name."),
+    message: str = typer.Option(
+        "", "-m", "--message", help="Send a single prompt and exit."
+    ),
+) -> None:
+    """Launch the Oh My Pi (omp) coding agent integrated with Synap Gateway."""
+    extra_args: list[str] = []
+    if message:
+        extra_args.extend(["-p", message])
+    launch_omp(gateway_url=gateway_url, profile=profile, extra_args=extra_args)
 
 
 @app.command(name="api")

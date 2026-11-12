@@ -30,7 +30,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from fastapi import UploadFile as FastAPIUploadFile
 
@@ -111,7 +111,25 @@ class ChatMessage(BaseModel):
     """OpenAI chat message schema."""
 
     role: str
-    content: str
+    content: str = ""
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def normalize_content(cls, v: Any) -> str:
+        """Accept either raw strings or OpenAI structured content block arrays."""
+        if isinstance(v, str):
+            return v
+        if isinstance(v, list):
+            parts: list[str] = []
+            for item in v:
+                if isinstance(item, dict):
+                    txt = item.get("text")
+                    if txt:
+                        parts.append(str(txt))
+                elif isinstance(item, str):
+                    parts.append(item)
+            return "\n".join(parts)
+        return str(v or "")
 
 
 class ChatCompletionRequest(BaseModel):
