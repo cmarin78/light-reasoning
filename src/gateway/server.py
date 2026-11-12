@@ -14,6 +14,7 @@ resolved universe).
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncGenerator, Final, Mapping, Sequence
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -57,8 +58,46 @@ INDEX_FILE: Final[Path] = STATIC_DIR / "index.html"
 #: Directory holding the persisted conversation threads.
 DEFAULT_THREADS_DIR: Final[str] = "./data/threads"
 
+#: Directory holding uploaded files and images.
+DEFAULT_UPLOADS_DIR: Final[str] = "./data/uploads"
+
 #: Identifiers accepted for a conversation thread (no path traversal).
 _THREAD_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+#: Safe filename pattern for uploads.
+_SAFE_FILENAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.-]+")
+
+#: Extensions recognized as images for OCR processing.
+ALLOWED_IMAGE_EXTS: Final[frozenset[str]] = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".bmp",
+    ".tiff",
+    ".tif",
+})
+
+#: Extensions recognized as readable text documents.
+ALLOWED_TEXT_EXTS: Final[frozenset[str]] = frozenset({
+    ".txt",
+    ".md",
+    ".py",
+    ".json",
+    ".csv",
+    ".log",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".sh",
+    ".html",
+    ".js",
+    ".css",
+    ".sql",
+    ".xml",
+    ".ini",
+    ".env",
+})
 
 
 class ChatMessage(BaseModel):
@@ -395,6 +434,7 @@ def create_app(
     server_url: str = "http://127.0.0.1:8081",
     offline_simulation: bool = False,
     threads_dir: str = DEFAULT_THREADS_DIR,
+    uploads_dir: str = DEFAULT_UPLOADS_DIR,
 ) -> FastAPI:
     """Create and configure the FastAPI Gateway application."""
     session_manager = SessionManager(
@@ -404,6 +444,8 @@ def create_app(
         offline_simulation=offline_simulation,
     )
     thread_store = ThreadStore(threads_dir)
+    upload_path = Path(uploads_dir)
+    upload_path.mkdir(parents=True, exist_ok=True)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -419,6 +461,7 @@ def create_app(
     # Exposed so operators and tests can release the background workers.
     app.state.session_manager = session_manager
     app.state.thread_store = thread_store
+    app.state.upload_path = upload_path
 
     app.add_middleware(
         CORSMiddleware,
@@ -551,6 +594,82 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=404, detail="unknown thread")
         return {"status": "ok", "thread_id": thread_id}
+
+    @app.post("/api/upload")
+    async def upload_file(request: Request) -> dict[str, Any]:
+        """Accept an uploaded image or text file, save to storage, and return metadata."""
+        content_type = request.headers.get("content-type", "")
+        filename = ""
+        raw_bytes = b""
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            file_item = form.get("file")
+            if not isinstance(file_item, UploadFile):
+                raise HTTPException(status_code=400, detail="Missing 'file' field in multipart form")
+            filename = str(file_item.filename or "upload.bin")
+            raw_bytes = await file_item.read()
+        elif "application/json" in content_type:
+            try:
+                payload = await request.json()
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid JSON body") from None
+            filename = str(payload.get("filename", "upload.bin"))
+            data_str = str(payload.get("data", ""))
+            if "," in data_str and "base64" in data_str:
+                data_str = data_str.split(",", 1)[1]
+            try:
+                raw_bytes = base64.b64decode(data_str)
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid base64 payload") from None
+        else:
+            raise HTTPException(status_code=400, detail="Expected multipart/form-data or application/json")
+
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+        clean_name = _SAFE_FILENAME_PATTERN.sub("_", Path(filename).name)
+        if not clean_name:
+            clean_name = "upload.bin"
+        ext = Path(clean_name).suffix.lower()
+
+        saved_name = f"{int(time.time() * 1000)}_{clean_name}"
+        dest_path = upload_path / saved_name
+        dest_path.write_bytes(raw_bytes)
+
+        file_type = "unknown"
+        if ext in ALLOWED_IMAGE_EXTS:
+            file_type = "image"
+        elif ext in ALLOWED_TEXT_EXTS:
+            file_type = "text"
+
+        content_snippet: str | None = None
+        if file_type == "text":
+            try:
+                content_snippet = raw_bytes[:16384].decode("utf-8", errors="replace")
+            except Exception:
+                pass
+
+        return {
+            "status": "ok",
+            "filename": clean_name,
+            "saved_name": saved_name,
+            "file_path": str(dest_path.resolve()),
+            "file_type": file_type,
+            "size_bytes": len(raw_bytes),
+            "url": f"/api/uploads/{saved_name}",
+            "content_snippet": content_snippet,
+            "ocr_available": file_type == "image",
+        }
+
+    @app.get("/api/uploads/{filename}")
+    async def get_uploaded_file(filename: str) -> FileResponse:
+        """Serve an uploaded file for browser display."""
+        clean_name = Path(filename).name
+        file_path = upload_path / clean_name
+        if not file_path.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        return FileResponse(file_path)
 
     @app.get("/api/graph/stats")
     async def graph_stats() -> dict[str, Any]:

@@ -387,6 +387,59 @@
   }
   .composer select:focus { border-color: var(--accent); color: var(--fg); }
 
+  .attach-btn {
+    width: 34px; height: 34px; border-radius: 9px; flex: none;
+    background: transparent; color: var(--fg-muted); border: 1px solid transparent;
+    display: grid; place-items: center; cursor: pointer; align-self: flex-end; margin-bottom: 0;
+    transition: all 0.15s ease;
+  }
+  .attach-btn:hover { background: var(--surface-2); color: var(--accent); border-color: var(--border); }
+  .composer.drag-over { border-color: var(--accent) !important; background: rgba(34, 211, 238, 0.05) !important; }
+
+  .attachments-preview {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 9px; padding: 2px 0;
+  }
+  .att-chip {
+    display: flex; align-items: center; gap: 8px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 8px; padding: 5px 9px;
+    font-size: 12px; color: var(--fg); max-width: 320px; animation: rise 0.15s ease;
+  }
+  .att-chip.is-image { border-color: rgba(34, 211, 238, 0.35); }
+  .att-thumb {
+    width: 26px; height: 26px; object-fit: cover; border-radius: 5px; flex: none;
+    border: 1px solid var(--border);
+  }
+  .att-info { display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
+  .att-title { font-weight: 500; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; max-width: 170px; }
+  .att-meta { font-size: 10px; color: var(--fg-dim); display: flex; gap: 5px; align-items: center; }
+  .att-badge {
+    background: rgba(34, 211, 238, 0.15); color: var(--accent); border-radius: 3px; padding: 0 4px; font-size: 9.5px;
+  }
+  .att-ocr-btn {
+    background: rgba(34, 211, 238, 0.12); border: 1px solid rgba(34, 211, 238, 0.3); color: var(--accent);
+    border-radius: 5px; font-size: 10px; padding: 2px 6px; cursor: pointer; flex: none; font-weight: 500;
+  }
+  .att-ocr-btn:hover { background: var(--accent); color: #04222a; }
+  .att-ocr-btn:disabled { opacity: 0.5; cursor: wait; }
+  .att-close-btn {
+    background: none; border: none; color: var(--fg-muted); cursor: pointer; padding: 0 2px;
+    font-size: 15px; line-height: 1; border-radius: 3px; flex: none;
+  }
+  .att-close-btn:hover { color: var(--danger); }
+
+  .bubble-attachments {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;
+  }
+  .bubble-att-item {
+    background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 7px;
+  }
+  .bubble-att-item.is-image { display: block; padding: 4px; }
+  .bubble-att-item img {
+    max-width: 280px; max-height: 180px; object-fit: contain; border-radius: 6px; display: block;
+    cursor: zoom-in;
+  }
+
   /* tool call blocks */
   .tool-block {
     border: 1px solid var(--border);
@@ -569,8 +622,15 @@
 
     <div class="dock">
       <div class="dock-inner">
+        <div class="attachments-preview" id="attachments-preview" style="display:none"></div>
         <div class="composer">
-          <textarea id="prompt" rows="1" placeholder="Message Synap…" autocomplete="off"></textarea>
+          <button class="attach-btn" id="attach-btn" type="button" title="Attach image or text file" aria-label="Attach file">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+            </svg>
+          </button>
+          <input type="file" id="file-input" style="display:none" accept="image/*,.txt,.md,.py,.json,.csv,.log,.yaml,.yml,.toml,.sh,.html,.js,.css,.sql" multiple>
+          <textarea id="prompt" rows="1" placeholder="Message Synap or drop images/files here…" autocomplete="off"></textarea>
           <select id="length-preset" title="Generation length">
             <option value="128">128 tokens</option>
             <option value="2048">2048 tokens</option>
@@ -583,7 +643,7 @@
             </svg>
           </button>
         </div>
-        <div class="dock-hint"><kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line</div>
+        <div class="dock-hint"><kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line · Drop or 📎 attach images &amp; files</div>
       </div>
     </div>
   </main>
@@ -608,6 +668,7 @@
     streaming: false,
     controller: null,
     frame: null,
+    pendingAttachments: [],
   };
 
   const el = {
@@ -636,6 +697,10 @@
     lengthPreset: document.getElementById("length-preset"),
     universesToggle: document.getElementById("universes-toggle"),
     universesBody: document.getElementById("universes-body"),
+    attachBtn: document.getElementById("attach-btn"),
+    fileInput: document.getElementById("file-input"),
+    attachmentsPreview: document.getElementById("attachments-preview"),
+    composer: document.querySelector(".composer"),
   };
 
   const STOP_ICON =
@@ -1162,6 +1227,12 @@
     }
   }
 
+  function formatBytes(bytes) {
+    if (!bytes || bytes < 1024) return (bytes || 0) + " B";
+    if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / 1048576).toFixed(1) + " MB";
+  }
+
   /* ---------------------------------------------------------------- render */
   function messageNode(message) {
     const node = document.createElement("div");
@@ -1173,11 +1244,28 @@
 
     const bubble = document.createElement("div");
     bubble.className = "bubble";
+
+    if (message.attachments && message.attachments.length) {
+      const attsContainer = document.createElement("div");
+      attsContainer.className = "bubble-attachments";
+      message.attachments.forEach(function (att) {
+        const item = document.createElement("div");
+        item.className = "bubble-att-item " + (att.file_type === "image" ? "is-image" : "");
+        if (att.file_type === "image") {
+          item.innerHTML = '<a href="' + escapeHtml(att.url) + '" target="_blank" rel="noopener"><img src="' + escapeHtml(att.url) + '" alt="' + escapeHtml(att.filename) + '" title="' + escapeHtml(att.filename) + '"></a>';
+        } else {
+          item.innerHTML = '📄 <b>' + escapeHtml(att.filename) + '</b> <span class="att-meta">(' + formatBytes(att.size_bytes) + ')</span>';
+        }
+        attsContainer.appendChild(item);
+      });
+      bubble.appendChild(attsContainer);
+    }
+
     const content = document.createElement("div");
     content.className = "content";
     if (message.role === "user") {
       const paragraph = document.createElement("p");
-      paragraph.textContent = message.content || "";
+      paragraph.textContent = message.display_content || message.content || "";
       content.appendChild(paragraph);
     } else {
       content.innerHTML = renderMarkdown(message.content || "");
@@ -1516,6 +1604,163 @@
     }
   });
 
+  /* ---------------------------------------------------------------- uploads & attachments */
+  function renderAttachmentPreview() {
+    if (!state.pendingAttachments.length) {
+      el.attachmentsPreview.innerHTML = "";
+      el.attachmentsPreview.style.display = "none";
+      return;
+    }
+    el.attachmentsPreview.innerHTML = "";
+    el.attachmentsPreview.style.display = "flex";
+
+    state.pendingAttachments.forEach(function (att, idx) {
+      const chip = document.createElement("div");
+      chip.className = "att-chip " + (att.file_type === "image" ? "is-image" : "");
+
+      if (att.file_type === "image") {
+        const thumb = document.createElement("img");
+        thumb.className = "att-thumb";
+        thumb.src = att.url;
+        thumb.alt = att.filename;
+        chip.appendChild(thumb);
+      } else {
+        const icon = document.createElement("span");
+        icon.textContent = "📄";
+        chip.appendChild(icon);
+      }
+
+      const info = document.createElement("div");
+      info.className = "att-info";
+      info.innerHTML = '<span class="att-title">' + escapeHtml(att.filename) + '</span>' +
+        '<span class="att-meta"><span>' + formatBytes(att.size_bytes) + '</span>' +
+        (att.ocr_available ? '<span class="att-badge">OCR Ready</span>' : '') + '</span>';
+      chip.appendChild(info);
+
+      if (att.ocr_available) {
+        const ocrBtn = document.createElement("button");
+        ocrBtn.className = "att-ocr-btn";
+        ocrBtn.type = "button";
+        ocrBtn.title = "Extract text from image using local Tesseract OCR";
+        ocrBtn.textContent = "⚡ OCR";
+        ocrBtn.addEventListener("click", function () {
+          executeQuickOcr(att, ocrBtn);
+        });
+        chip.appendChild(ocrBtn);
+      }
+
+      const closeBtn = document.createElement("button");
+      closeBtn.className = "att-close-btn";
+      closeBtn.type = "button";
+      closeBtn.title = "Remove attachment";
+      closeBtn.textContent = "×";
+      closeBtn.addEventListener("click", function () {
+        state.pendingAttachments.splice(idx, 1);
+        renderAttachmentPreview();
+      });
+      chip.appendChild(closeBtn);
+
+      el.attachmentsPreview.appendChild(chip);
+    });
+  }
+
+  async function uploadFile(file) {
+    if (!file) return;
+    const formData = new FormData();
+    formData.append("file", file);
+
+    try {
+      const response = await fetch("/api/upload", {
+        method: "POST",
+        body: formData,
+      });
+      if (!response.ok) throw new Error("Upload failed with HTTP " + response.status);
+      const data = await response.json();
+      state.pendingAttachments.push(data);
+      renderAttachmentPreview();
+    } catch (error) {
+      console.error("Upload error:", error);
+      alert("Error uploading " + file.name + ": " + error.message);
+    }
+  }
+
+  async function executeQuickOcr(att, btn) {
+    btn.disabled = true;
+    btn.textContent = "OCR...";
+    try {
+      const response = await fetch("/api/tools/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "ocr",
+          arguments: { image_path: att.file_path, language: "eng+spa" },
+          universe_id: state.universe,
+        }),
+      });
+      const res = await response.json();
+      if (res.status === "success" && res.text) {
+        const current = el.prompt.value.trim();
+        const extractedHeader = `[OCR ${att.filename}]:\n${res.text}`;
+        el.prompt.value = current ? current + "\n\n" + extractedHeader : extractedHeader;
+        autoGrow();
+        btn.textContent = "✓ Extracted";
+      } else {
+        alert("OCR error: " + (res.error || "No text detected"));
+        btn.textContent = "⚡ OCR";
+        btn.disabled = false;
+      }
+    } catch (err) {
+      alert("OCR request failed: " + err.message);
+      btn.textContent = "⚡ OCR";
+      btn.disabled = false;
+    }
+  }
+
+  el.attachBtn.addEventListener("click", function () {
+    el.fileInput.click();
+  });
+
+  el.fileInput.addEventListener("change", function (e) {
+    const files = Array.from(e.target.files || []);
+    files.forEach(uploadFile);
+    el.fileInput.value = "";
+  });
+
+  ["dragenter", "dragover"].forEach(function (eventName) {
+    el.composer.addEventListener(eventName, function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      el.composer.classList.add("drag-over");
+    });
+  });
+
+  ["dragleave", "drop"].forEach(function (eventName) {
+    el.composer.addEventListener(eventName, function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      el.composer.classList.remove("drag-over");
+    });
+  });
+
+  el.composer.addEventListener("drop", function (e) {
+    if (e.dataTransfer && e.dataTransfer.files) {
+      Array.from(e.dataTransfer.files).forEach(uploadFile);
+    }
+  });
+
+  el.prompt.addEventListener("paste", function (e) {
+    const items = (e.clipboardData || window.clipboardData).items || [];
+    for (let i = 0; i < items.length; i += 1) {
+      if (items[i].kind === "file") {
+        const file = items[i].getAsFile();
+        if (file) {
+          uploadFile(file);
+          e.preventDefault();
+        }
+      }
+    }
+  });
+
   /* ---------------------------------------------------------------- health */
   async function refreshHealth() {
     try {
@@ -1568,14 +1813,42 @@
   }
 
   async function send(text) {
-    if (state.streaming || !text.trim()) return;
+    if (state.streaming || (!text.trim() && !state.pendingAttachments.length)) return;
+
+    const attachments = state.pendingAttachments.slice();
+    state.pendingAttachments = [];
+    renderAttachmentPreview();
 
     let thread = activeThread();
     if (!thread) {
       thread = createThread();
     }
-    thread.messages.push({ role: "user", content: text, telemetry: null });
-    thread.title = thread.title === "New chat" ? threadTitle(text) : thread.title;
+
+    let promptWithAttachments = text.trim();
+    if (attachments.length) {
+      const parts = [];
+      attachments.forEach(function (att) {
+        if (att.file_type === "image") {
+          parts.push("[Attached Image: " + att.file_path + " (" + att.filename + ")]");
+        } else if (att.file_type === "text") {
+          parts.push("[Attached File: " + att.filename + "]\n```\n" + (att.content_snippet || "") + "\n```");
+        } else {
+          parts.push("[Attached File: " + att.file_path + " (" + att.filename + ")]");
+        }
+      });
+      promptWithAttachments = parts.join("\n\n") + (promptWithAttachments ? "\n\n" + promptWithAttachments : "");
+    }
+
+    const userMessage = {
+      role: "user",
+      content: promptWithAttachments,
+      display_content: text.trim(),
+      attachments: attachments,
+      telemetry: null,
+    };
+    thread.messages.push(userMessage);
+    const initialTitle = text || (attachments[0] && attachments[0].filename) || "Attached file";
+    thread.title = thread.title === "New chat" ? threadTitle(initialTitle) : thread.title;
     thread.updated_at = Date.now();
     state.messages = thread.messages;
     saveThreads();
@@ -1583,7 +1856,7 @@
     renderThreads();
 
     el.empty.style.display = "none";
-    const userNode = messageNode({ role: "user", content: text, telemetry: null });
+    const userNode = messageNode(userMessage);
     el.threadView.appendChild(userNode);
     const assistant = {
       role: "assistant",

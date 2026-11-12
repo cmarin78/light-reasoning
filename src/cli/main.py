@@ -749,6 +749,7 @@ def api(
     db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
     wal_path: str = typer.Option(DEFAULT_WAL_PATH, help="DuckDB episodic log path."),
     server_url: str = typer.Option(DEFAULT_SERVER_URL, help="llama-server base URL."),
+    uploads_dir: str = typer.Option("./data/uploads", help="Directory for uploaded attachments."),
 ) -> None:
     """Launch the OpenAI-compatible Synap Cognitive API Gateway."""
     import uvicorn
@@ -768,7 +769,12 @@ def api(
             border_style="green",
         )
     )
-    gateway_app = create_app(db_path=db_path, wal_path=wal_path, server_url=server_url)
+    gateway_app = create_app(
+        db_path=db_path,
+        wal_path=wal_path,
+        server_url=server_url,
+        uploads_dir=uploads_dir,
+    )
     uvicorn.run(gateway_app, host=host, port=port, log_level="info")
 
 

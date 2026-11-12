@@ -412,6 +412,61 @@ def test_empty_messages_are_rejected() -> None:
     assert status == 400
 
 
+def test_upload_file_endpoint_image() -> None:
+    """POST /api/upload must store an image and flag OCR readiness."""
+    import base64
+    fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b64 = base64.b64encode(fake_png).decode("ascii")
+    status, _headers, body = _request(
+        "POST",
+        "/api/upload",
+        payload={"filename": "sample_chart.png", "data": f"data:image/png;base64,{b64}"},
+    )
+    assert status == 200, f"Upload image returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["status"] == "ok"
+    assert data["file_type"] == "image"
+    assert data["ocr_available"] is True
+    assert os.path.isfile(data["file_path"])
+    assert data["size_bytes"] == len(fake_png)
+
+
+def test_upload_file_endpoint_text() -> None:
+    """POST /api/upload must store text and return content snippet."""
+    import base64
+    text_content = "Synap cognitive reasoning engine notes with dual-memory WAL."
+    b64 = base64.b64encode(text_content.encode("utf-8")).decode("ascii")
+    status, _headers, body = _request(
+        "POST",
+        "/api/upload",
+        payload={"filename": "architecture_notes.txt", "data": b64},
+    )
+    assert status == 200, f"Upload text returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["status"] == "ok"
+    assert data["file_type"] == "text"
+    assert data["ocr_available"] is False
+    assert text_content in (data.get("content_snippet") or "")
+
+
+def test_get_uploaded_file() -> None:
+    """GET /api/uploads/{filename} must serve the uploaded binary."""
+    import base64
+    content = b"Binary attachment payload verified"
+    b64 = base64.b64encode(content).decode("ascii")
+    status, _headers, body = _request(
+        "POST",
+        "/api/upload",
+        payload={"filename": "payload.txt", "data": b64},
+    )
+    assert status == 200
+    saved_name = json.loads(body)["saved_name"]
+
+    get_status, _headers, get_body = _request("GET", f"/api/uploads/{saved_name}")
+    assert get_status == 200
+    assert get_body == content
+
+
 def main() -> int:
     """Run the gateway checks without a test runner."""
     setup_module()
@@ -432,6 +487,9 @@ def main() -> int:
         test_chat_completions_streams_sse,
         test_chat_completions_non_streaming,
         test_empty_messages_are_rejected,
+        test_upload_file_endpoint_image,
+        test_upload_file_endpoint_text,
+        test_get_uploaded_file,
     )
     try:
         for check in checks:
