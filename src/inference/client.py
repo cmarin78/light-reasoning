@@ -258,16 +258,15 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
             recency_reminder = (
                 "\n\n[SYNTHESIS REMINDER: Base your answer on the [OBSERVATION] above. "
                 "When listing links, ONLY use exact `[Title](URL)` markdown links whose URL "
-                "is verified in `[OBSERVATION]`. Never invent URLs, GitHub repositories, or "
-                "unverified Helm/Docker commands.]"
+                "is verified in `[OBSERVATION]`. Never invent URLs, repositories, or "
+                "unverified package/CLI registries.]"
             )
         else:
             recency_reminder = (
                 "\n\n[TOOL GROUNDING REMINDER: Active tools are available. "
-                "If this turn asks to check online ('lo chequeaste online?', 'buscame'), "
-                "introduces a new project/tool/alternative (e.g. WireGuard, Headscale, Kind, Helm), "
-                "or asks for links, documentation, or installation/PoC steps not yet present in a "
-                "prior [OBSERVATION] for that exact topic, you MUST emit "
+                "If this turn asks to check online, introduces a new software project, library, "
+                "or open-source alternative, or asks for links, documentation, or installation/PoC "
+                "steps not yet present in a prior [OBSERVATION] for that exact topic, you MUST emit "
                 '`<tool_call>{"name": "web_search", "arguments": {"query": "..."}}</tool_call>` '
                 "FIRST before answering. Never guess URLs or CLI repositories from memory.]"
             )
