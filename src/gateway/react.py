@@ -457,7 +457,7 @@ def sanitize_markdown_links(text: str) -> str:
     if "](" not in text or "http" not in text:
         return text
     import urllib.parse
-    from mcp.tools.web_search import verify_source_url
+    from mcp.tools.web_search import resolve_live_url_for_label, verify_source_url
 
     def _replace(match: re.Match[str]) -> str:
         label = match.group("label")
@@ -482,6 +482,12 @@ def sanitize_markdown_links(text: str) -> str:
             if root_check.get("alive"):
                 canonical_root = str(root_check.get("url") or root_url)
                 return f"[{label}]({canonical_root})"
+        # Fallback: resolve the live URL for the label via SearXNG (e.g.
+        # [Headscale - GitHub](https://github.com/headscale/headscale) ->
+        # [Headscale - GitHub](https://github.com/juanfont/headscale))
+        resolved_url = resolve_live_url_for_label(label, url)
+        if resolved_url:
+            return f"[{label}]({resolved_url})"
         return label
 
     return _MD_LINK_RE.sub(_replace, text)

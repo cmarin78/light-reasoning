@@ -182,13 +182,34 @@ def _extract_text(event: Mapping[str, Any]) -> str:
     return ""
 
 
+def _last_turn_is_tool_observation(prompt: str) -> bool:
+    """Return True when the most recent buffered turn in Zone 3 is a tool observation."""
+    end_z3 = prompt.find("#<<<END_ZONE3>>>")
+    if end_z3 >= 0:
+        start_z3 = prompt.find("#<<<ZONE3_ROLLING_BUFFER>>>")
+        z3_slice = prompt[start_z3 if start_z3 >= 0 else 0 : end_z3]
+        last_role = ""
+        for line in z3_slice.splitlines():
+            if line.startswith("[USER] "):
+                last_role = "USER"
+            elif line.startswith("[ASSISTANT] "):
+                last_role = "ASSISTANT"
+            elif line.startswith("[TOOL] "):
+                last_role = "TOOL"
+            elif line.startswith("[SYSTEM] "):
+                last_role = "SYSTEM"
+        return last_role == "TOOL"
+    return "[OBSERVATION]" in prompt
+
+
 def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str:
     """Advertise the available tools inside the prompt.
 
     The raw ``/v1/completions`` endpoint ignores the OpenAI ``tools`` field,
     so the catalogue is injected into the system section of the ChatML
     prompt. The block is constant for a given tool set, so the cached prefix
-    stays stable across turns.
+    stays stable across turns, while a lightweight recency anchor at the end
+    of Zone 4 prevents long Zone 3 dialogue history from drowning out tool use.
     """
     if not tools:
         return prompt
@@ -227,8 +248,33 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
     )
     system_marker = "<|im_start|>system\n"
     if system_marker in prompt:
-        return prompt.replace(system_marker, system_marker + block, 1)
-    return block + prompt
+        injected = prompt.replace(system_marker, system_marker + block, 1)
+    else:
+        injected = block + prompt
+
+    assistant_tail = "<|im_end|>\n<|im_start|>assistant\n"
+    if assistant_tail in injected:
+        if _last_turn_is_tool_observation(injected):
+            recency_reminder = (
+                "\n\n[SYNTHESIS REMINDER: Base your answer on the [OBSERVATION] above. "
+                "When listing links, ONLY use exact `[Title](URL)` markdown links whose URL "
+                "is verified in `[OBSERVATION]`. Never invent URLs, GitHub repositories, or "
+                "unverified Helm/Docker commands.]"
+            )
+        else:
+            recency_reminder = (
+                "\n\n[TOOL GROUNDING REMINDER: Active tools are available. "
+                "If this turn asks to check online ('lo chequeaste online?', 'buscame'), "
+                "introduces a new project/tool/alternative (e.g. WireGuard, Headscale, Kind, Helm), "
+                "or asks for links, documentation, or installation/PoC steps not yet present in a "
+                "prior [OBSERVATION] for that exact topic, you MUST emit "
+                '`<tool_call>{"name": "web_search", "arguments": {"query": "..."}}</tool_call>` '
+                "FIRST before answering. Never guess URLs or CLI repositories from memory.]"
+            )
+        idx = injected.rfind(assistant_tail)
+        injected = injected[:idx] + recency_reminder + injected[idx:]
+
+    return injected
 
 
 def _extract_tool_calls(event: Mapping[str, Any]) -> list[dict[str, Any]]:

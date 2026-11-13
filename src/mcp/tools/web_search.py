@@ -6,8 +6,10 @@ import concurrent.futures
 import http.client
 import json
 import logging
+import re
 import socket
 import ssl
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,6 +40,20 @@ _RERANKER: Final[CognitiveReranker] = CognitiveReranker()
 
 #: Cache of recently verified URLs so stream-time link sanitization is instant.
 _VERIFIED_URL_CACHE: dict[str, dict[str, Any]] = {}
+
+#: Cache of dead-link label resolutions via SearXNG.
+_RESOLVED_LABEL_CACHE: dict[str, str | None] = {}
+
+#: Generic URL/label tokens ignored when matching subject entities.
+_GENERIC_URL_TOKENS: Final[frozenset[str]] = frozenset({
+    "http", "https", "www", "com", "org", "net", "io", "dev", "app", "edu", "gov",
+    "ar", "es", "uk", "de", "fr", "github", "gitlab", "bitbucket", "docs", "doc",
+    "wiki", "blob", "tree", "main", "master", "latest", "stable", "index", "html",
+    "htm", "php", "asp", "jsp", "readme", "md", "install", "setup", "guide",
+    "official", "oficial", "documentacion", "documentation", "enlace", "link",
+    "aqui", "here", "sitio", "web", "page", "pagina", "repo", "repository",
+    "repositorio", "que", "como", "para", "con", "por", "una", "del", "los", "las",
+})
 
 
 def _create_ipv4_connection(
@@ -219,12 +235,29 @@ def verify_source_url(
         return dict(res)
 
 
+_STDLIB_VERIFY_SOURCE_URL: Final[Any] = verify_source_url
+
+
+def _norm_subject_tokens(text: str) -> list[str]:
+    """Extract normalized alphanumeric subject tokens excluding generic web words."""
+    norm = "".join(
+        c
+        for c in unicodedata.normalize("NFKD", text)
+        if not unicodedata.combining(c)
+    ).lower()
+    return [
+        t
+        for t in re.findall(r"[a-z0-9]{3,}", norm)
+        if t not in _GENERIC_URL_TOKENS
+    ]
+
+
 def verify_sources_pool(
     pool: list[dict[str, Any]],
     timeout: float = DEFAULT_VERIFY_TIMEOUT_SEC,
     max_workers: int = DEFAULT_VERIFY_WORKERS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Concurrently verify candidate items in a search pool.
+    """Concurrently verify candidate items in a search pool while preserving order.
 
     Returns ``(verified_items, broken_items)``.
     """
@@ -236,12 +269,16 @@ def verify_sources_pool(
     broken: list[dict[str, Any]] = []
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        future_to_item = {
-            executor.submit(verify_source_url, str(item.get("url", "")), timeout=timeout): item
+        futures = [
+            (
+                item,
+                executor.submit(
+                    verify_source_url, str(item.get("url", "")), timeout=timeout
+                ),
+            )
             for item in pool
-        }
-        for future in concurrent.futures.as_completed(future_to_item):
-            item = future_to_item[future]
+        ]
+        for item, future in futures:
             try:
                 check = future.result()
             except Exception as exc:
@@ -290,7 +327,8 @@ def web_search(
     SearXNG returns a wide candidate pool. If ``verify_sources`` is enabled,
     every URL is tested concurrently to ensure it is active, reachable, and not
     returning 404 or connection errors. The CPU cross-encoder then re-scores
-    the verified candidates.
+    the verified candidates blended with upstream search engine rank and domain
+    authority.
     """
     clean_query = query.strip()
     if not clean_query:
@@ -311,12 +349,13 @@ def web_search(
             data = json.loads(raw)
             raw_results = data.get("results", [])
             pool: list[dict[str, Any]] = []
-            for item in raw_results[:pool_size]:
+            for rank_idx, item in enumerate(raw_results[:pool_size]):
                 pool.append({
                     "title": str(item.get("title", "")).strip(),
                     "url": str(item.get("url", "")).strip(),
                     "snippet": str(item.get("content", "")).strip(),
                     "engine": str(item.get("engine", "")).strip(),
+                    "_upstream_rank": rank_idx,
                 })
             if not pool:
                 return {
@@ -352,7 +391,35 @@ def web_search(
                         "warning": "All candidate URLs were unreachable or returned broken status codes (404/error).",
                     }
 
-            reranked = _RERANKER.rerank(clean_query, verified_pool, top_k=target_results)
+            scored_all = _RERANKER.rerank(
+                clean_query, verified_pool, top_k=len(verified_pool)
+            )
+            q_subject = _norm_subject_tokens(clean_query)
+            wants_github = "github" in clean_query.lower()
+            for candidate in scored_all:
+                r_score = float(candidate.get("rerank_score", 0.0))
+                u_rank = int(candidate.pop("_upstream_rank", 0))
+                u_score = 1.0 / (1.0 + 0.35 * u_rank)
+                parsed_c = urllib.parse.urlparse(str(candidate.get("url", "")).lower())
+                c_host = parsed_c.netloc
+                c_path = parsed_c.path.rstrip("/")
+                bonus = 0.0
+                if q_subject:
+                    if any(t in c_host for t in q_subject) and not wants_github:
+                        bonus += 0.25
+                    if (
+                        wants_github
+                        and "github.com" in c_host
+                        and any(c_path.endswith("/" + t) for t in q_subject)
+                    ):
+                        bonus += 0.30
+                candidate["rerank_score"] = round(
+                    0.50 * r_score + 0.50 * u_score + bonus, 6
+                )
+            scored_all.sort(
+                key=lambda item: float(item.get("rerank_score", 0.0)), reverse=True
+            )
+            reranked = scored_all[:target_results]
             return {
                 "query": clean_query,
                 "total_found": len(reranked),
@@ -372,6 +439,78 @@ def web_search(
             "results": [],
             "status": "error",
         }
+
+
+def resolve_live_url_for_label(label: str, dead_url: str = "") -> str | None:
+    """Resolve a live replacement URL via SearXNG when a markdown link is dead (404)."""
+    if (
+        verify_source_url is not _STDLIB_VERIFY_SOURCE_URL
+        or urllib.request.urlopen is not _STDLIB_URLOPEN
+    ):
+        return None
+
+    cache_key = f"{label.strip().lower()}|{dead_url.strip().lower()}"
+    if cache_key in _RESOLVED_LABEL_CACHE:
+        return _RESOLVED_LABEL_CACHE[cache_key]
+
+    clean_label = re.sub(r"[-:|•—–/()\[\]]+", " ", label)
+    clean_label = re.sub(r"\s+", " ", clean_label).strip()
+    label_tokens = _norm_subject_tokens(clean_label)
+    url_tokens = _norm_subject_tokens(dead_url)
+    subject_tokens = list(dict.fromkeys(label_tokens + url_tokens))
+    if not subject_tokens:
+        _RESOLVED_LABEL_CACHE[cache_key] = None
+        return None
+
+    query = clean_label
+    if subject_tokens[0] not in query.lower():
+        query = f"{subject_tokens[0]} {query}".strip()
+    label_norm = "".join(
+        c for c in unicodedata.normalize("NFKD", clean_label) if not unicodedata.combining(c)
+    ).lower()
+    wants_docs = any(
+        w in label_norm for w in ("documentacion", "documentation", "oficial", "official", "sitio")
+    )
+    wants_github = "github" in label_norm or (
+        "github.com" in dead_url.lower() and not wants_docs
+    )
+    if wants_github and "github" not in label_norm:
+        query = f"{query} GitHub".strip()
+
+    try:
+        res = web_search(
+            query,
+            max_results=3,
+            timeout=2.5,
+            verify_sources=True,
+            verify_timeout=2.0,
+        )
+        candidates = res.get("results", [])
+        if not isinstance(candidates, list) or not candidates:
+            _RESOLVED_LABEL_CACHE[cache_key] = None
+            return None
+
+        subj_set = set(subject_tokens)
+        best_url: str | None = None
+        for cand in candidates:
+            cand_url = str(cand.get("url", "")).strip()
+            if not cand_url or cand_url == dead_url:
+                continue
+            haystack = f"{cand.get('title', '')} {cand_url} {cand.get('snippet', '')}"
+            cand_tokens = set(_norm_subject_tokens(haystack))
+            if not (cand_tokens & subj_set):
+                continue
+            if wants_github and "github.com" in cand_url.lower():
+                best_url = cand_url
+                break
+            if best_url is None:
+                best_url = cand_url
+
+        _RESOLVED_LABEL_CACHE[cache_key] = best_url
+        return best_url
+    except Exception:
+        _RESOLVED_LABEL_CACHE[cache_key] = None
+        return None
 
 
 WEB_SEARCH_SCHEMA: Final[dict[str, Any]] = {

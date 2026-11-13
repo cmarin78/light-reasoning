@@ -563,7 +563,7 @@ def test_endpoint_streams_the_tool_events() -> None:
 
 def test_stream_parser_strips_dead_markdown_links() -> None:
     """When verify_links=True, live markdown links are kept and dead 404 links are stripped."""
-    from mcp.tools.web_search import _VERIFIED_URL_CACHE
+    from mcp.tools.web_search import _RESOLVED_LABEL_CACHE, _VERIFIED_URL_CACHE
 
     _VERIFIED_URL_CACHE["https://headscale.net/"] = {
         "url": "https://headscale.net/",
@@ -583,10 +583,15 @@ def test_stream_parser_strips_dead_markdown_links() -> None:
         "status_code": 404,
         "reason": "HTTP 404",
     }
+    _RESOLVED_LABEL_CACHE["repo roto|https://github.com/headscale/headscale"] = None
+    _RESOLVED_LABEL_CACHE["headscale - github|https://github.com/headscale/headscale"] = (
+        "https://github.com/juanfont/headscale"
+    )
     parser = ToolCallStreamParser(verify_links=True)
     chunks = [
         "Ver [Docs](https://head",
-        "scale.net/docs/) y [Repo roto](https://github.com/head",
+        "scale.net/docs/), [Headscale - GitHub](https://github.com/head",
+        "scale/headscale) y [Repo roto](https://github.com/head",
         "scale/headscale).",
     ]
     emitted = "".join(parser.feed(c) for c in chunks) + parser.flush()
@@ -595,12 +600,45 @@ def test_stream_parser_strips_dead_markdown_links() -> None:
         "dead sub-path on live dedicated domain must repair to canonical root URL",
     )
     check(
+        "[Headscale - GitHub](https://github.com/juanfont/headscale)" in emitted,
+        "dead 404 GitHub link must resolve to canonical live repo URL via SearXNG resolver",
+    )
+    check(
         "https://github.com/headscale/headscale" not in emitted,
         "dead 404 link URL on shared platform must be stripped",
     )
     check(
         "Repo roto" in emitted,
         "anchor text of dead link must be preserved",
+    )
+
+
+def test_inject_tool_catalog_recency_reminder() -> None:
+    """_inject_tool_catalog must place a recency grounding reminder before assistant turn."""
+    from inference.client import _inject_tool_catalog, format_chatml_prompt
+
+    tools = [{"function": {"name": "web_search", "description": "Search the web"}}]
+    raw_initial = (
+        "#<<<ZONE1_IMMUTABLE_PREFIX>>>\nsys\n#<<<END_ZONE1>>>\n"
+        "#<<<ZONE3_ROLLING_BUFFER>>>\n[USER] hi\n[ASSISTANT] hello\n#<<<END_ZONE3>>>\n"
+        "#<<<ZONE4_USER_PROMPT>>>\ny acerca de headscale?\n#<<<END_ZONE4>>>"
+    )
+    injected_initial = _inject_tool_catalog(format_chatml_prompt(raw_initial), tools)
+    check(
+        "[TOOL GROUNDING REMINDER:" in injected_initial,
+        "initial turn must include TOOL GROUNDING REMINDER in Zone 4",
+    )
+
+    raw_post_tool = (
+        "#<<<ZONE1_IMMUTABLE_PREFIX>>>\nsys\n#<<<END_ZONE1>>>\n"
+        "#<<<ZONE3_ROLLING_BUFFER>>>\n[USER] y acerca de headscale?\n"
+        "[TOOL] [OBSERVATION] tool=web_search status=success {}\n#<<<END_ZONE3>>>\n"
+        "#<<<ZONE4_USER_PROMPT>>>\ny acerca de headscale?\n#<<<END_ZONE4>>>"
+    )
+    injected_post_tool = _inject_tool_catalog(format_chatml_prompt(raw_post_tool), tools)
+    check(
+        "[SYNTHESIS REMINDER:" in injected_post_tool,
+        "post-tool turn must include SYNTHESIS REMINDER in Zone 4",
     )
 
 
