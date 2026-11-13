@@ -6,10 +6,12 @@ from .tools.host_cli import host_cli
 from .tools.ocr import ocr
 from .tools.web_search import verify_source, verify_source_url, web_search
 from .tools.workspace import (
+    workspace_exec,
     workspace_index,
     workspace_inspect,
     workspace_map,
     workspace_query,
+    workspace_write,
 )
 
 __all__ = [
@@ -25,4 +27,6 @@ __all__ = [
     "workspace_map",
     "workspace_query",
     "workspace_inspect",
+    "workspace_write",
+    "workspace_exec",
 ]

@@ -464,9 +464,17 @@ async def _react_stream(
             session.record_turn("ASSISTANT", assistant_text.strip(), universe_id)
             break
 
+        # Record the assistant's dialogue and explicit tool calls in Zone 3
+        # so the model maintains coherent reasoning lineage before observations.
+        cleaned_dialogue = strip_tool_calls(assistant_text, known_tools=default_registry.tool_names)
+        recorded_assistant_parts = [cleaned_dialogue] if cleaned_dialogue else []
+        for call in calls:
+            recorded_assistant_parts.append(
+                f'<tool_call>{json.dumps({"name": call.name, "arguments": call.arguments}, default=str)}</tool_call>'
+            )
         session.record_turn(
             "ASSISTANT",
-            strip_tool_calls(assistant_text, known_tools=default_registry.tool_names),
+            "\n".join(recorded_assistant_parts).strip(),
             universe_id,
         )
         for call in calls:

@@ -52,6 +52,8 @@ DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = (
     "workspace_map",
     "workspace_query",
     "workspace_inspect",
+    "workspace_write",
+    "workspace_exec",
 )
 
 #: Opening marker of the inline tool-call dialect.

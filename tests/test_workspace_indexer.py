@@ -325,3 +325,48 @@ def test_workspace_smart_active_root_and_fallback_resolution(tmp_path: Path) -> 
     insp = indexer.inspect("config.json")
     assert insp["status"] == "success"
     assert "synap-prod-ar" in insp["content"]
+
+
+def test_workspace_write_and_exec_integration(tmp_path: Path) -> None:
+    """workspace_write creates files and workspace_exec executes safe tests."""
+    ws_dir = tmp_path / "sandbox_project"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Write Python module
+    code = (
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b\n"
+    )
+    res_w1 = default_registry.execute(
+        "workspace_write",
+        {"file_path": "math_mod.py", "content": code, "workspace_path": str(ws_dir)},
+    )
+    assert res_w1["status"] == "success"
+    assert (ws_dir / "math_mod.py").is_file()
+
+    # 2. Write unit test
+    test_code = (
+        "import unittest\n"
+        "from math_mod import add\n\n"
+        "class TestMath(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        "        self.assertEqual(add(2, 3), 5)\n\n"
+        "if __name__ == '__main__':\n"
+        "    unittest.main()\n"
+    )
+    res_w2 = default_registry.execute(
+        "workspace_write",
+        {"file_path": "test_math.py", "content": test_code, "workspace_path": str(ws_dir)},
+    )
+    assert res_w2["status"] == "success"
+    assert (ws_dir / "test_math.py").is_file()
+
+    # 3. Execute test via workspace_exec
+    res_exec = default_registry.execute(
+        "workspace_exec",
+        {"command": "python3 -m unittest test_math.py", "workspace_path": str(ws_dir)},
+    )
+    assert res_exec["status"] == "success"
+    assert res_exec["exit_code"] == 0
+    assert "OK" in res_exec["stderr"] or "OK" in res_exec["stdout"]
+

@@ -524,6 +524,7 @@ class InferenceClient:
             "temperature": temperature,
             "stream": True,
             "cache_prompt": True,
+            "stop": ["<|im_end|>", "\n[TOOL]"],
         }
         if self.model:
             payload["model"] = self.model

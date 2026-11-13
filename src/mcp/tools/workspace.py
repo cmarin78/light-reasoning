@@ -60,6 +60,32 @@ def workspace_inspect(
     )
 
 
+def workspace_write(
+    file_path: str,
+    content: str,
+    workspace_path: str = ".",
+) -> dict[str, Any]:
+    """Create or overwrite a source file, test, script, or configuration within the workspace."""
+    return default_workspace_indexer.write_file(
+        file_path=file_path,
+        content=content,
+        workspace_path=workspace_path,
+    )
+
+
+def workspace_exec(
+    command: str,
+    workspace_path: str = ".",
+    timeout_sec: float = 30.0,
+) -> dict[str, Any]:
+    """Execute a verification, build, or test command (e.g. pytest, python3 -m unittest) in the workspace."""
+    return default_workspace_indexer.execute_in_workspace(
+        command=command,
+        workspace_path=workspace_path,
+        timeout_sec=timeout_sec,
+    )
+
+
 WORKSPACE_INDEX_SCHEMA: Final[dict[str, Any]] = {
     "type": "function",
     "function": {
@@ -190,6 +216,67 @@ WORKSPACE_INSPECT_SCHEMA: Final[dict[str, Any]] = {
                 },
             },
             "required": ["file_path"],
+        },
+    },
+}
+
+WORKSPACE_WRITE_SCHEMA: Final[dict[str, Any]] = {
+    "type": "function",
+    "function": {
+        "name": "workspace_write",
+        "description": (
+            "Create or overwrite a source file, test suite, script, or configuration file "
+            "within an authorized workspace directory (e.g. ~/Documents/Projects/...)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": "Relative or absolute path of the file to create or overwrite.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "The exact full text content to write into the file.",
+                },
+                "workspace_path": {
+                    "type": "string",
+                    "description": "Target workspace root directory path (default: '.').",
+                    "default": ".",
+                },
+            },
+            "required": ["file_path", "content"],
+        },
+    },
+}
+
+WORKSPACE_EXEC_SCHEMA: Final[dict[str, Any]] = {
+    "type": "function",
+    "function": {
+        "name": "workspace_exec",
+        "description": (
+            "Execute a build, test, compilation, or verification command (e.g. 'python3 -m unittest', "
+            "'pytest', 'python3 -m py_compile <file>') inside an authorized workspace."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Command string to run (e.g. 'pytest', 'python3 test_tetris.py').",
+                },
+                "workspace_path": {
+                    "type": "string",
+                    "description": "Target workspace root directory path (default: '.').",
+                    "default": ".",
+                },
+                "timeout_sec": {
+                    "type": "number",
+                    "description": "Timeout in seconds for execution (default: 30.0).",
+                    "default": 30.0,
+                },
+            },
+            "required": ["command"],
         },
     },
 }

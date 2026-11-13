@@ -1360,6 +1360,123 @@ class WorkspaceIndexer:
             "content": numbered_content,
         }
 
+    # ------------------------------------------------------------------
+    # File Operations & Verification: workspace_write & workspace_exec
+    # ------------------------------------------------------------------
+    def write_file(
+        self,
+        file_path: str,
+        content: str,
+        workspace_path: str | Path = ".",
+    ) -> dict[str, Any]:
+        """Safely create or overwrite a file within an authorized workspace."""
+        root = self._resolve_root(workspace_path)
+        cand = Path(file_path).expanduser()
+        target = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+
+        # Security check: ensure path is inside root, user's projects or workspace
+        authorized = (
+            target.is_relative_to(root)
+            or target.is_relative_to(Path.home() / "Documents" / "Projects")
+            or target.is_relative_to(Path.cwd().resolve())
+        )
+        if not authorized:
+            return {
+                "status": "error",
+                "error": f"Security boundary violation: target path {str(target)!r} is outside authorized project trees.",
+            }
+
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            return {
+                "status": "error",
+                "error": f"Failed to write file {str(target)!r}: {exc}",
+            }
+
+        lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
+        return {
+            "status": "success",
+            "file": str(target),
+            "bytes_written": len(content.encode("utf-8")),
+            "lines_written": lines,
+        }
+
+    def execute_in_workspace(
+        self,
+        command: str,
+        workspace_path: str | Path = ".",
+        timeout_sec: float = 30.0,
+    ) -> dict[str, Any]:
+        """Execute a safe build/test command (e.g. python3 -m pytest, py_compile) in workspace."""
+        import shlex
+        import subprocess
+
+        clean = command.strip()
+        if not clean:
+            return {"status": "error", "error": "Command cannot be empty"}
+
+        root = self._resolve_root(workspace_path)
+        if not root.is_dir():
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                return {"status": "error", "error": f"Cannot create workspace directory {str(root)!r}: {exc}"}
+
+        try:
+            parts = shlex.split(clean)
+        except Exception as exc:
+            return {"status": "error", "error": f"Invalid command syntax: {exc}"}
+
+        if not parts:
+            return {"status": "error", "error": "Empty parsed command"}
+
+        allowed_executables = frozenset({
+            "python", "python3", "pytest", "mypy", "ruff", "flake8", "node", "npm",
+            "cargo", "go", "gcc", "g++", "make", "ls", "cat", "find",
+        })
+        exe = parts[0].lower().split("/")[-1]
+        if exe not in allowed_executables:
+            return {
+                "status": "error",
+                "error": f"Security boundary violation: {exe!r} is not an authorized workspace test/build executable.",
+            }
+
+        blocked_patterns = frozenset({"rm ", "mkfs", "dd ", "shutdown", "reboot", ">/dev/", ":(){"})
+        lower_cmd = clean.lower()
+        for blk in blocked_patterns:
+            if blk in lower_cmd:
+                return {
+                    "status": "error",
+                    "error": f"Security boundary violation: command contains prohibited pattern {blk!r}",
+                }
+
+        try:
+            proc = subprocess.run(
+                parts,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            return {
+                "status": "success" if proc.returncode == 0 else "error",
+                "exit_code": proc.returncode,
+                "stdout": proc.stdout[:16384],
+                "stderr": proc.stderr[:16384],
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "error",
+                "error": f"Command timed out after {timeout_sec:.1f} seconds",
+            }
+        except Exception as exc:
+            return {
+                "status": "error",
+                "error": f"Execution error: {exc}",
+            }
+
 
 #: Shared singleton workspace indexer instance.
 default_workspace_indexer: Final[WorkspaceIndexer] = WorkspaceIndexer()

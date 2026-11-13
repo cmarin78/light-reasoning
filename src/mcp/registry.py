@@ -19,14 +19,18 @@ from .tools.web_search import (
     web_search,
 )
 from .tools.workspace import (
+    WORKSPACE_EXEC_SCHEMA,
     WORKSPACE_INDEX_SCHEMA,
     WORKSPACE_INSPECT_SCHEMA,
     WORKSPACE_MAP_SCHEMA,
     WORKSPACE_QUERY_SCHEMA,
+    WORKSPACE_WRITE_SCHEMA,
+    workspace_exec,
     workspace_index,
     workspace_inspect,
     workspace_map,
     workspace_query,
+    workspace_write,
 )
 
 logger = logging.getLogger("synap.mcp.registry")
@@ -58,6 +62,8 @@ class MCPRegistry:
         self.register("workspace_map", workspace_map, WORKSPACE_MAP_SCHEMA)
         self.register("workspace_query", workspace_query, WORKSPACE_QUERY_SCHEMA)
         self.register("workspace_inspect", workspace_inspect, WORKSPACE_INSPECT_SCHEMA)
+        self.register("workspace_write", workspace_write, WORKSPACE_WRITE_SCHEMA)
+        self.register("workspace_exec", workspace_exec, WORKSPACE_EXEC_SCHEMA)
 
     @property
     def tool_names(self) -> list[str]:
