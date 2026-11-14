@@ -249,6 +249,11 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
         "and its verified URLs or commands are NOT already present in an [OBSERVATION] in this conversation, "
         "you MUST call `web_search` FIRST before answering. NEVER guess URLs, GitHub orgs/repos, Docker images, "
         "or CLI commands from memory, and NEVER list plain-text bullet items under 'enlaces' without a verified URL.\n"
+        "WORKSPACE ACTION RULE: Whenever the user asks to create, modify, write, test, or execute code or "
+        "files in a local directory or workspace (e.g. 'escribi aca', 'guarda en el directorio', 'testea tu codigo'): "
+        "1. You MUST invoke `workspace_write` to write the files to disk. NEVER print code in text and pretend you saved it. "
+        "2. You MUST invoke `workspace_exec` (or `docker_sandbox`) to execute and verify the code/tests. "
+        "NEVER claim you tested in sandbox without a real tool [OBSERVATION].\n"
         "For general knowledge, mathematics, physical laws, or encyclopedic definitions "
         "(such as algebra, Maxwell equations, gradient vector, biological terms), answer directly "
         "from internal knowledge without calling tools, unless the user explicitly requests live data, URLs, or web searching.\n"
@@ -271,12 +276,10 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
         else:
             recency_reminder = (
                 "\n\n[TOOL GROUNDING REMINDER: Active tools are available. "
-                "If this turn asks to check online, introduces a new software project, library, "
-                "or open-source alternative, or asks for links, documentation, or installation/PoC "
-                "steps not yet present in a prior [OBSERVATION] for that exact topic, you MUST emit "
-                '`<tool_call>{"name": "web_search", "arguments": {"query": "..."}}</tool_call>` '
-                "FIRST before answering. For general science, mathematics, or conceptual definitions, "
-                "answer directly without tools unless explicit verification is requested.]"
+                "If this turn asks to write, save, or test code in a workspace, you MUST emit "
+                '`<tool_call>{"name": "workspace_write", ...}</tool_call>` or `workspace_exec` FIRST. '
+                "If it asks for online software/docs/links, emit `<tool_call>{\"name\": \"web_search\", ...}</tool_call>`. "
+                "For general science, mathematics, or conceptual definitions, answer directly without tools.]"
             )
         idx = injected.rfind(assistant_tail)
         injected = injected[:idx] + recency_reminder + injected[idx:]
