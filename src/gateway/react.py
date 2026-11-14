@@ -62,10 +62,26 @@ TOOL_CALL_MARKER: Final[str] = "<tool_call>"
 #: Closing marker of the inline tool-call dialect.
 TOOL_CALL_END: Final[str] = "</tool_call>"
 
-#: Longest prefix of the marker that may still be completed by the next chunk.
-_MARKER_PREFIXES: Final[tuple[str, ...]] = tuple(
-    TOOL_CALL_MARKER[:index] for index in range(1, len(TOOL_CALL_MARKER) + 1)
+#: Longest prefix of the markers that may still be completed by the next chunk.
+_TAG_PREFIXES: Final[tuple[str, ...]] = tuple(
+    sorted(
+        set(
+            tag[:i]
+            for tag in (
+                TOOL_CALL_MARKER,
+                TOOL_CALL_END,
+                "<toolcall>",
+                "</toolcall>",
+                "<call>",
+                "</call>",
+            )
+            for i in range(1, len(tag) + 1)
+        ),
+        key=len,
+        reverse=True,
+    )
 )
+_MARKER_PREFIXES: Final[tuple[str, ...]] = _TAG_PREFIXES
 
 
 @dataclass(frozen=True)
@@ -186,13 +202,13 @@ def parse_tool_call_block(
 
 
 def _build_bare_tool_pattern(tools: tuple[str, ...]) -> re.Pattern[str]:
-    """Compile the regex matching bare or bracketed/parenthesized tool calls."""
+    """Compile the regex matching bare, bracketed, or corrupted tool calls."""
     tools_pipe = "|".join(re.escape(t) for t in tools)
     return re.compile(
         rf"(?:^|(?<=[\s\n]))(?:"
         rf"(?:[\(\[\`\*]+\s*)?(?P<bare_name>{tools_pipe})(?:\s*[\)\]\`\*]+)?\s*(?:[\(\:]\s*)?\{{"
         rf"|"
-        rf"(?:```(?:json)?\s*)?\{{\s*\"(?:name|tool)\"\s*:\s*\"(?P<json_name>{tools_pipe})\""
+        rf"(?:```(?:json)?\s*|[A-Za-z0-9_]{{1,16}}[\s:]*)?\{{\s*(?:\"(?:name|tool)\"\s*:\s*\"(?P<json_name>{tools_pipe})\"|\"function\"\s*:\s*\{{\s*\"name\"\s*:\s*\"(?P<fn_name>{tools_pipe})\")"
         rf")"
     )
 
@@ -211,7 +227,7 @@ def _scan_bare_tool_calls(
         m = pattern.search(text, pos)
         if not m:
             break
-        tool_name = m.group("bare_name") or m.group("json_name")
+        tool_name = m.group("bare_name") or m.group("json_name") or m.group("fn_name")
         start_idx = m.start()
         brace_pos = text.find("{", start_idx)
         if brace_pos < 0:
@@ -226,6 +242,13 @@ def _scan_bare_tool_calls(
                 fence_idx = text.find("```", end_idx)
                 if fence_idx >= 0:
                     end_idx = fence_idx + 3
+            trailing = text[end_idx:].lstrip()
+            for tag in (TOOL_CALL_END, "</toolcall>", "</call>"):
+                if trailing.startswith(tag):
+                    tag_idx = text.find(tag, end_idx)
+                    if tag_idx >= 0:
+                        end_idx = tag_idx + len(tag)
+                    break
             raw_block = text[start_idx:end_idx]
             call = parse_tool_call_block(raw_block, default_name=tool_name)
             if call is not None:
@@ -320,11 +343,20 @@ def parse_openai_tool_calls(payload: Mapping[str, Any]) -> list[ToolCall]:
     return calls
 
 
+def strip_role_markers(text: str) -> str:
+    """Remove hallucinated chat/role markers like [TOOL], [OBSERVATION], [ASSISTANT]."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"(?m)^\s*\[OBSERVATION\b.*$\n?", "", text)
+    cleaned = re.sub(r"(?m)^\s*\[(?:TOOL|ASSISTANT|USER|SYSTEM)\b[^\]]*\]\s*", "", cleaned)
+    return cleaned.strip()
+
+
 def strip_tool_calls(
     text: str,
     known_tools: Sequence[str] | None = None,
 ) -> str:
-    """Remove both inline <tool_call> tags and bare tool-call blocks from text."""
+    """Remove both inline <tool_call> tags, bare tool-call blocks, and role markers."""
     if not text:
         return ""
     tools = tuple(known_tools) if known_tools is not None else DEFAULT_KNOWN_TOOLS
@@ -334,7 +366,7 @@ def strip_tool_calls(
         text,
         flags=re.DOTALL,
     )
-    cleaned = re.sub(r"</?tool_call>", "", cleaned)
+    cleaned = re.sub(r"</?(?:tool_call|toolcall|call)>", "", cleaned)
 
     pattern = _build_bare_tool_pattern(tools)
     while True:
@@ -354,9 +386,17 @@ def strip_tool_calls(
                 fence_idx = cleaned.find("```", end_idx)
                 if fence_idx >= 0:
                     end_idx = fence_idx + 3
+            trailing = cleaned[end_idx:].lstrip()
+            for tag in (TOOL_CALL_END, "</toolcall>", "</call>"):
+                if trailing.startswith(tag):
+                    tag_idx = cleaned.find(tag, end_idx)
+                    if tag_idx >= 0:
+                        end_idx = tag_idx + len(tag)
+                    break
             cleaned = cleaned[:start_idx] + cleaned[end_idx:]
         else:
             break
+    cleaned = strip_role_markers(cleaned)
     return cleaned.strip()
 
 
@@ -530,6 +570,8 @@ class ToolCallStreamParser:
         remainder = self._drain(final=True)
         remainder += self._buffer
         self._buffer = ""
+        remainder = re.sub(r"</?(?:tool_call|toolcall|call)>", "", remainder)
+        remainder = strip_role_markers(remainder)
         return (
             sanitize_markdown_links(remainder)
             if (self._verify_links and remainder)
@@ -537,6 +579,18 @@ class ToolCallStreamParser:
         )
 
     def _drain(self, final: bool) -> str:
+        # 0. Clean standalone tags or role markers at buffer head
+        while True:
+            m_tag = re.match(r"^\s*</?(?:tool_call|toolcall|call)>\s*", self._buffer)
+            if m_tag:
+                self._buffer = self._buffer[m_tag.end():]
+                continue
+            m_role = re.match(r"^\s*\[(?:TOOL|OBSERVATION|ASSISTANT|USER|SYSTEM)\b[^\]]*\]\s*", self._buffer)
+            if m_role:
+                self._buffer = self._buffer[m_role.end():]
+                continue
+            break
+
         # 1. Standard <tool_call> marker
         index = self._buffer.find(TOOL_CALL_MARKER)
         if index >= 0:
@@ -567,7 +621,7 @@ class ToolCallStreamParser:
         if m:
             head = self._buffer[: m.start()]
             tool_start = m.start()
-            tool_name = m.group("bare_name") or m.group("json_name")
+            tool_name = m.group("bare_name") or m.group("json_name") or m.group("fn_name")
             brace_pos = self._buffer.find("{", tool_start)
             json_str, json_end = extract_balanced_json(self._buffer[brace_pos:])
             if json_str is not None:
@@ -578,6 +632,13 @@ class ToolCallStreamParser:
                     fence_idx = self._buffer.find("```", end_pos)
                     if fence_idx >= 0:
                         end_pos = fence_idx + 3
+                trailing = self._buffer[end_pos:].lstrip()
+                for tag in (TOOL_CALL_END, "</toolcall>", "</call>"):
+                    if trailing.startswith(tag):
+                        tag_idx = self._buffer.find(tag, end_pos)
+                        if tag_idx >= 0:
+                            end_pos = tag_idx + len(tag)
+                        break
                 raw_block = self._buffer[tool_start:end_pos]
                 call = parse_tool_call_block(raw_block, default_name=tool_name)
                 if call is not None:
@@ -593,6 +654,13 @@ class ToolCallStreamParser:
                         fence_idx = self._buffer.find("```", end_pos)
                         if fence_idx >= 0:
                             end_pos = fence_idx + 3
+                    trailing = self._buffer[end_pos:].lstrip()
+                    for tag in (TOOL_CALL_END, "</toolcall>", "</call>"):
+                        if trailing.startswith(tag):
+                            tag_idx = self._buffer.find(tag, end_pos)
+                            if tag_idx >= 0:
+                                end_pos = tag_idx + len(tag)
+                            break
                     call = parse_tool_call_block(
                         self._buffer[tool_start:end_pos],
                         default_name=tool_name,
@@ -603,7 +671,7 @@ class ToolCallStreamParser:
                     return head + self._drain(final)
                 out = self._buffer
                 self._buffer = ""
-                return out
+                return re.sub(r"</?(?:tool_call|toolcall|call)>", "", out)
 
             self._buffer = self._buffer[tool_start:]
             return head
@@ -611,7 +679,7 @@ class ToolCallStreamParser:
         if final:
             out = self._buffer
             self._buffer = ""
-            return out
+            return re.sub(r"</?(?:tool_call|toolcall|call)>", "", out)
 
         # 3. Check in-flight candidate prefixes at the buffer tail
         keep = 0
@@ -639,18 +707,14 @@ class ToolCallStreamParser:
                             keep = max(keep, len(cand))
 
         if not keep:
-            json_tail_candidates = [
-                '{"name":', '{"name": ', '{"name"', '{"name',
-                '{"tool":', '{"tool": ', '{"tool"', '{"tool',
-                '{"', '{',
-                '```json\n{', '```json\n', '```json', '```\n{', '```\n', '```'
-            ]
-            for cand in json_tail_candidates:
-                if self._buffer.endswith(cand):
-                    pos = len(self._buffer) - len(cand)
-                    if pos == 0 or self._buffer[pos - 1].isspace():
-                        keep = max(keep, len(cand))
-                        break
+            m_tail = re.search(
+                r"(?:^|(?<=[\s\n]))(?:```(?:json)?\s*|[A-Za-z0-9_]{1,16}[\s:]*)?(?:\{|\{\"[^\"]*\"?|\{\s*\"(?:name|tool)\"[^}]*)$",
+                self._buffer,
+            )
+            if m_tail:
+                keep = len(self._buffer) - m_tail.start()
+            elif not self.calls and len(self._buffer) <= 8 and not any(c.isspace() for c in self._buffer):
+                keep = len(self._buffer)
 
         if not keep and self._verify_links:
             m_link = _INCOMPLETE_MD_LINK_RE.search(self._buffer)
@@ -665,8 +729,8 @@ class ToolCallStreamParser:
         if keep:
             out = self._buffer[:-keep]
             self._buffer = self._buffer[-keep:]
-            return out
+            return re.sub(r"</?(?:tool_call|toolcall|call)>", "", out)
 
         out = self._buffer
         self._buffer = ""
-        return out
+        return re.sub(r"</?(?:tool_call|toolcall|call)>", "", out)

@@ -2862,6 +2862,10 @@
         toolHost._synapBlocks = toolHost._synapBlocks || {};
         toolHost._synapBlocks[String(event.tool || "")] = block;
       }
+      // When a tool call is executed, clear any speculative pre-tool text
+      // so the post-observation synthesis starts with a clean slate.
+      content.dataset.raw = "";
+      content.innerHTML = "";
       return;
     }
     if (event.type === "tool_call_result") {
@@ -2883,6 +2887,13 @@
     const choice = (event.choices || [])[0];
     if (!choice) return;
     const delta = choice.delta || {};
+    if (delta.reset) {
+      const raw = delta.content || "";
+      content.dataset.raw = raw;
+      content.innerHTML = renderMarkdown(raw);
+      scheduleRender(content);
+      return;
+    }
     if (typeof delta.content === "string" && delta.content.length) {
       // The accumulated text lives on the node so every frame sees the
       // running total (a string parameter would be copied by value).

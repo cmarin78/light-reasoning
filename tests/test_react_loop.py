@@ -642,15 +642,100 @@ def test_inject_tool_catalog_recency_reminder() -> None:
     )
 
 
+def test_parses_corrupted_tool_prefixes() -> None:
+    """Qwen/Llama tokenization artifacts like ICFc{ or IxCFc{ must be parsed and stripped."""
+    s1 = 'ICFc{"name": "web_search", "arguments": {"query": "redes neuronales convolucionales"}}</tool_call>'
+    calls1 = parse_tool_calls(s1)
+    check(len(calls1) == 1, "ICFc prefix must be parsed as a tool call")
+    check(calls1[0].name == "web_search", "tool name must be extracted")
+    check(calls1[0].arguments == {"query": "redes neuronales convolucionales"}, "arguments must match")
+    check(strip_tool_calls(s1) == "", "corrupted call must be completely stripped")
+
+    s2 = 'IxCFc{"name": "web_search", "arguments": {"query": "cuantos granos de arena hay en el mundo?"}}</tool_call>'
+    calls2 = parse_tool_calls(s2)
+    check(len(calls2) == 1, "IxCFc prefix must be parsed as a tool call")
+    check(calls2[0].name == "web_search", "tool name must be extracted")
+    check(calls2[0].arguments == {"query": "cuantos granos de arena hay en el mundo?"}, "arguments must match")
+    check(strip_tool_calls(s2) == "", "corrupted call must be completely stripped")
+
+
+def test_stream_parser_handles_corrupted_prefixes_chunked() -> None:
+    """Streaming chunked tokens with corrupted prefixes must not leak raw JSON or tags."""
+    stream_input = 'ICFc{"name": "web_search", "arguments": {"query": "redes neuronales convolucionales"}}</tool_call>'
+    parser = ToolCallStreamParser()
+    emitted = ""
+    for i in range(0, len(stream_input), 3):
+        chunk = stream_input[i : i + 3]
+        emitted += parser.feed(chunk)
+    emitted += parser.flush()
+
+    check(emitted == "", f"stream parser must not leak raw tool call or tags, got {emitted!r}")
+    check(len(parser.calls) == 1, "stream parser must extract the tool call")
+    check(parser.calls[0].name == "web_search", "extracted tool call name matches")
+    check(
+        parser.calls[0].arguments == {"query": "redes neuronales convolucionales"},
+        "extracted tool arguments match",
+    )
+
+
+def test_strip_tool_calls_removes_role_markers() -> None:
+    """Leaked role markers like [TOOL] or [OBSERVATION] must be cleanly removed."""
+    raw = (
+        "[TOOL]\n"
+        "[OBSERVATION] tool=web_search status=success {}\n"
+        "Here is the synthesized answer.\n"
+        "[ASSISTANT] Continued response."
+    )
+    cleaned = strip_tool_calls(raw)
+    check("[TOOL]" not in cleaned, "[TOOL] must be stripped")
+    check("[OBSERVATION]" not in cleaned, "[OBSERVATION] must be stripped")
+    check("[ASSISTANT]" not in cleaned, "[ASSISTANT] must be stripped")
+    check("Here is the synthesized answer." in cleaned, "useful content preserved")
+    check("Continued response." in cleaned, "continued content preserved")
+
+
+def test_react_loop_emits_reset_frame_on_tool_call() -> None:
+    """When a tool is called, the loop must emit a reset frame and record clean turns in Zone 3."""
+    session = FakeSession(
+        scripts=[
+            'Draft thinking... ICFc{"name": "web_search", "arguments": {"query": "test"}}</tool_call>',
+            "Clean final synthesis based on results.",
+        ]
+    )
+    session.client.scripts = session.scripts
+    frames = asyncio.run(_collect_frames(session))
+
+    resets = [
+        f
+        for f in frames
+        if (f.get("choices") or [{}])[0].get("delta", {}).get("reset") is True
+    ]
+    check(len(resets) == 1, "a reset frame must be emitted when a tool call occurs")
+
+    assistant_turns = [
+        content for role, content in session.turns if role == "ASSISTANT"
+    ]
+    check(len(assistant_turns) == 2, f"expected 2 assistant turns, got {len(assistant_turns)}")
+    # First turn must only contain the tool call, not the draft thinking
+    check("<tool_call>" in assistant_turns[0], "tool call must be recorded in Zone 3")
+    check("Draft thinking" not in assistant_turns[0], "draft thinking must not contaminate Zone 3")
+    # Second turn must be the clean final synthesis
+    check("Clean final synthesis" in assistant_turns[1], "final synthesis recorded in Zone 3")
+
+
 def main() -> int:
     """Run the checks without a test runner."""
     checks: Final[Sequence[Any]] = (
         test_parses_inline_tool_call,
         test_parses_tool_call_variants,
         test_parses_openai_tool_calls,
+        test_parses_corrupted_tool_prefixes,
         test_stream_parser_holds_back_the_markup,
+        test_stream_parser_handles_corrupted_prefixes_chunked,
+        test_strip_tool_calls_removes_role_markers,
         test_react_loop_executes_the_tool_and_feeds_back,
         test_react_loop_respects_the_iteration_limit,
+        test_react_loop_emits_reset_frame_on_tool_call,
         test_observation_format,
         test_tool_events,
         test_endpoint_streams_the_tool_events,

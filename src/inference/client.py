@@ -245,6 +245,9 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
         "and its verified URLs or commands are NOT already present in an [OBSERVATION] in this conversation, "
         "you MUST call `web_search` FIRST before answering. NEVER guess URLs, GitHub orgs/repos, Docker images, "
         "or CLI commands from memory, and NEVER list plain-text bullet items under 'enlaces' without a verified URL.\n"
+        "For general knowledge, mathematics, physical laws, or encyclopedic definitions "
+        "(such as algebra, Maxwell equations, gradient vector, biological terms), answer directly "
+        "from internal knowledge without calling tools, unless the user explicitly requests live data, URLs, or web searching.\n"
     )
     system_marker = "<|im_start|>system\n"
     if system_marker in prompt:
@@ -268,7 +271,8 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
                 "or open-source alternative, or asks for links, documentation, or installation/PoC "
                 "steps not yet present in a prior [OBSERVATION] for that exact topic, you MUST emit "
                 '`<tool_call>{"name": "web_search", "arguments": {"query": "..."}}</tool_call>` '
-                "FIRST before answering. Never guess URLs or CLI repositories from memory.]"
+                "FIRST before answering. For general science, mathematics, or conceptual definitions, "
+                "answer directly without tools unless explicit verification is requested.]"
             )
         idx = injected.rfind(assistant_tail)
         injected = injected[:idx] + recency_reminder + injected[idx:]
@@ -524,7 +528,14 @@ class InferenceClient:
             "temperature": temperature,
             "stream": True,
             "cache_prompt": True,
-            "stop": ["<|im_end|>", "\n[TOOL]"],
+            "stop": [
+                "<|im_end|>",
+                "\n[TOOL]",
+                "\n[OBSERVATION]",
+                "\n[USER]",
+                "\n[ASSISTANT]",
+                "\n[SYSTEM]",
+            ],
         }
         if self.model:
             payload["model"] = self.model

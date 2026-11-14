@@ -449,8 +449,29 @@ async def _react_stream(
         calls = list(parser.calls)
         calls.extend(_openai_calls(session.client.last_tool_calls))
         if not calls:
-            session.record_turn("ASSISTANT", assistant_text.strip(), universe_id)
+            clean_final = strip_tool_calls(
+                assistant_text, known_tools=default_registry.tool_names
+            )
+            session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
             break
+
+        # If a tool was invoked, emit a reset frame so speculative or cut-off
+        # conversational text streamed before the call does not duplicate or pollute
+        # the post-observation synthesis in the client view.
+        reset_event = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created_time,
+            "model": model_name,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": "", "reset": True},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield f"data: {json.dumps(reset_event)}\n\n"
 
         if iteration >= max_iterations:
             # Safety valve: stop the loop, penalize active heuristics, and record turn.
@@ -461,17 +482,19 @@ async def _react_stream(
                         session.procedural.record_outcome(
                             recipe_id=rec_id, success=False, penalty_delta=1.0
                         )
-            session.record_turn("ASSISTANT", assistant_text.strip(), universe_id)
+            clean_safety = strip_tool_calls(
+                assistant_text, known_tools=default_registry.tool_names
+            )
+            session.record_turn("ASSISTANT", clean_safety.strip(), universe_id)
             break
 
-        # Record the assistant's dialogue and explicit tool calls in Zone 3
-        # so the model maintains coherent reasoning lineage before observations.
-        cleaned_dialogue = strip_tool_calls(assistant_text, known_tools=default_registry.tool_names)
-        recorded_assistant_parts = [cleaned_dialogue] if cleaned_dialogue else []
-        for call in calls:
-            recorded_assistant_parts.append(
-                f'<tool_call>{json.dumps({"name": call.name, "arguments": call.arguments}, default=str)}</tool_call>'
-            )
+        # Record explicit tool calls in Zone 3 so the model maintains coherent
+        # reasoning lineage before observations, without contaminating the buffer
+        # with speculative pre-tool text.
+        recorded_assistant_parts = [
+            f'<tool_call>{json.dumps({"name": call.name, "arguments": call.arguments}, default=str)}</tool_call>'
+            for call in calls
+        ]
         session.record_turn(
             "ASSISTANT",
             "\n".join(recorded_assistant_parts).strip(),
