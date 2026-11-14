@@ -8,15 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import shutil
 import sys
+import tempfile
 import time
 from typing import Callable, Any
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+from cli.chat_session import ChatSession  # noqa: E402
 from inference.client import (  # noqa: E402
     InferenceClient,
     SimulatedTransport,
+    _last_turn_is_tool_observation,
 )
 from inference.context_assembler import (  # noqa: E402
     DEAD_END_MARKER,
@@ -348,6 +353,260 @@ def test_inference_client() -> None:
     check(client.last_metrics is not None, "the client must expose the last metrics")
 
 
+# ----------------------------------------------------------------------
+# Zone 3: ordinal question indexing
+# ----------------------------------------------------------------------
+def _indexed_turns() -> list[dict[str, Any]]:
+    """Return a dialogue with interleaved tool rounds and question ordinals."""
+    script: list[tuple[str, str, int | None]] = [
+        ("USER", "¿Cuál fue la primera pregunta que te hice?", 1),
+        ("ASSISTANT", "La primera pregunta fue sobre el grafo de razonamiento.", None),
+        ("TOOL", "[OBSERVATION] tool=web_search status=success {}", None),
+        ("ASSISTANT", "Buscando la segunda pregunta en el historial.", None),
+        ("USER", "¿Cuál fue la segunda pregunta que te hice?", 2),
+        ("ASSISTANT", "La segunda pregunta fue sobre el búfer rodante.", None),
+        ("TOOL", "[OBSERVATION] tool=workspace_map status=success {}", None),
+        ("USER", "¿Y la tercera?", 3),
+    ]
+    monitor = EvictionMonitor(token_limit=100_000)
+    turns: list[dict[str, Any]] = []
+    for index, (role, content, question_index) in enumerate(script):
+        monitor.add_turn(
+            f"t{index}",
+            role,
+            content,
+            1_700_000_000_000 + index,
+            question_index,
+        )
+        turn: dict[str, Any] = {
+            "id": f"t{index}",
+            "role": role,
+            "content": content,
+            "tokens": monitor.count_tokens(content),
+            "timestamp": 1_700_000_000_000 + index,
+        }
+        if question_index is not None:
+            turn["question_index"] = question_index
+        turns.append(turn)
+    return turns
+
+
+def _questions_by_ordinal(zone_three: str) -> dict[int, str]:
+    """Return the user questions of a rendered Zone 3, keyed by their ordinal."""
+    questions: dict[int, str] = {}
+    pattern = re.compile(r"^\[USER q=(?P<ordinal>\d+)\] (?P<text>.*)$")
+    for line in zone_three.splitlines():
+        match = pattern.match(line)
+        if match is not None:
+            questions[int(match.group("ordinal"))] = match.group("text")
+    return questions
+
+
+def test_zone3_renders_the_question_ordinals() -> None:
+    """The user turns of Zone 3 must carry their 1-based question ordinal."""
+    assembler = ContextAssembler()
+    text, _tokens, dropped = assembler.render_buffer(_indexed_turns(), 10_000)
+    check(dropped == 0, "no turn must be dropped inside the budget")
+
+    check("[USER q=1]" in text, "the first question must be rendered as [USER q=1]")
+    check("[USER q=2]" in text, "the second question must be rendered as [USER q=2]")
+    check("[USER q=3]" in text, "the third question must be rendered as [USER q=3]")
+    check(
+        "[ASSISTANT] " in text,
+        "the assistant turns must keep the plain role marker",
+    )
+    check("[TOOL] " in text, "the tool observations must keep the plain role marker")
+    check(
+        "[ASSISTANT q=" not in text and "[TOOL q=" not in text,
+        "only the user turns may carry an ordinal",
+    )
+    check(
+        "q=N marks the Nth question" in text,
+        "Zone 3 must explain the ordinal convention",
+    )
+
+
+def test_zone3_ordinal_lookup_with_tool_rounds() -> None:
+    """The ordinals must survive the interleaved tool rounds of the ReAct loop."""
+    assembler = ContextAssembler()
+    text, _tokens, _dropped = assembler.render_buffer(_indexed_turns(), 10_000)
+    questions = _questions_by_ordinal(text)
+
+    check(
+        sorted(questions) == [1, 2, 3],
+        f"the buffer must expose the three questions, got {sorted(questions)}",
+    )
+    check(
+        questions[1] == "¿Cuál fue la primera pregunta que te hice?",
+        f"the first question must resolve to its own text, got {questions.get(1)!r}",
+    )
+    check(
+        questions[2] == "¿Cuál fue la segunda pregunta que te hice?",
+        f"the second question must resolve to its own text, got {questions.get(2)!r}",
+    )
+    check(
+        questions[3] == "¿Y la tercera?",
+        f"the third question must resolve to its own text, got {questions.get(3)!r}",
+    )
+
+
+def test_zone3_ordinals_are_absolute_across_evictions() -> None:
+    """The ordinals must not be renumbered when the older turns are evicted."""
+    monitor = EvictionMonitor(token_limit=3)
+    turns: list[dict[str, Any]] = []
+    for index, content in enumerate(["pregunta uno", "pregunta dos", "pregunta tres"]):
+        monitor.add_turn(
+            f"turn_{index}",
+            "USER",
+            content,
+            1_700_000_000_000 + index,
+            index + 1,
+        )
+    resident = monitor.get_active_buffer()
+    assembler = ContextAssembler()
+    text, _tokens, _dropped = assembler.render_buffer(resident, 10_000)
+    questions = _questions_by_ordinal(text)
+
+    check(
+        1 not in questions,
+        "the evicted question must not reappear in the buffer",
+    )
+    check(
+        questions.get(3) == "pregunta tres",
+        f"the surviving question must keep its absolute ordinal, got {questions}",
+    )
+
+
+def test_zone3_ordinals_preserve_the_budget_and_the_prefix() -> None:
+    """The index metadata must not break the accounting nor the prefix cache."""
+    assembler = ContextAssembler()
+    indexed = _indexed_turns()
+    plain = [{key: value for key, value in turn.items() if key != "question_index"} for turn in indexed]
+
+    with_index, tokens_with_index, _dropped = assembler.render_buffer(indexed, 10_000)
+    without_index, tokens_without_index, _dropped = assembler.render_buffer(plain, 10_000)
+
+    exact = assembler.count_tokens(with_index)
+    check(
+        tokens_with_index >= exact,
+        f"the estimate must never under-count: {tokens_with_index} < {exact}",
+    )
+    check(
+        tokens_with_index > tokens_without_index,
+        "the ordinal metadata must be accounted for",
+    )
+    check(
+        assembler.count_tokens(without_index) <= tokens_without_index,
+        "the estimate must never under-count without the metadata",
+    )
+
+    # Zone 1 is the cached prefix: it must stay byte-identical.
+    with_manifest = assembler.assemble_context(MANIFEST, _subgraph(), indexed, "q")
+    plain_manifest = assembler.assemble_context(MANIFEST, _subgraph(), plain, "q")
+    check(
+        extract_zone(with_manifest, 1) == extract_zone(plain_manifest, 1),
+        "Zone 1 must be byte-identical with and without the ordinal metadata",
+    )
+    check(
+        prefix_digest(with_manifest) == prefix_digest(plain_manifest),
+        "the prefix digest must not change with the ordinal metadata",
+    )
+
+    # The whole context must still fit the deterministic budget.
+    zones = assembler.validate_budget(with_manifest)
+    check(
+        zones["within_budget"] == 1,
+        f"the indexed context must stay inside the budget: {zones}",
+    )
+
+
+def test_tool_observation_detection_survives_the_ordinals() -> None:
+    """The synthesis reminder must still fire with the indexed role markers."""
+    tool_last = "\n".join(
+        [
+            "#<<<ZONE3_ROLLING_BUFFER>>>",
+            "# q=N marks the Nth question asked by the user.",
+            "[USER q=1] primera pregunta",
+            "[ASSISTANT] respuesta",
+            "[TOOL] [OBSERVATION] tool=web_search status=success",
+            "#<<<END_ZONE3>>>",
+        ]
+    )
+    check(
+        _last_turn_is_tool_observation(tool_last) is True,
+        "a tool observation must still be detected after an indexed user turn",
+    )
+
+    user_last = "\n".join(
+        [
+            "#<<<ZONE3_ROLLING_BUFFER>>>",
+            "[TOOL] [OBSERVATION] tool=web_search status=success",
+            "[USER q=2] segunda pregunta",
+            "#<<<END_ZONE3>>>",
+        ]
+    )
+    check(
+        _last_turn_is_tool_observation(user_last) is False,
+        "an indexed user turn must not be mistaken for a tool observation",
+    )
+
+
+def test_session_counts_only_the_questions_of_the_user(workdir: str = "") -> None:
+    """The session must ordinal the user questions and nothing else."""
+    directory = workdir or tempfile.mkdtemp(prefix="synap-ordinal-")
+    session = ChatSession(
+        universe_id="univ-ordinal",
+        db_path=os.path.join(directory, "graph"),
+        wal_path=os.path.join(directory, "wal.duckdb"),
+        offline_simulation=True,
+    )
+    try:
+        session.record_turn("USER", "primera pregunta", "univ-ordinal")
+        session.record_turn("ASSISTANT", "primera respuesta", "univ-ordinal")
+        session.record_turn("TOOL", "[OBSERVATION] tool=web_search status=success", "univ-ordinal")
+        session.record_turn("ASSISTANT", "<tool_call>{\"name\": \"web_search\"}</tool_call>", "univ-ordinal")
+        session.record_turn("USER", "segunda pregunta", "univ-ordinal")
+        session.record_turn("USER", "tercera pregunta", "univ-ordinal")
+
+        buffer = session.monitor_for("univ-ordinal").get_active_buffer()
+        indexed = [
+            (turn["role"], turn.get("question_index"))
+            for turn in buffer
+        ]
+        check(
+            indexed
+            == [
+                ("USER", 1),
+                ("ASSISTANT", None),
+                ("TOOL", None),
+                ("ASSISTANT", None),
+                ("USER", 2),
+                ("USER", 3),
+            ],
+            f"only the user turns must carry an ordinal, got {indexed}",
+        )
+
+        text, _tokens, _dropped = session.assembler.render_buffer(buffer, 10_000)
+        questions = _questions_by_ordinal(text)
+        check(
+            questions == {1: "primera pregunta", 2: "segunda pregunta", 3: "tercera pregunta"},
+            f"the rendered ordinals must match the questions, got {questions}",
+        )
+
+        # A new conversation restarts the ordinals.
+        session.reset_universe("univ-ordinal")
+        session.record_turn("USER", "nueva conversación", "univ-ordinal")
+        buffer = session.monitor_for("univ-ordinal").get_active_buffer()
+        check(
+            buffer[0].get("question_index") == 1,
+            "a reset universe must restart the question ordinals at one",
+        )
+    finally:
+        session.close()
+        if not workdir:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
 def _run_checks(checks: "list[Callable[[], None]]") -> None:
     """Run the checks, collecting the failures for the script-mode summary."""
     for check_call in checks:
@@ -365,6 +624,12 @@ def main() -> int:
             test_budget_compliance,
             test_server_command,
             test_inference_client,
+            test_zone3_renders_the_question_ordinals,
+            test_zone3_ordinal_lookup_with_tool_rounds,
+            test_zone3_ordinals_are_absolute_across_evictions,
+            test_zone3_ordinals_preserve_the_budget_and_the_prefix,
+            test_tool_observation_detection_survives_the_ordinals,
+            test_session_counts_only_the_questions_of_the_user,
         ]
     )
 

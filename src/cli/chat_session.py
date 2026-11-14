@@ -254,6 +254,10 @@ class ChatSession:
 
         self._monitors: dict[str, EvictionMonitor] = {universe_id: self.eviction}
         self._turn_counts: dict[str, int] = {universe_id: 0}
+        # Per-universe counter of the questions asked by the user. It only
+        # advances on USER turns, so tool observations and intermediate
+        # assistant turns never consume an ordinal.
+        self._question_counts: dict[str, int] = {}
         self.multiverse.start_session(universe_id, f"Session {universe_id}")
         self._indexed_concepts = 0
         self.reindex_concepts()
@@ -302,6 +306,8 @@ class ChatSession:
         monitor = self.monitor_for(universe_id)
         monitor.clear()
         self._turn_counts[universe_id] = 0
+        # A new conversation restarts the question ordinals at one.
+        self._question_counts[universe_id] = 0
         if universe_id == self.universe_id:
             self.turn_count = 0
             self.eviction = monitor
@@ -610,8 +616,15 @@ class ChatSession:
         self._turn_counts[universe_id] = count + 1
         if universe_id == self.universe_id:
             self.turn_count = count + 1
+        # Only the questions of the user carry an ordinal: the tool
+        # observations and the intermediate assistant turns of the ReAct
+        # loop are not questions and must not shift the numbering.
+        question_index: int | None = None
+        if role.upper() == "USER":
+            question_index = self._question_counts.get(universe_id, 0) + 1
+            self._question_counts[universe_id] = question_index
         evicted = monitor.add_turn(
-            turn_id, role, content, int(time.time() * 1000)
+            turn_id, role, content, int(time.time() * 1000), question_index
         )
         if evicted:
             # Non-blocking hand-off: the pipeline digests the turns in the

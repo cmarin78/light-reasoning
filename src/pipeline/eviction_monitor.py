@@ -116,11 +116,15 @@ class EvictionMonitor:
         role: str,
         content: str,
         timestamp: int,
+        question_index: int | None = None,
     ) -> list[dict[str, Any]]:
         """Append a turn and evict the oldest turns until the buffer fits.
 
         Returns the evicted turns, oldest first. Each evicted turn carries
-        ``id``, ``role``, ``content``, ``tokens`` and ``timestamp``.
+        ``id``, ``role``, ``content``, ``tokens`` and ``timestamp``. User
+        turns additionally carry ``question_index``: the 1-based ordinal of
+        the question inside the conversation, stored with the turn so the
+        numbering survives the eviction of the older turns.
         """
         tokens = self._counter.count(content)
         entry: dict[str, Any] = {
@@ -130,6 +134,8 @@ class EvictionMonitor:
             "tokens": tokens,
             "timestamp": int(timestamp),
         }
+        if question_index is not None:
+            entry["question_index"] = int(question_index)
         evicted: list[dict[str, Any]] = []
         with self._lock:
             self._buffer.append(entry)

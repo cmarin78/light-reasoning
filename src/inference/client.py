@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -165,6 +166,14 @@ class LlamaServerTransport:
                     yield text
 
 
+#: Role markers of a buffered turn. The user turns may carry the question
+#: ordinal (``[USER q=3]``), so the marker is matched with its optional
+#: attributes instead of a literal prefix.
+_ROLE_MARKER_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^\[(?P<role>TOOL|OBSERVATION|ASSISTANT|USER|SYSTEM)\b[^\]]*\]\s"
+)
+
+
 def _extract_text(event: Mapping[str, Any]) -> str:
     """Extract the text delta of a streamed event."""
     choices = event.get("choices")
@@ -190,14 +199,9 @@ def _last_turn_is_tool_observation(prompt: str) -> bool:
         z3_slice = prompt[start_z3 if start_z3 >= 0 else 0 : end_z3]
         last_role = ""
         for line in z3_slice.splitlines():
-            if line.startswith("[USER] "):
-                last_role = "USER"
-            elif line.startswith("[ASSISTANT] "):
-                last_role = "ASSISTANT"
-            elif line.startswith("[TOOL] "):
-                last_role = "TOOL"
-            elif line.startswith("[SYSTEM] "):
-                last_role = "SYSTEM"
+            match = _ROLE_MARKER_PATTERN.match(line)
+            if match is not None:
+                last_role = match.group("role")
         return last_role == "TOOL"
     return "[OBSERVATION]" in prompt
 

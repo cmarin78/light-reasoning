@@ -55,7 +55,49 @@ cache can be reused.
   the cache-invariance rule forbids. The prompt draws from a reserved slice
   (4,096 tokens) instead.
 
-### 2.3 Token accounting
+### 2.3 Zone 3 — ordinal question indexing
+
+Zone 3 renders the conversational turns with an explicit role marker. The user
+turns additionally carry the 1-based ordinal of the question inside the
+conversation, so the model can answer ordinal meta-questions (*"¿cuál fue la
+segunda pregunta que te hice?"*) by reading the buffer instead of counting
+the messages — a count that the ReAct tool rounds make ambiguous, because
+every tool call adds an assistant turn and a `[TOOL]` observation.
+
+```
+#<<<ZONE3_ROLLING_BUFFER>>>
+
+# q=N marks the Nth question asked by the user; assistant and tool turns are not questions.
+[USER q=1] ¿Qué es el grafo de razonamiento de Synap?
+[ASSISTANT] El grafo de razonamiento …
+[TOOL] [OBSERVATION] tool=web_search status=success {"results": []}
+[USER q=2] Ahora explícame qué es un búfer rodante de contexto.
+[ASSISTANT] Un búfer rodante …
+#<<<END_ZONE3>>>
+```
+
+Design rules:
+
+* **The ordinal is assigned when the turn is recorded**, not when the buffer is
+  rendered. `ChatSession` keeps a per-universe counter that only advances on
+  `USER` turns, and the value is stored with the turn
+  (`question_index`). A render-time counter would renumber the surviving
+  questions after the eviction of the older ones (`q=1` would become the
+  third question of the conversation), which is exactly the off-by-one the
+  indexing is meant to remove.
+* **Only the questions of the user consume an ordinal.** The assistant turns
+  and the `[TOOL]` observations of the ReAct loop keep the plain role marker,
+  so a tool round never shifts the numbering.
+* The ordinals are **absolute**: after `reset_universe` (a new conversation)
+  the counter restarts at one.
+* The zone opens with a one-line legend. It is a `#` comment, not a role
+  marker, so it never interferes with the role detection of the buffered
+  turns.
+* The role-marker parsers are tolerant of the attributes: the synthesis
+  reminder of the inference client matches `[USER q=3]` exactly like
+  `[USER]`, so the tool-observation detection keeps working.
+
+### 2.4 Token accounting
 
 The assembly path must stay under 5 ms for a full 60k context, so:
 
@@ -63,7 +105,11 @@ The assembly path must stay under 5 ms for a full 60k context, so:
 * Zone 2 is counted exactly (the frontier is capped at a few hundred rows).
 * Zone 3 reuses the token counts computed by the eviction monitor and adds a
   conservative per-turn overhead; counting 31,520 tokens of dialogue directly
-  costs ~8 ms, which alone would blow the budget.
+  costs ~8 ms, which alone would blow the budget. The question ordinal adds
+  its own conservative overhead (`_QUESTION_INDEX_OVERHEAD_TOKENS`, 4 tokens
+  per indexed user turn: the rendered prefix grows from `[USER] ` to
+  `[USER q=123] `), and the legend is counted exactly. The estimate therefore
+  never under-counts the rendered zone.
 * `validate_budget` performs the exact, zone-by-zone accounting on the
   rendered prompt and raises `ContextBudgetError` above the 52,000-token
   input budget.

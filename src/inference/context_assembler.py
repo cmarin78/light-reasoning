@@ -58,6 +58,19 @@ TOTAL_CONTEXT_TOKENS: Final[int] = 60_000
 #: Conservative token overhead of the ``[ROLE] `` prefix of a buffered turn.
 _TURN_OVERHEAD_TOKENS: Final[int] = 6
 
+#: Conservative token overhead of the ``q=N`` ordinal of an indexed user turn.
+#: The rendered prefix grows from ``[USER] `` (3 tokens) to ``[USER q=123] ``
+#: (7 tokens), so the per-turn estimate must cover the difference.
+_QUESTION_INDEX_OVERHEAD_TOKENS: Final[int] = 4
+
+#: Legend explaining the question ordinal convention of Zone 3. It is a
+#: comment line (not a role marker) so it never interferes with the role
+#: detection of the buffered turns.
+_QUESTION_INDEX_LEGEND: Final[str] = (
+    "# q=N marks the Nth question asked by the user; assistant and tool turns "
+    "are not questions."
+)
+
 #: Conservative token overhead of the zone markers and headers.
 _ZONE_MARKER_TOKENS: Final[int] = 24
 
@@ -88,6 +101,25 @@ class ZoneBudget:
     def total_tokens(self) -> int:
         """Total working-context budget including the generation headroom."""
         return self.input_tokens + self.headroom_tokens
+
+
+def _question_index(turn: Mapping[str, Any]) -> int | None:
+    """Return the question ordinal carried by a turn, or ``None``.
+
+    Only the turns of the user carry an ordinal: the assistant turns and the
+    tool observations of the ReAct loop are not questions, so they never
+    consume an ordinal and never render a ``q=`` marker.
+    """
+    if str(turn.get("role", "USER")).upper() != "USER":
+        return None
+    raw = turn.get("question_index")
+    if raw is None:
+        return None
+    try:
+        index = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return index if index >= 1 else None
 
 
 class ContextAssembler:
@@ -295,6 +327,12 @@ class ContextAssembler:
         tokens of dialogue costs ~8 ms, which alone would blow the 5 ms
         assembly budget. The per-turn overhead of the ``[ROLE] `` prefix is
         added conservatively so the estimate never under-counts.
+
+        User turns are rendered as ``[USER q=N] …`` where ``N`` is the 1-based
+        ordinal of the question inside the conversation. The ordinal is
+        stored with the turn (not computed here) so it stays truthful after
+        the eviction of the older turns; the assistant turns and the tool
+        observations keep the plain role marker.
         """
         lines: list[str] = [ZONE_MARKERS[3], ""]
         kept: list[dict[str, Any]] = []
@@ -305,21 +343,33 @@ class ContextAssembler:
             content = str(turn.get("content", ""))
             turn_tokens = int(turn.get("tokens", 0)) or self.count_tokens(content)
             turn_tokens += _TURN_OVERHEAD_TOKENS
+            if _question_index(turn) is not None:
+                turn_tokens += _QUESTION_INDEX_OVERHEAD_TOKENS
             if budget_tokens > 0 and used + turn_tokens > budget_tokens:
                 dropped += 1
                 continue
             kept.append(dict(turn))
             used += turn_tokens
+        indexed = any(_question_index(turn) is not None for turn in kept)
+        if indexed:
+            lines.append(_QUESTION_INDEX_LEGEND)
         for turn in kept:
             role = str(turn.get("role", "USER")).upper()
             content = str(turn.get("content", ""))
-            lines.append(f"[{role}] {content}")
+            index = _question_index(turn)
+            if index is not None:
+                lines.append(f"[{role} q={index}] {content}")
+            else:
+                lines.append(f"[{role}] {content}")
         if not kept:
             lines.append("[SYSTEM] (rolling buffer empty)")
         lines.append("#<<<END_ZONE3>>>")
         lines.append("")
         text = "\n".join(lines)
         tokens = used + _ZONE_MARKER_TOKENS
+        if indexed:
+            # The legend is a line of the zone: its newline is part of the cost.
+            tokens += self.count_tokens(_QUESTION_INDEX_LEGEND + "\n")
         return text, tokens, dropped
 
     # ------------------------------------------------------------------

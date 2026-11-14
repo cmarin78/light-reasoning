@@ -60,6 +60,13 @@ turn recorded in the EvictionMonitor → evicted turns → AsyncExtractionPipeli
 * **Background** — the turn is appended to the rolling buffer; once the
   31,520-token watermark is exceeded, the evicted turns are handed to the
   asynchronous extraction pipeline with a non-blocking enqueue.
+* **Question ordinals** — the session keeps a per-universe counter that only
+  advances on `USER` turns and stores the value with the turn
+  (`question_index`). Zone 3 renders it as `[USER q=N]`, which lets the model
+  answer ordinal meta-questions ("¿cuál fue la segunda pregunta que te
+  hice?") deterministically; the tool observations and the intermediate
+  assistant turns never consume an ordinal. See
+  [Phase 3 Context Engine](07_phase3_context_engine_implementation.md).
 * **Offline fallback** — when `llama-server` does not answer on
   `/health`, the session transparently switches to `SimulatedTransport`
   (RTX 4060 Ti envelope: 2,200 tok/s prefill, 45 ms cached-prefix advance,
