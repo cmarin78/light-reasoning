@@ -52,6 +52,14 @@ logger = logging.getLogger("synap.gateway")
 
 DEFAULT_MODEL_NAME: Final[str] = "synap-reasoning-engine"
 
+#: Message streamed when the ReAct loop leaves through the safety valve
+#: without any usable synthesis (the model only emitted a dead tool call).
+#: Without it the client would keep an empty answer bubble.
+SAFETY_VALVE_FALLBACK: Final[str] = (
+    "No fue posible completar la verificación externa en el límite de iteraciones. "
+    "He sintetizado la mejor respuesta disponible."
+)
+
 #: Directory holding the embedded single page application.
 STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
 
@@ -415,36 +423,10 @@ async def _react_stream(
             safe = parser.feed(chunk)
             assistant_text += chunk
             if safe:
-                event = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created_time,
-                    "model": model_name,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": safe},
-                            "finish_reason": None,
-                        }
-                    ],
-                }
-                yield f"data: {json.dumps(event)}\n\n"
+                yield _content_frame(completion_id, created_time, model_name, safe)
         tail = parser.flush()
         if tail:
-            event = {
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created_time,
-                "model": model_name,
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": {"content": tail},
-                        "finish_reason": None,
-                    }
-                ],
-            }
-            yield f"data: {json.dumps(event)}\n\n"
+            yield _content_frame(completion_id, created_time, model_name, tail)
 
         calls = list(parser.calls)
         calls.extend(_openai_calls(session.client.last_tool_calls))
@@ -455,9 +437,34 @@ async def _react_stream(
             session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
             break
 
-        # If a tool was invoked, emit a reset frame so speculative or cut-off
-        # conversational text streamed before the call does not duplicate or pollute
-        # the post-observation synthesis in the client view.
+        if iteration >= max_iterations:
+            # Safety valve: the tool calls of this round are never executed, so
+            # no reset frame is emitted. A reset here would wipe the answer
+            # bubble without any post-observation synthesis to replace it.
+            if hasattr(session, "procedural"):
+                for rec in getattr(prepared, "procedural_heuristics", []):
+                    rec_id = rec.get("id")
+                    if rec_id:
+                        session.procedural.record_outcome(
+                            recipe_id=rec_id, success=False, penalty_delta=1.0
+                        )
+            clean_safety = strip_tool_calls(
+                assistant_text, known_tools=default_registry.tool_names
+            )
+            if not clean_safety.strip():
+                # The model only emitted a dead tool call: the client would end
+                # up with an empty bubble, so a fallback synthesis is streamed.
+                clean_safety = SAFETY_VALVE_FALLBACK
+                yield _content_frame(
+                    completion_id, created_time, model_name, clean_safety
+                )
+            session.record_turn("ASSISTANT", clean_safety.strip(), universe_id)
+            break
+
+        # A tool is about to be executed, so a reset frame is emitted to drop
+        # the speculative or cut-off conversational text streamed before the
+        # call: it would otherwise duplicate or pollute the post-observation
+        # synthesis in the client view.
         reset_event = {
             "id": completion_id,
             "object": "chat.completion.chunk",
@@ -472,21 +479,6 @@ async def _react_stream(
             ],
         }
         yield f"data: {json.dumps(reset_event)}\n\n"
-
-        if iteration >= max_iterations:
-            # Safety valve: stop the loop, penalize active heuristics, and record turn.
-            if hasattr(session, "procedural"):
-                for rec in getattr(prepared, "procedural_heuristics", []):
-                    rec_id = rec.get("id")
-                    if rec_id:
-                        session.procedural.record_outcome(
-                            recipe_id=rec_id, success=False, penalty_delta=1.0
-                        )
-            clean_safety = strip_tool_calls(
-                assistant_text, known_tools=default_registry.tool_names
-            )
-            session.record_turn("ASSISTANT", clean_safety.strip(), universe_id)
-            break
 
         # Record explicit tool calls in Zone 3 so the model maintains coherent
         # reasoning lineage before observations, without contaminating the buffer
@@ -557,6 +549,29 @@ def _openai_calls(raw_calls: Sequence[Any]) -> list[ToolCall]:
                 parsed = {str(key): value for key, value in decoded.items()}
         calls.append(ToolCall(name=name, arguments=parsed, raw=json.dumps(raw, default=str)))
     return calls
+
+
+def _content_frame(
+    completion_id: str,
+    created_time: int,
+    model_name: str,
+    content: str,
+) -> str:
+    """Render an assistant text chunk as an SSE frame."""
+    event = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created_time,
+        "model": model_name,
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"content": content},
+                "finish_reason": None,
+            }
+        ],
+    }
+    return f"data: {json.dumps(event)}\n\n"
 
 
 def _tool_frame(

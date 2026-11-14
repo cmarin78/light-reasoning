@@ -82,6 +82,15 @@ the interface stays fully functional offline.
    the generation resumes so the model can synthesise the final answer from
    the evidence — at most **5** tool rounds per request.
 
+Before a tool runs, the gateway emits a `delta.reset` frame so the client
+drops the speculative text streamed before the call (the answer is
+synthesised again from the observation). The reset is only emitted for
+rounds that actually execute a tool: the safety round (`iteration ==
+max_iterations`, where the tool catalogue is withheld) never resets the
+client buffer, and when the model answers that round with a dead tool call
+only, the gateway streams `SAFETY_VALVE_FALLBACK` and records it as the
+`ASSISTANT` turn. The user never ends up with an empty answer bubble.
+
 The tool catalogue is injected into the ChatML system section of the prompt
 (the raw `/v1/completions` endpoint ignores the OpenAI `tools` field); the
 block is constant for a given tool set, so the cached prefix stays stable.

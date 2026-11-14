@@ -35,6 +35,9 @@ python -m venv .venv
 
 PYTHONPATH=src .venv/bin/python -m uvicorn gateway.server:create_app --factory --port 8000
                                   # embedded web UI on http://127.0.0.1:8000/
+
+.venv/bin/python tests/benchmark_grounding_battery.py   # grounding / tool-calling precision report
+.venv/bin/python -m pytest tests/benchmark_grounding_battery.py -v
 ```
 
 The CLI falls back to the offline simulator automatically when no
@@ -199,3 +202,4 @@ Explore the complete foundational architecture and development guides:
 - [14. Universal Workspace Indexer & Multi-Format Explorer](docs/architecture/14_universal_workspace_indexer_architecture.md) - Tri-modal indexing (KùzuDB + DuckDB + USearch) and 3-tier progressive zoom for exploring massive codebases, CSV, JSON, and text datasets.
 - [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - Phased rollout and KPI metrics.
 - [QA & Stress Testing Framework](docs/testing/01_stress_and_quality_framework.md) - Cognitive NIAH, VRAM saturation, latency benchmarks.
+- [Grounding Battery](docs/testing/02_grounding_battery.md) - Tool-calling precision benchmark: theoretical prompts must not trigger a tool, live software prompts must be grounded.

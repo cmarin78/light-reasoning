@@ -49,3 +49,8 @@ ignore_missing_imports = true
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "live: exercises a running Synap Gateway (skipped when it is unreachable)",
+]

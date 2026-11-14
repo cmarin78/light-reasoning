@@ -30,7 +30,11 @@ from gateway.react import (  # noqa: E402
     tool_event_result,
     tool_event_start,
 )
-from gateway.server import _react_stream, create_app  # noqa: E402
+from gateway.server import (  # noqa: E402
+    SAFETY_VALVE_FALLBACK,
+    _react_stream,
+    create_app,
+)
 from inference.client import InferenceMetrics  # noqa: E402
 from mcp.registry import default_registry  # noqa: E402
 
@@ -427,6 +431,129 @@ def test_react_loop_respects_the_iteration_limit() -> None:
     )
 
 
+def _visible_text(frames: list[dict[str, Any]]) -> str:
+    """Return the text the chat view shows: a reset frame clears the bubble."""
+    visible = ""
+    for frame in frames:
+        choice = (frame.get("choices") or [{}])[0]
+        delta = choice.get("delta") or {}
+        if delta.get("reset") is True:
+            visible = ""
+            continue
+        content = delta.get("content")
+        if isinstance(content, str):
+            visible += content
+    return visible
+
+
+def _reset_frames(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the frames carrying a ``delta.reset`` marker."""
+    return [
+        frame
+        for frame in frames
+        if (frame.get("choices") or [{}])[0].get("delta", {}).get("reset") is True
+    ]
+
+
+def test_safety_valve_streams_a_fallback_answer() -> None:
+    """Exhausting the iteration budget must still deliver a visible answer."""
+    executions: list[str] = []
+
+    def looping_tool(**kwargs: Any) -> dict[str, Any]:
+        executions.append("call")
+        return {"status": "success", "output": "again"}
+
+    tool_call = (
+        TOOL_CALL_MARKER
+        + json.dumps({"name": "web_search", "arguments": {}})
+        + TOOL_CALL_END
+    )
+    original = default_registry.get_tool("web_search")
+    default_registry.register("web_search", looping_tool, {"type": "function"})
+    try:
+        session = FakeSession(scripts=[tool_call])
+        session.client.scripts = session.scripts
+        frames = asyncio.run(_collect_frames(session))
+    finally:
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
+
+    check(
+        len(executions) == MAX_TOOL_ITERATIONS,
+        f"expected {MAX_TOOL_ITERATIONS} tool rounds, got {len(executions)}",
+    )
+    resets = _reset_frames(frames)
+    check(
+        len(resets) == MAX_TOOL_ITERATIONS,
+        "the safety round must not emit a reset frame, "
+        f"got {len(resets)} resets for {MAX_TOOL_ITERATIONS} executed tools",
+    )
+    check(
+        (frames[-1].get("choices") or [{}])[0].get("delta", {}).get("reset") is not True,
+        "the last frame must not be an orphan reset",
+    )
+    visible = _visible_text(frames)
+    check(visible.strip() != "", "the client must receive a visible answer")
+    check(
+        SAFETY_VALVE_FALLBACK in visible,
+        f"the fallback synthesis must reach the client, got {visible!r}",
+    )
+    assistant_turns = [
+        content for role, content in session.turns if role == "ASSISTANT"
+    ]
+    check(
+        any(SAFETY_VALVE_FALLBACK in turn for turn in assistant_turns),
+        "the fallback synthesis must be recorded in Zone 3",
+    )
+
+
+def test_safety_valve_keeps_the_text_streamed_before_the_dead_call() -> None:
+    """The prose streamed in the safety round must survive the exit."""
+    executions: list[str] = []
+
+    def looping_tool(**kwargs: Any) -> dict[str, Any]:
+        executions.append("call")
+        return {"status": "success", "output": "again"}
+
+    tool_call = (
+        TOOL_CALL_MARKER
+        + json.dumps({"name": "web_search", "arguments": {}})
+        + TOOL_CALL_END
+    )
+    original = default_registry.get_tool("web_search")
+    default_registry.register("web_search", looping_tool, {"type": "function"})
+    try:
+        session = FakeSession(
+            scripts=[tool_call] * MAX_TOOL_ITERATIONS
+            + ["Still checking. " + tool_call]
+        )
+        session.client.scripts = session.scripts
+        frames = asyncio.run(_collect_frames(session))
+    finally:
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
+
+    check(
+        len(executions) == MAX_TOOL_ITERATIONS,
+        f"expected {MAX_TOOL_ITERATIONS} tool rounds, got {len(executions)}",
+    )
+    resets = _reset_frames(frames)
+    check(
+        len(resets) == MAX_TOOL_ITERATIONS,
+        "the safety round must not emit a reset frame, "
+        f"got {len(resets)} resets for {MAX_TOOL_ITERATIONS} executed tools",
+    )
+    visible = _visible_text(frames)
+    check(
+        "Still checking." in visible,
+        f"the text streamed before the dead call must survive, got {visible!r}",
+    )
+    check(
+        SAFETY_VALVE_FALLBACK not in visible,
+        "a usable synthesis must not be replaced by the fallback",
+    )
+
+
 def test_observation_format() -> None:
     """The observation must carry the tool, the status and the payload."""
     observation = format_observation(
@@ -735,6 +862,8 @@ def main() -> int:
         test_strip_tool_calls_removes_role_markers,
         test_react_loop_executes_the_tool_and_feeds_back,
         test_react_loop_respects_the_iteration_limit,
+        test_safety_valve_streams_a_fallback_answer,
+        test_safety_valve_keeps_the_text_streamed_before_the_dead_call,
         test_react_loop_emits_reset_frame_on_tool_call,
         test_observation_format,
         test_tool_events,
