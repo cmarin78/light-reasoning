@@ -9,6 +9,7 @@ import uuid
 from typing import Any, Callable, Final
 
 from .tools.docker_sandbox import DOCKER_SANDBOX_SCHEMA, docker_sandbox
+from .tools.git_tool import GIT_CLONE_SCHEMA, GIT_INSPECT_SCHEMA, git_clone, git_inspect
 from .tools.host_cli import HOST_CLI_SCHEMA, host_cli
 from .tools.ocr import OCR_SCHEMA, ocr
 from .tools.record_dead_end import RECORD_DEAD_END_SCHEMA, record_dead_end
@@ -58,6 +59,8 @@ class MCPRegistry:
         self.register("docker_sandbox", docker_sandbox, DOCKER_SANDBOX_SCHEMA)
         self.register("ocr", ocr, OCR_SCHEMA)
         self.register("record_dead_end", record_dead_end, RECORD_DEAD_END_SCHEMA)
+        self.register("git_clone", git_clone, GIT_CLONE_SCHEMA)
+        self.register("git_inspect", git_inspect, GIT_INSPECT_SCHEMA)
         self.register("workspace_index", workspace_index, WORKSPACE_INDEX_SCHEMA)
         self.register("workspace_map", workspace_map, WORKSPACE_MAP_SCHEMA)
         self.register("workspace_query", workspace_query, WORKSPACE_QUERY_SCHEMA)

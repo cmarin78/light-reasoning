@@ -2,6 +2,7 @@
 
 from .registry import MCPRegistry, default_registry
 from .tools.docker_sandbox import docker_sandbox
+from .tools.git_tool import git_clone, git_inspect
 from .tools.host_cli import host_cli
 from .tools.ocr import ocr
 from .tools.web_search import verify_source, verify_source_url, web_search
@@ -23,6 +24,8 @@ __all__ = [
     "host_cli",
     "docker_sandbox",
     "ocr",
+    "git_clone",
+    "git_inspect",
     "workspace_index",
     "workspace_map",
     "workspace_query",

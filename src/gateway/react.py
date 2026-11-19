@@ -48,6 +48,8 @@ DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = (
     "docker_sandbox",
     "ocr",
     "record_dead_end",
+    "git_clone",
+    "git_inspect",
     "workspace_index",
     "workspace_map",
     "workspace_query",
