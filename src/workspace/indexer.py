@@ -489,7 +489,7 @@ class WorkspaceIndexer:
             symbols, imports = self._parse_polyglot_regex(lines)
             module_doc = ""
 
-        chunks = self._build_line_chunks(lines, rel_path, "code")
+        chunks = self._build_relation_aware_chunks(lines, rel_path, symbols, module_doc)
         return {
             "line_count": line_count,
             "module_doc": module_doc,
@@ -836,6 +836,242 @@ class WorkspaceIndexer:
             "doc_excerpt": excerpt,
             "chunks": chunks,
         }
+
+    def _build_relation_aware_chunks(
+        self,
+        lines: list[str],
+        rel_path: str,
+        symbols: list[dict[str, Any]],
+        module_doc: str = "",
+        max_chars: int = CHUNK_MAX_CHARS,
+    ) -> list[dict[str, Any]]:
+        """Segment code files preserving entity boundaries and relational triplet integrity.
+
+        Inspired by Semantica's EntityAwareChunker and RelationAwareChunker:
+        - Keeps functions and methods as indivisible units without blind slicing.
+        - Preserves class-to-method relational hierarchy via breadcrumb context headers.
+        - Captures module docstrings, constants, and imports in a dedicated preamble chunk.
+        - Never slices through an entity boundary unless the entity itself exceeds max_chars,
+          in which case it snaps to statement/blank-line boundaries while propagating the
+          relational signature breadcrumb.
+        - Falls back gracefully to blank-line snapped sliding windows if no symbols exist.
+        """
+        if not lines:
+            return []
+
+        if not symbols:
+            return self._build_line_chunks(lines, rel_path, "code")
+
+        chunks: list[dict[str, Any]] = []
+
+        # Separate top-level symbols (functions and classes) from class-nested methods
+        top_symbols = [
+            s for s in symbols
+            if ("." not in str(s.get("name", "")) or s.get("kind") == "class")
+        ]
+        top_symbols.sort(key=lambda s: int(s.get("start_line", 1)))
+
+        # Group methods by parent class name
+        methods_by_class: dict[str, list[dict[str, Any]]] = {}
+        for s in symbols:
+            name = str(s.get("name", ""))
+            if s.get("kind") == "method" and "." in name:
+                cls_name = name.split(".", 1)[0]
+                methods_by_class.setdefault(cls_name, []).append(s)
+
+        # 1. Module preamble: lines before first top-level symbol
+        first_start = int(top_symbols[0]["start_line"]) if top_symbols else len(lines) + 1
+        if first_start > 1:
+            preamble_lines = lines[: first_start - 1]
+            preamble_text = "\n".join(preamble_lines).strip()
+            if preamble_text:
+                header = f"[{rel_path} L1-L{first_start - 1} module preamble"
+                if module_doc:
+                    header += f": {module_doc[:80]}"
+                header += "]"
+                chunks.append({
+                    "file": rel_path,
+                    "modality": "code",
+                    "start_line": 1,
+                    "end_line": first_start - 1,
+                    "symbol": "<preamble>",
+                    "kind": "preamble",
+                    "signature": f"module {rel_path} preamble",
+                    "text": f"{header}\n{preamble_text}",
+                })
+
+        last_covered_line = max(0, first_start - 1)
+
+        for s in top_symbols:
+            if len(chunks) >= 100:
+                break
+
+            kind = str(s.get("kind", "symbol"))
+            name = str(s.get("name", ""))
+            start = max(1, int(s.get("start_line", 1)))
+            end = min(len(lines), int(s.get("end_line", len(lines))))
+
+            # Check if there was an uncovered gap between previous symbol and this one
+            if start > last_covered_line + 1:
+                gap_lines = lines[last_covered_line: start - 1]
+                gap_text = "\n".join(gap_lines).strip()
+                if gap_text:
+                    chunks.append({
+                        "file": rel_path,
+                        "modality": "code",
+                        "start_line": last_covered_line + 1,
+                        "end_line": start - 1,
+                        "symbol": "<block>",
+                        "kind": "code_block",
+                        "signature": f"code L{last_covered_line + 1}-L{start - 1}",
+                        "text": f"[{rel_path} L{last_covered_line + 1}-L{start - 1} code block]\n{gap_text}",
+                    })
+
+            sym_lines = lines[start - 1: end]
+            sym_text = "\n".join(sym_lines).strip()
+
+            if kind == "class" and name in methods_by_class:
+                class_methods = sorted(methods_by_class[name], key=lambda m: int(m.get("start_line", 1)))
+                # Class header chunk: from class start up to first method
+                first_m_start = int(class_methods[0].get("start_line", start))
+                if first_m_start > start:
+                    hdr_lines = lines[start - 1: first_m_start - 1]
+                    hdr_text = "\n".join(hdr_lines).strip()
+                    if hdr_text:
+                        chunks.append({
+                            "file": rel_path,
+                            "modality": "code",
+                            "start_line": start,
+                            "end_line": first_m_start - 1,
+                            "symbol": name,
+                            "kind": "class_header",
+                            "signature": s.get("signature", f"class {name}"),
+                            "text": f"[{rel_path} L{start}-L{first_m_start - 1} class {name} header]\n{hdr_text}",
+                        })
+
+                # Each method as an indivisible relation-aware chunk linked to parent class
+                for m in class_methods:
+                    if len(chunks) >= 100:
+                        break
+                    m_start = max(1, int(m.get("start_line", 1)))
+                    m_end = min(len(lines), int(m.get("end_line", len(lines))))
+                    m_lines = lines[m_start - 1: m_end]
+                    m_text = "\n".join(m_lines).strip()
+                    m_sig = str(m.get("signature", m.get("name", "")))
+                    header_tag = f"class {name} > {m_sig}"
+
+                    if len(m_text) <= max_chars:
+                        chunks.append({
+                            "file": rel_path,
+                            "modality": "code",
+                            "start_line": m_start,
+                            "end_line": m_end,
+                            "symbol": m.get("name"),
+                            "kind": "method",
+                            "signature": m_sig,
+                            "text": f"[{rel_path} L{m_start}-L{m_end} {header_tag}]\n{m_text}",
+                        })
+                    else:
+                        self._split_oversized_symbol(
+                            m_lines, m_start, m_end, rel_path, header_tag, m.get("name"), "method", m_sig, max_chars, chunks
+                        )
+            else:
+                # Top-level function or standalone symbol
+                sig = str(s.get("signature", f"{kind} {name}"))
+                header_tag = f"{kind} {sig}"
+                if len(sym_text) <= max_chars:
+                    chunks.append({
+                        "file": rel_path,
+                        "modality": "code",
+                        "start_line": start,
+                        "end_line": end,
+                        "symbol": name,
+                        "kind": kind,
+                        "signature": sig,
+                        "text": f"[{rel_path} L{start}-L{end} {header_tag}]\n{sym_text}",
+                    })
+                else:
+                    self._split_oversized_symbol(
+                        sym_lines, start, end, rel_path, header_tag, name, kind, sig, max_chars, chunks
+                    )
+
+            last_covered_line = max(last_covered_line, end)
+
+        # Trailing code after the last top-level symbol (e.g. entrypoints, globals)
+        if last_covered_line < len(lines) and len(chunks) < 100:
+            trailing_lines = lines[last_covered_line:]
+            trailing_text = "\n".join(trailing_lines).strip()
+            if trailing_text:
+                chunks.append({
+                    "file": rel_path,
+                    "modality": "code",
+                    "start_line": last_covered_line + 1,
+                    "end_line": len(lines),
+                    "symbol": "<epilogue>",
+                    "kind": "epilogue",
+                    "signature": f"code L{last_covered_line + 1}-L{len(lines)}",
+                    "text": f"[{rel_path} L{last_covered_line + 1}-L{len(lines)} module epilogue]\n{trailing_text}",
+                })
+
+        return chunks
+
+    def _split_oversized_symbol(
+        self,
+        sym_lines: list[str],
+        start_line: int,
+        end_line: int,
+        rel_path: str,
+        header_tag: str,
+        symbol_name: str | None,
+        kind: str,
+        signature: str,
+        max_chars: int,
+        target_chunks: list[dict[str, Any]],
+    ) -> None:
+        """Split a single oversized symbol while propagating relation headers on each slice."""
+        curr_part: list[str] = []
+        curr_len = 0
+        part_start = start_line
+        part_num = 1
+
+        for idx, line in enumerate(sym_lines, start=start_line):
+            line_len = len(line) + 1
+            if curr_part and (curr_len + line_len > max_chars):
+                part_text = "\n".join(curr_part).strip()
+                if part_text:
+                    target_chunks.append({
+                        "file": rel_path,
+                        "modality": "code",
+                        "start_line": part_start,
+                        "end_line": idx - 1,
+                        "symbol": symbol_name,
+                        "kind": kind,
+                        "signature": signature,
+                        "text": f"[{rel_path} L{part_start}-L{idx - 1} {header_tag} (part {part_num})]\n{part_text}",
+                    })
+                    part_num += 1
+                curr_part = []
+                curr_len = 0
+                part_start = idx
+
+            curr_part.append(line)
+            curr_len += line_len
+            if len(target_chunks) >= 100:
+                break
+
+        if curr_part and len(target_chunks) < 100:
+            part_text = "\n".join(curr_part).strip()
+            if part_text:
+                target_chunks.append({
+                    "file": rel_path,
+                    "modality": "code",
+                    "start_line": part_start,
+                    "end_line": end_line,
+                    "symbol": symbol_name,
+                    "kind": kind,
+                    "signature": signature,
+                    "text": f"[{rel_path} L{part_start}-L{end_line} {header_tag} (part {part_num})]\n{part_text}",
+                })
 
     def _build_line_chunks(
         self, lines: list[str], rel_path: str, modality: str

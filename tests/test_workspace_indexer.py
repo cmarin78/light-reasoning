@@ -370,3 +370,65 @@ def test_workspace_write_and_exec_integration(tmp_path: Path) -> None:
     assert res_exec["exit_code"] == 0
     assert "OK" in res_exec["stderr"] or "OK" in res_exec["stdout"]
 
+
+def test_relation_aware_code_chunking_structural_integrity(tmp_path: Path) -> None:
+    """Relation-aware chunking preserves function/method boundaries, class hierarchy, and preambles."""
+    ws_dir = tmp_path / "relation_proj"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+
+    py_content = (
+        '"""High-frequency trading strategy module."""\n\n'
+        "import math\n"
+        "from typing import Sequence\n\n"
+        "CACHE_TTL = 3600\n\n"
+        "class OrderBook:\n"
+        '    """Manages order book depth."""\n\n'
+        "    def __init__(self, symbol: str) -> None:\n"
+        "        self.symbol = symbol\n"
+        "        self.bids: list[float] = []\n\n"
+        "    def add_bid(self, price: float) -> None:\n"
+        '        """Insert bid maintaining price-time priority."""\n'
+        "        self.bids.append(price)\n"
+        "        self.bids.sort(reverse=True)\n\n"
+        "def compute_vwap(prices: Sequence[float], volumes: Sequence[float]) -> float:\n"
+        '    """Calculate Volume-Weighted Average Price."""\n'
+        "    return sum(p * v for p, v in zip(prices, volumes)) / max(1.0, sum(volumes))\n\n"
+        "if __name__ == '__main__':\n"
+        "    print('HFT strategy active')\n"
+    )
+    (ws_dir / "strategy.py").write_text(py_content, encoding="utf-8")
+
+    indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
+    res = indexer.index_workspace(ws_dir)
+    assert res["status"] == "success"
+
+    cached = indexer._load_cached(ws_dir)
+    assert cached is not None
+    fmeta = cached["files"]["strategy.py"]
+    chunks = fmeta["chunks"]
+
+    # Verify preamble chunk exists and contains module docstring + imports
+    preamble = next((c for c in chunks if c.get("kind") == "preamble"), None)
+    assert preamble is not None
+    assert "High-frequency trading strategy module" in preamble["text"]
+    assert "CACHE_TTL" in preamble["text"]
+
+    # Verify method chunks exist and contain class-relation breadcrumb
+    add_bid_chunk = next((c for c in chunks if c.get("symbol") == "OrderBook.add_bid"), None)
+    assert add_bid_chunk is not None
+    assert "class OrderBook > def OrderBook.add_bid" in add_bid_chunk["text"]
+    assert "def add_bid" in add_bid_chunk["text"]
+    assert "self.bids.sort" in add_bid_chunk["text"]
+
+    # Verify standalone function chunk exists and stays intact
+    vwap_chunk = next((c for c in chunks if c.get("symbol") == "compute_vwap"), None)
+    assert vwap_chunk is not None
+    assert "def compute_vwap" in vwap_chunk["text"]
+    assert "Calculate Volume-Weighted Average Price" in vwap_chunk["text"]
+
+    # Verify epilogue chunk covers entrypoint
+    epilogue = next((c for c in chunks if c.get("kind") == "epilogue"), None)
+    assert epilogue is not None
+    assert "__main__" in epilogue["text"]
+
+
