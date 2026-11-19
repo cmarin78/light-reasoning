@@ -103,6 +103,9 @@ SCHEMA_DDL: Final[tuple[str, ...]] = (
         last_activated INT64,
         activation_score DOUBLE,
         penalty_weight DOUBLE,
+        valid_from INT64,
+        valid_until INT64,
+        recorded_at INT64,
         PRIMARY KEY (id)
     )
     """,
@@ -127,6 +130,9 @@ SCHEMA_DDL: Final[tuple[str, ...]] = (
         state STRING,
         confidence DOUBLE,
         timestamp INT64,
+        valid_from INT64,
+        valid_until INT64,
+        recorded_at INT64,
         PRIMARY KEY (id)
     )
     """,
@@ -297,6 +303,19 @@ class KuzuGraphEngine:
                 f"CREATE NODE TABLE IF NOT EXISTS {table} ({columns})"
             )
         self._migrate_activates_pairs()
+        self._migrate_bitemporal_columns()
+
+    def _migrate_bitemporal_columns(self) -> None:
+        """Ensure bi-temporal columns exist on existing Concept and Decision tables."""
+        for table in ("Concept", "Decision"):
+            for col in ("valid_from", "valid_until", "recorded_at"):
+                try:
+                    self._conn.execute(f"MATCH (n:{table}) RETURN n.{col} LIMIT 1")
+                except Exception:
+                    try:
+                        self._conn.execute(f"ALTER TABLE {table} ADD {col} INT64 DEFAULT 0")
+                    except Exception:
+                        pass
 
     def _migrate_activates_pairs(self) -> None:
         """Add the ``Universe -> Concept`` pair to an existing ACTIVATES table.
@@ -472,8 +491,15 @@ class KuzuGraphEngine:
         domain: str,
         state: str,
         penalty_weight: float = 0.0,
+        valid_from: int | None = None,
+        valid_until: int = 0,
+        recorded_at: int | None = None,
     ) -> None:
-        """Create or update an atomic semantic concept node."""
+        """Create or update an atomic semantic concept node with bi-temporal validity."""
+        now = self._now_ms()
+        vf = now if valid_from is None else int(valid_from)
+        rec = now if recorded_at is None else int(recorded_at)
+        vu = int(valid_until)
         self._execute(
             """
             MERGE (c:Concept {id: $concept_id})
@@ -484,13 +510,19 @@ class KuzuGraphEngine:
                 c.created_at = $timestamp,
                 c.last_activated = $timestamp,
                 c.activation_score = $activation_score,
-                c.penalty_weight = $penalty_weight
+                c.penalty_weight = $penalty_weight,
+                c.valid_from = $valid_from,
+                c.valid_until = $valid_until,
+                c.recorded_at = $recorded_at
             ON MATCH SET
                 c.name = $name,
                 c.domain = $domain,
                 c.state = $state,
                 c.penalty_weight = $penalty_weight,
-                c.last_activated = $timestamp
+                c.last_activated = $timestamp,
+                c.valid_from = CASE WHEN $valid_from <> 0 THEN $valid_from ELSE c.valid_from END,
+                c.valid_until = CASE WHEN $valid_until <> 0 THEN $valid_until ELSE c.valid_until END,
+                c.recorded_at = $recorded_at
             """,
             {
                 "concept_id": concept_id,
@@ -499,7 +531,10 @@ class KuzuGraphEngine:
                 "state": state,
                 "penalty_weight": float(penalty_weight),
                 "activation_score": BASE_ACTIVATION_SCORE,
-                "timestamp": self._now_ms(),
+                "valid_from": vf,
+                "valid_until": vu,
+                "recorded_at": rec,
+                "timestamp": now,
             },
         )
 
@@ -550,8 +585,15 @@ class KuzuGraphEngine:
         rationale: str,
         state: str,
         confidence: float,
+        valid_from: int | None = None,
+        valid_until: int = 0,
+        recorded_at: int | None = None,
     ) -> None:
-        """Create or update a discrete architectural / operational decision node."""
+        """Create or update a discrete architectural / operational decision node with bi-temporal validity."""
+        now = self._now_ms()
+        vf = now if valid_from is None else int(valid_from)
+        rec = now if recorded_at is None else int(recorded_at)
+        vu = int(valid_until)
         self._execute(
             """
             MERGE (d:Decision {id: $decision_id})
@@ -561,14 +603,20 @@ class KuzuGraphEngine:
                 d.rationale = $rationale,
                 d.state = $state,
                 d.confidence = $confidence,
-                d.timestamp = $timestamp
+                d.timestamp = $timestamp,
+                d.valid_from = $valid_from,
+                d.valid_until = $valid_until,
+                d.recorded_at = $recorded_at
             ON MATCH SET
                 d.universe_id = $universe_id,
                 d.summary = $summary,
                 d.rationale = $rationale,
                 d.state = $state,
                 d.confidence = $confidence,
-                d.timestamp = $timestamp
+                d.timestamp = $timestamp,
+                d.valid_from = CASE WHEN $valid_from <> 0 THEN $valid_from ELSE d.valid_from END,
+                d.valid_until = CASE WHEN $valid_until <> 0 THEN $valid_until ELSE d.valid_until END,
+                d.recorded_at = $recorded_at
             """,
             {
                 "decision_id": decision_id,
@@ -577,7 +625,63 @@ class KuzuGraphEngine:
                 "rationale": rationale,
                 "state": state,
                 "confidence": float(confidence),
-                "timestamp": self._now_ms(),
+                "valid_from": vf,
+                "valid_until": vu,
+                "recorded_at": rec,
+                "timestamp": now,
+            },
+        )
+
+    def invalidate_concept(
+        self,
+        concept_id: str,
+        at_timestamp: int | None = None,
+        penalty_weight: float | None = None,
+        recorded_at: int | None = None,
+    ) -> None:
+        """Invalidate a concept bi-temporally by bounding its valid_until window."""
+        ts = self._now_ms() if at_timestamp is None else int(at_timestamp)
+        rec = self._now_ms() if recorded_at is None else int(recorded_at)
+        penalty = 1.8 if penalty_weight is None else float(penalty_weight)
+        self._execute(
+            """
+            MATCH (c:Concept {id: $concept_id})
+            SET c.state = $state,
+                c.valid_until = $valid_until,
+                c.penalty_weight = $penalty,
+                c.recorded_at = $recorded_at
+            """,
+            {
+                "concept_id": concept_id,
+                "state": STATE_FAILED_DEAD_END,
+                "valid_until": ts,
+                "penalty": penalty,
+                "recorded_at": rec,
+            },
+        )
+
+    def invalidate_decision(
+        self,
+        decision_id: str,
+        at_timestamp: int | None = None,
+        new_state: str = "SUPERSEDED",
+        recorded_at: int | None = None,
+    ) -> None:
+        """Invalidate a decision bi-temporally by bounding its valid_until window."""
+        ts = self._now_ms() if at_timestamp is None else int(at_timestamp)
+        rec = self._now_ms() if recorded_at is None else int(recorded_at)
+        self._execute(
+            """
+            MATCH (d:Decision {id: $decision_id})
+            SET d.state = $state,
+                d.valid_until = $valid_until,
+                d.recorded_at = $recorded_at
+            """,
+            {
+                "decision_id": decision_id,
+                "state": new_state,
+                "valid_until": ts,
+                "recorded_at": rec,
             },
         )
 
@@ -860,8 +964,8 @@ class KuzuGraphEngine:
         """
         if not rows:
             return 0
-        payload = [self._concept_row(row) for row in rows]
         timestamp = self._now_ms()
+        payload = [self._concept_row(row, timestamp=timestamp) for row in rows]
         with self._transaction():
             self._execute(
                 """
@@ -874,13 +978,18 @@ class KuzuGraphEngine:
                     c.created_at = $timestamp,
                     c.last_activated = $timestamp,
                     c.activation_score = $activation_score,
-                    c.penalty_weight = row.penalty_weight
+                    c.penalty_weight = row.penalty_weight,
+                    c.valid_from = cast(row.valid_from, 'INT64'),
+                    c.valid_until = cast(row.valid_until, 'INT64'),
+                    c.recorded_at = cast(row.recorded_at, 'INT64')
                 ON MATCH SET
                     c.name = row.name,
                     c.domain = row.domain,
                     c.state = row.state,
                     c.penalty_weight = row.penalty_weight,
-                    c.last_activated = $timestamp
+                    c.last_activated = $timestamp,
+                    c.valid_until = CASE WHEN cast(row.valid_until, 'INT64') <> 0 THEN cast(row.valid_until, 'INT64') ELSE c.valid_until END,
+                    c.recorded_at = cast(row.recorded_at, 'INT64')
                 """,
                 {
                     "rows": payload,
@@ -891,27 +1000,41 @@ class KuzuGraphEngine:
         return len(payload)
 
     @staticmethod
-    def _concept_row(row: Mapping[str, Any] | Sequence[Any]) -> dict[str, Any]:
+    def _concept_row(
+        row: Mapping[str, Any] | Sequence[Any], timestamp: int = 0
+    ) -> dict[str, Any]:
         """Normalise a concept row given as a mapping or a positional tuple."""
+        vf_default = timestamp if timestamp != 0 else 0
         if isinstance(row, Mapping):
+            vf = int(row.get("valid_from", 0)) or vf_default
+            rec = int(row.get("recorded_at", 0)) or vf_default
             return {
                 "id": str(row.get("id", row.get("concept_id", ""))),
                 "name": str(row.get("name", "")),
                 "domain": str(row.get("domain", "")),
                 "state": str(row.get("state", STATE_HYPOTHESIS)),
                 "penalty_weight": float(row.get("penalty_weight", 0.0)),
+                "valid_from": vf,
+                "valid_until": int(row.get("valid_until", 0)),
+                "recorded_at": rec,
             }
         values = list(row)
         if len(values) < 4:
             raise ValueError(
                 "concept tuples must be (id, name, domain, state[, penalty_weight])"
             )
+        vf = int(values[5]) if len(values) > 5 and values[5] else vf_default
+        vu = int(values[6]) if len(values) > 6 else 0
+        rec = int(values[7]) if len(values) > 7 and values[7] else vf_default
         return {
             "id": str(values[0]),
             "name": str(values[1]),
             "domain": str(values[2]),
             "state": str(values[3]),
             "penalty_weight": float(values[4]) if len(values) > 4 else 0.0,
+            "valid_from": vf,
+            "valid_until": vu,
+            "recorded_at": rec,
         }
 
     @staticmethod
@@ -1324,7 +1447,8 @@ class KuzuGraphEngine:
             MATCH (d:Decision)
             WHERE d.universe_id = $universe_id
             RETURN d.id, d.summary, d.rationale, d.state,
-                   coalesce(d.confidence, 0.0), d.timestamp
+                   coalesce(d.confidence, 0.0), d.timestamp,
+                   coalesce(d.valid_from, 0), coalesce(d.valid_until, 0), coalesce(d.recorded_at, 0)
             """,
             {"universe_id": universe_id},
         )
@@ -1336,6 +1460,9 @@ class KuzuGraphEngine:
                 "state": str(row[3]),
                 "confidence": float(row[4]),
                 "timestamp": int(row[5]) if row[5] is not None else 0,
+                "valid_from": int(row[6]) if row[6] is not None else 0,
+                "valid_until": int(row[7]) if row[7] is not None else 0,
+                "recorded_at": int(row[8]) if row[8] is not None else 0,
             }
             for row in rows
         ]
@@ -1739,7 +1866,8 @@ class KuzuGraphEngine:
             """
             MATCH (c:Concept {id: $id})
             RETURN c.id, c.name, c.domain, c.state,
-                   coalesce(c.penalty_weight, 0.0), coalesce(c.activation_score, 0.0)
+                   coalesce(c.penalty_weight, 0.0), coalesce(c.activation_score, 0.0),
+                   coalesce(c.valid_from, 0), coalesce(c.valid_until, 0), coalesce(c.recorded_at, 0)
             """,
             {"id": concept_id},
         )
@@ -1753,6 +1881,100 @@ class KuzuGraphEngine:
             "state": str(row[3]),
             "penalty_weight": float(row[4]),
             "activation_score": float(row[5]),
+            "valid_from": int(row[6]) if row[6] is not None else 0,
+            "valid_until": int(row[7]) if row[7] is not None else 0,
+            "recorded_at": int(row[8]) if row[8] is not None else 0,
+        }
+
+    def query_as_of(
+        self,
+        universe_id: str | None = None,
+        as_of_valid_time: int | None = None,
+        as_of_recorded_at: int | None = None,
+    ) -> dict[str, Any]:
+        """Perform bi-temporal point-in-time snapshot query over concepts and decisions.
+
+        Reconstructs the exact cognitive state:
+        - valid_time: when the fact was true in reality (valid_from <= T_val AND (valid_until = 0 OR valid_until > T_val)).
+        - recorded_at: what the system knew at T_rec (recorded_at <= T_rec).
+        """
+        now = self._now_ms()
+        vt = now if as_of_valid_time is None else int(as_of_valid_time)
+        rt = now if as_of_recorded_at is None else int(as_of_recorded_at)
+
+        concept_query = """
+        MATCH (c:Concept)
+        WHERE c.valid_from <= $vt
+          AND (c.valid_until = 0 OR c.valid_until > $vt)
+          AND c.recorded_at <= $rt
+        RETURN c.id, c.name, c.domain, c.state,
+               coalesce(c.penalty_weight, 0.0), coalesce(c.activation_score, 0.0),
+               coalesce(c.valid_from, 0), coalesce(c.valid_until, 0), coalesce(c.recorded_at, 0)
+        """
+        concept_rows = self._fetch(concept_query, {"vt": vt, "rt": rt})
+        concepts = [
+            {
+                "id": str(r[0]),
+                "name": str(r[1]),
+                "domain": str(r[2]),
+                "state": str(r[3]),
+                "penalty_weight": float(r[4]),
+                "activation_score": float(r[5]),
+                "valid_from": int(r[6]),
+                "valid_until": int(r[7]),
+                "recorded_at": int(r[8]),
+            }
+            for r in concept_rows
+        ]
+
+        if universe_id:
+            dec_query = """
+            MATCH (d:Decision)
+            WHERE d.universe_id = $uid
+              AND d.valid_from <= $vt
+              AND (d.valid_until = 0 OR d.valid_until > $vt)
+              AND d.recorded_at <= $rt
+            RETURN d.id, d.summary, d.rationale, d.state,
+                   coalesce(d.confidence, 0.0), d.timestamp,
+                   coalesce(d.valid_from, 0), coalesce(d.valid_until, 0), coalesce(d.recorded_at, 0)
+            """
+            params = {"uid": universe_id, "vt": vt, "rt": rt}
+        else:
+            dec_query = """
+            MATCH (d:Decision)
+            WHERE d.valid_from <= $vt
+              AND (d.valid_until = 0 OR d.valid_until > $vt)
+              AND d.recorded_at <= $rt
+            RETURN d.id, d.summary, d.rationale, d.state,
+                   coalesce(d.confidence, 0.0), d.timestamp,
+                   coalesce(d.valid_from, 0), coalesce(d.valid_until, 0), coalesce(d.recorded_at, 0)
+            """
+            params = {"vt": vt, "rt": rt}
+
+        dec_rows = self._fetch(dec_query, params)
+        decisions = [
+            {
+                "id": str(r[0]),
+                "summary": str(r[1]),
+                "rationale": str(r[2]),
+                "state": str(r[3]),
+                "confidence": float(r[4]),
+                "timestamp": int(r[5]) if r[5] is not None else 0,
+                "valid_from": int(r[6]),
+                "valid_until": int(r[7]),
+                "recorded_at": int(r[8]),
+            }
+            for r in dec_rows
+        ]
+
+        return {
+            "as_of_valid_time": vt,
+            "as_of_recorded_at": rt,
+            "universe_id": universe_id,
+            "concept_count": len(concepts),
+            "decision_count": len(decisions),
+            "concepts": concepts,
+            "decisions": decisions,
         }
 
     def get_task_pattern(self, pattern_id: str) -> dict[str, Any] | None:

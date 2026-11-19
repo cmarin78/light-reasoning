@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from typing import Any, Final, Sequence
 
 import numpy as np
@@ -65,21 +66,25 @@ class VectorIndex:
         )
         self._key_to_id: dict[str, int] = {}
         self._id_to_key: list[str] = []
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------
     # Introspection
     # ------------------------------------------------------------------
     def __len__(self) -> int:
-        return len(self._key_to_id)
+        with self._lock:
+            return len(self._key_to_id)
 
     def __contains__(self, key: object) -> bool:
         """Return whether a key is indexed."""
-        return isinstance(key, str) and key in self._key_to_id
+        with self._lock:
+            return isinstance(key, str) and key in self._key_to_id
 
     @property
     def size(self) -> int:
         """Number of indexed vectors."""
-        return len(self._key_to_id)
+        with self._lock:
+            return len(self._key_to_id)
 
     # ------------------------------------------------------------------
     # Mutation
@@ -87,34 +92,37 @@ class VectorIndex:
     def add(self, key: str, vector: np.ndarray) -> None:
         """Insert or replace the embedding associated with ``key``."""
         payload = self._as_float32(vector)
-        existing = self._key_to_id.get(key)
-        if existing is not None:
-            self._index.remove(existing)
-            self._id_to_key[existing - 1] = key
-            self._index.add(existing, payload)
-            return
+        with self._lock:
+            existing = self._key_to_id.get(key)
+            if existing is not None:
+                self._index.remove(existing)
+                self._id_to_key[existing - 1] = key
+                self._index.add(existing, payload)
+                return
 
-        new_id = len(self._id_to_key) + 1
-        self._key_to_id[key] = new_id
-        self._id_to_key.append(key)
-        self._index.add(new_id, payload)
+            new_id = len(self._id_to_key) + 1
+            self._key_to_id[key] = new_id
+            self._id_to_key.append(key)
+            self._index.add(new_id, payload)
 
     def add_batch(self, items: Sequence[tuple[str, np.ndarray]]) -> int:
         """Insert many ``(key, vector)`` pairs; returns the number inserted."""
         if not items:
             return 0
-        for key, vector in items:
-            self.add(key, vector)
+        with self._lock:
+            for key, vector in items:
+                self.add(key, vector)
         return len(items)
 
     def remove(self, key: str) -> bool:
         """Remove ``key`` from the index; returns ``True`` when present."""
-        existing = self._key_to_id.pop(key, None)
-        if existing is None:
-            return False
-        self._index.remove(existing)
-        self._id_to_key[existing - 1] = ""
-        return True
+        with self._lock:
+            existing = self._key_to_id.pop(key, None)
+            if existing is None:
+                return False
+            self._index.remove(existing)
+            self._id_to_key[existing - 1] = ""
+            return True
 
     # ------------------------------------------------------------------
     # Query
@@ -127,20 +135,20 @@ class VectorIndex:
         """
         if top_k <= 0:
             return []
-        if not self._key_to_id:
-            return []
-
         payload = self._as_float32(query_vector)
-        matches = self._index.search(payload, top_k)
-        keys = np.asarray(matches.keys).reshape(-1)
-        distances = np.asarray(matches.distances).reshape(-1)
+        with self._lock:
+            if not self._key_to_id:
+                return []
+            matches = self._index.search(payload, top_k)
+            keys = np.asarray(matches.keys).reshape(-1)
+            distances = np.asarray(matches.distances).reshape(-1)
 
-        results: list[tuple[str, float]] = []
-        for raw_key, raw_value in zip(keys, distances):
-            key = self._resolve_key(raw_key)
-            if key is None:
-                continue
-            results.append((key, self._to_similarity(float(raw_value))))
+            results: list[tuple[str, float]] = []
+            for raw_key, raw_value in zip(keys, distances):
+                key = self._resolve_key(raw_key)
+                if key is None:
+                    continue
+                results.append((key, self._to_similarity(float(raw_value))))
         results.sort(key=lambda item: (-item[1], item[0]))
         return results[:top_k]
 
@@ -152,26 +160,28 @@ class VectorIndex:
         directory = os.path.dirname(os.path.abspath(path))
         if directory:
             os.makedirs(directory, exist_ok=True)
-        self._index.save(path)
-        with open(path + _KEY_MAPPING_SUFFIX, "w", encoding="utf-8") as handle:
-            json.dump(self._id_to_key, handle)
+        with self._lock:
+            self._index.save(path)
+            with open(path + _KEY_MAPPING_SUFFIX, "w", encoding="utf-8") as handle:
+                json.dump(self._id_to_key, handle)
 
     def load(self, path: str) -> None:
         """Load a previously saved index (and its key mapping) from ``path``."""
-        self._index.load(path)
-        mapping_path = path + _KEY_MAPPING_SUFFIX
-        self._id_to_key = []
-        self._key_to_id = {}
-        if os.path.exists(mapping_path):
-            with open(mapping_path, "r", encoding="utf-8") as handle:
-                raw = json.load(handle)
-            if isinstance(raw, list):
-                self._id_to_key = [str(item) for item in raw]
-                self._key_to_id = {
-                    key: position + 1
-                    for position, key in enumerate(self._id_to_key)
-                    if key
-                }
+        with self._lock:
+            self._index.load(path)
+            mapping_path = path + _KEY_MAPPING_SUFFIX
+            self._id_to_key = []
+            self._key_to_id = {}
+            if os.path.exists(mapping_path):
+                with open(mapping_path, "r", encoding="utf-8") as handle:
+                    raw = json.load(handle)
+                if isinstance(raw, list):
+                    self._id_to_key = [str(item) for item in raw]
+                    self._key_to_id = {
+                        key: position + 1
+                        for position, key in enumerate(self._id_to_key)
+                        if key
+                    }
 
     # ------------------------------------------------------------------
     # Internals
