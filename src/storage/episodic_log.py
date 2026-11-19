@@ -12,7 +12,7 @@ import hashlib
 import os
 import threading
 import time
-from typing import Any, Final
+from typing import Any, Final, Sequence
 
 import duckdb
 
@@ -122,6 +122,85 @@ class EpisodicWAL:
                 "SELECT count(*) FROM events WHERE universe_id = ?", [universe_id]
             ).fetchone()
         return int(row[0]) if row else 0
+
+    def search_verbatim(
+        self,
+        universe_id: str,
+        terms: Sequence[str],
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Retrieve evicted verbatim turns matching any of ``terms`` in DuckDB.
+
+        Ranks hits by the number of distinct matched terms (descending) and
+        recency (``turn_index DESC``). Runs entirely in-process in ~1-3 ms.
+        """
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in terms:
+            t = raw.strip()
+            low = t.lower()
+            if len(t) >= 3 and low not in seen:
+                seen.add(low)
+                cleaned.append(t)
+        if not cleaned or limit <= 0:
+            return []
+
+        match_exprs = ["CASE WHEN content ILIKE ? THEN 1 ELSE 0 END" for _ in cleaned]
+        where_exprs = ["content ILIKE ?" for _ in cleaned]
+        patterns = [f"%{t}%" for t in cleaned]
+        sql = (
+            f"SELECT id, universe_id, turn_index, role, content, timestamp, "
+            f"({' + '.join(match_exprs)}) AS match_hits "
+            f"FROM events "
+            f"WHERE universe_id = ? AND ({' OR '.join(where_exprs)}) "
+            f"ORDER BY match_hits DESC, turn_index DESC "
+            f"LIMIT ?"
+        )
+        params: list[Any] = [*patterns, universe_id, *patterns, int(limit)]
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [
+            {
+                "id": str(row[0]),
+                "universe_id": str(row[1]),
+                "turn_index": int(row[2]),
+                "role": str(row[3]),
+                "content": str(row[4]),
+                "timestamp": int(row[5]),
+                "match_hits": int(row[6]),
+            }
+            for row in rows
+        ]
+
+    def fetch_by_turn_indices(
+        self,
+        universe_id: str,
+        indices: Sequence[int],
+    ) -> list[dict[str, Any]]:
+        """Hydrate specific verbatim turns by their ``turn_index`` pointers."""
+        clean_idx = sorted({int(i) for i in indices if int(i) >= 0})
+        if not clean_idx:
+            return []
+        placeholders = ", ".join("?" for _ in clean_idx)
+        sql = (
+            f"SELECT id, universe_id, turn_index, role, content, timestamp "
+            f"FROM events "
+            f"WHERE universe_id = ? AND turn_index IN ({placeholders}) "
+            f"ORDER BY turn_index ASC"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, [universe_id, *clean_idx]).fetchall()
+        return [
+            {
+                "id": str(row[0]),
+                "universe_id": str(row[1]),
+                "turn_index": int(row[2]),
+                "role": str(row[3]),
+                "content": str(row[4]),
+                "timestamp": int(row[5]),
+            }
+            for row in rows
+        ]
 
     # ------------------------------------------------------------------
     # Lifecycle

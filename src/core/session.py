@@ -707,6 +707,117 @@ class ChatSession:
         order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
         return [candidates[index] for index in order]
 
+    def _hydrate_evicted_wal_snippets(
+        self,
+        universe_id: str,
+        query: str,
+        subqueries: Sequence[str],
+        active_turns: Sequence[dict[str, Any]],
+        max_snippets: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Drill down into evicted verbatim turns in DuckDB WAL when relevant.
+
+        Recovers exact code snippets, numbers, and literal quotes evicted from
+        Zone 3 even if the background triple extractor omitted them from KùzuDB.
+        """
+        if max_snippets <= 0:
+            return []
+        # Build focused search terms: entity sub-queries + distinctive query tokens
+        terms: list[str] = list(subqueries)
+        norm_q = "".join(
+            c for c in unicodedata.normalize("NFKD", query) if not unicodedata.combining(c)
+        )
+        for token in _TOKEN_PATTERN.findall(norm_q):
+            low = token.lower()
+            if len(token) >= 5 and low not in _STOPWORDS:
+                terms.append(token)
+        # Keep top 6 most specific terms (longest / identifiers first)
+        dedup_terms: list[str] = []
+        seen_t: set[str] = set()
+        for t in sorted(terms, key=lambda s: (-len(s), s.lower())):
+            k = t.lower()
+            if k not in seen_t:
+                seen_t.add(k)
+                dedup_terms.append(t)
+            if len(dedup_terms) >= 6:
+                break
+        if not dedup_terms:
+            return []
+
+        try:
+            wal_hits = self.wal.search_verbatim(universe_id, dedup_terms, limit=10)
+        except Exception:
+            return []
+        if not wal_hits:
+            return []
+
+        # Exclude turns still resident in Zone 3 rolling buffer (avoid duplication)
+        active_contents = {str(t.get("content", ""))[:160] for t in active_turns}
+        candidates = [
+            hit for hit in wal_hits if str(hit.get("content", ""))[:160] not in active_contents
+        ]
+        if not candidates:
+            return []
+
+        # Extract focused window around the first matched term (<= 480 chars)
+        def _clip_window(content: str) -> str:
+            if len(content) <= 480:
+                return content
+            low_c = content.lower()
+            pos = -1
+            for t in dedup_terms:
+                idx = low_c.find(t.lower())
+                if idx >= 0:
+                    pos = idx
+                    break
+            if pos < 0:
+                return content[:480] + "..."
+            start = max(0, pos - 160)
+            end = min(len(content), pos + 320)
+            prefix = "..." if start > 0 else ""
+            suffix = "..." if end < len(content) else ""
+            return f"{prefix}{content[start:end]}{suffix}"
+
+        snippets = [_clip_window(str(hit["content"])) for hit in candidates]
+        if self.reranker.is_cross_encoder:
+            best_scores = list(self.reranker.score(query, snippets))
+            for subq in subqueries:
+                sub_scores = self.reranker.score(subq, snippets)
+                for i, sc in enumerate(sub_scores):
+                    if sc > best_scores[i]:
+                        best_scores[i] = sc
+            scored = [
+                (candidates[i], snippets[i], best_scores[i])
+                for i in range(len(candidates))
+                if best_scores[i] >= CROSS_ENCODER_MIN_LOGIT
+            ]
+            scored.sort(key=lambda item: -item[2])
+        else:
+            lex_scores = lexical_score(query, snippets)
+            scored = [
+                (candidates[i], snippets[i], lex_scores[i])
+                for i in range(len(candidates))
+                if lex_scores[i] > 0.15
+            ]
+            scored.sort(key=lambda item: -item[2])
+
+        hydrated: list[dict[str, Any]] = []
+        for hit, snippet, raw_score in scored[:max_snippets]:
+            turn_idx = int(hit["turn_index"])
+            role = str(hit["role"]).upper()
+            clean_snip = " ".join(snippet.splitlines()).strip()
+            hydrated.append(
+                {
+                    "id": f"wal_turn_{turn_idx}",
+                    "name": f"[Evicted WAL Turn {turn_idx} · {role}] {clean_snip}",
+                    "domain": "episodic_wal",
+                    "state": "VERBATIM_WAL",
+                    "score": float(max(0.5, min(1.0, (raw_score + 10.0) / 15.0))),
+                    "hops": 1,
+                }
+            )
+        return hydrated
+
     def _rerank_turns(
         self,
         query: str,
@@ -803,6 +914,9 @@ class ChatSession:
 
         context_started = time.perf_counter()
         buffer_turns = self._rerank_turns(user_text, monitor.get_active_buffer())
+        hydrated_wal = self._hydrate_evicted_wal_snippets(
+            target, user_text, subqueries, buffer_turns, max_snippets=3
+        )
         active_ids = {str(item["node_id"]) for item in activated}
         warning_rows: list[dict[str, Any]] = [
             {
@@ -820,7 +934,7 @@ class ChatSession:
         procedural_heuristics = self.procedural.retrieve_heuristics(user_text)
         prompt = self.assembler.assemble_context(
             SYSTEM_MANIFEST,
-            activated + warning_rows,
+            activated + warning_rows + hydrated_wal,
             buffer_turns,
             user_text,
             procedural_heuristics=procedural_heuristics,
@@ -834,7 +948,7 @@ class ChatSession:
             prompt=prompt,
             universe_id=target,
             seed_scores=seed_scores,
-            activated=activated,
+            activated=activated + hydrated_wal,
             procedural_heuristics=procedural_heuristics,
             warnings=list(transfer.warnings),
             warning_block=transfer.warning_block,
