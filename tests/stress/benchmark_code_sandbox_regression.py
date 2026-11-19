@@ -275,7 +275,7 @@ FILLER_TOPICS = [
 
 def _extract_python_code(text: str) -> str:
     """Extract the final corrected ```python ... ``` class block from an LLM reply."""
-    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    blocks: list[str] = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
     if not blocks:
         return ""
     # Prefer the last block defining a class (models explain failed snippets first,
