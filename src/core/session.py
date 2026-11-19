@@ -76,8 +76,14 @@ RETRIEVAL_TOP_K: Final[int] = 10
 RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.25
 
 #: Minimum cosine similarity for dense neural embeddings (e.g. bge-small-en-v1.5),
-#: accounting for transformer embedding anisotropy (~0.35-0.45 unrelated baseline).
-NEURAL_RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.55
+#: calibrated to reject cross-lingual centroid noise (~0.42-0.58) while keeping
+#: genuine EN/ES concept matches (>= 0.67).
+NEURAL_RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.65
+
+#: Minimum ONNX Cross-Encoder logit required to retain a candidate concept.
+#: Unrelated pairs cluster around -11.0 to -11.4; true EN/ES concept matches
+#: score >= -8.5.
+CROSS_ENCODER_MIN_LOGIT: Final[float] = -9.5
 
 #: Default generation length of a reply (2048 tokens allows full scripts/explanations).
 DEFAULT_MAX_TOKENS: Final[int] = 2048
@@ -655,9 +661,19 @@ class ChatSession:
             if not candidates:
                 return []
 
+        documents = [texts.get(key, key) for key, _ in candidates]
+        if self.reranker.is_cross_encoder:
+            scores = self.reranker.score(query, documents)
+            kept = [
+                (candidates[idx], scores[idx])
+                for idx in range(len(candidates))
+                if scores[idx] >= CROSS_ENCODER_MIN_LOGIT
+            ]
+            kept.sort(key=lambda item: -item[1])
+            return [cand for cand, _ in kept]
+
         if len(candidates) <= 1:
             return candidates
-        documents = [texts.get(key, key) for key, _ in candidates]
         order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
         return [candidates[index] for index in order]
 

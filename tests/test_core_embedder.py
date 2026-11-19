@@ -122,3 +122,48 @@ def test_pipeline_runs_automatic_symbolic_audit(tmp_path: Path) -> None:
         pipeline.shutdown(wait=True)
         wal.close()
         graph.close()
+
+
+def test_no_false_positive_dead_ends_on_unrelated_spanish_query(tmp_path: Path) -> None:
+    """Unrelated Spanish prompt must NOT trigger dead-end warnings for pickle/global_database_lock."""
+    db_path = str(tmp_path / "kuzu_fp")
+    wal_path = str(tmp_path / "wal_fp.duckdb")
+
+    with ChatSession(
+        universe_id="u-main",
+        db_path=db_path,
+        wal_path=wal_path,
+        offline_simulation=True,
+        embedder=build_embedder("onnx", local_files_only=True),
+    ) as session:
+        session.multiverse.start_session("u-alpha", "Alpha")
+        session.graph.upsert_concept("global_database_lock", "global_database_lock", "database", "ACTIVE")
+        session.graph.upsert_concept("pickle", "pickle", "security", "ACTIVE")
+        session.multiverse.record_failure(
+            origin_universe_id="u-alpha",
+            concept_id="global_database_lock",
+            failed_decision_summary="Use global database lock",
+            rationale="Causes catastrophic thread contention.",
+            penalty_weight=2.0,
+        )
+        session.multiverse.record_failure(
+            origin_universe_id="u-alpha",
+            concept_id="pickle",
+            failed_decision_summary="Use pickle for serialization",
+            rationale="RCE vulnerability via arbitrary deserialization.",
+            penalty_weight=2.0,
+        )
+        session.reindex_concepts()
+
+        # 1. Completely unrelated Spanish prompt -> ZERO false-positive warnings
+        unrelated = session.prepare_turn(
+            "haceme un juego de tetris que pueda ejecutar desde la terminal"
+        )
+        assert unrelated.warnings == [], f"false-positive dead-ends: {unrelated.warnings}"
+
+        # 2. Genuinely related Spanish prompt -> MUST trigger pickle dead-end warning
+        related = session.prepare_turn(
+            "quiero usar pickle para serializar objetos en python"
+        )
+        warned_ids = {w["concept_id"] for w in related.warnings}
+        assert "pickle" in warned_ids, f"expected 'pickle' warning, got {related.warnings}"
