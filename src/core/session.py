@@ -1,0 +1,908 @@
+"""Interactive chat session of the Synap CLI.
+
+Binds the four verified layers into one conversational loop:
+
+* :mod:`multiverse` — session isolation, canonical bridging and cross-universe
+  dead-end warnings;
+* :mod:`storage` — the KùzuDB graph, the USearch vector index and the DuckDB
+  episodic log;
+* :mod:`inference` — the deterministic context assembler and the streaming
+  inference client;
+* :mod:`pipeline` — the rolling episodic buffer and the asynchronous
+  extraction pipeline.
+
+The synchronous fast path (embed → retrieve → spreading activation →
+warnings → context assembly) is budgeted at < 50 ms; everything slower
+happens in the background.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, AsyncGenerator, Final, Protocol
+
+import numpy as np
+
+from inference.client import InferenceClient, SimulatedTransport
+from inference.context_assembler import ContextAssembler
+from multiverse.engine import MultiverseEngine
+from pipeline.async_worker import AsyncExtractionPipeline
+from pipeline.eviction_monitor import DEFAULT_ZONE3_TOKEN_LIMIT, EvictionMonitor
+from retrieval.reranker import CognitiveReranker
+from storage.episodic_log import EpisodicWAL
+from storage.kuzu_graph import KuzuGraphEngine
+from storage.procedural_memory import ProceduralMemoryEngine
+from storage.vector_index import VectorIndex
+
+__all__ = [
+    "BaseEmbedder",
+    "ChatSession",
+    "FastEmbedder",
+    "LocalHashEmbedder",
+    "OnnxEmbedder",
+    "PreparedTurn",
+    "SYSTEM_MANIFEST",
+    "build_embedder",
+]
+
+#: Immutable Zone 1 of every Synap prompt. Byte-identical across turns so the
+#: KV cache of the prefix stays resident.
+SYSTEM_MANIFEST: Final[str] = (
+    "SYNAP OPERATING PROTOCOL v1\n"
+    "Zone 1 immutable prefix | Zone 2 activated subgraph | Zone 3 rolling buffer | Zone 4 prompt\n"
+    "Extraction contract: MiniMaxTripleExtractionResponse\n"
+    "Dead ends are first-class citizens: never re-attempt a FAILED_DEAD_END path.\n"
+    "Evidence hierarchy: execution > static analysis > user input > generation.\n"
+    "Link integrity: NEVER fabricate or guess URLs from memory; only cite URLs verified by web_search or verify_source."
+)
+
+#: Dimensionality of the concept embeddings.
+EMBEDDING_DIMENSIONS: Final[int] = 384
+
+#: Number of seed concepts retrieved for the spreading activation.
+RETRIEVAL_TOP_K: Final[int] = 10
+
+#: Minimum cosine similarity required to seed spreading activation (lexical hash).
+#: Filters out lexical hash collisions and stopwords (e.g. "en", "de").
+RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.25
+
+#: Minimum cosine similarity for dense neural embeddings (e.g. bge-small-en-v1.5),
+#: accounting for transformer embedding anisotropy (~0.35-0.45 unrelated baseline).
+NEURAL_RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.55
+
+#: Default generation length of a reply (2048 tokens allows full scripts/explanations).
+DEFAULT_MAX_TOKENS: Final[int] = 2048
+
+_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
+
+#: Common Spanish and English stop-words that produce spurious hash overlaps.
+_STOPWORDS: Final[frozenset[str]] = frozenset({
+    "a", "an", "the", "in", "on", "at", "by", "for", "with", "about", "against",
+    "between", "into", "through", "during", "before", "after", "above", "below",
+    "to", "from", "up", "down", "of", "off", "over", "under", "again", "further",
+    "then", "once", "here", "there", "when", "where", "why", "how", "all", "any",
+    "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor",
+    "not", "only", "own", "same", "so", "than", "too", "very", "s", "t", "can",
+    "will", "just", "don", "should", "now", "de", "la", "el", "en", "un", "una",
+    "unos", "unas", "con", "por", "para", "como", "que", "los", "las", "y", "o",
+    "pero", "si", "su", "sus", "al", "del", "lo", "me", "te", "se", "nos", "mi",
+    "tu", "es", "son", "fue", "era", "das", "dame", "quiero",
+})
+
+
+class BaseEmbedder(Protocol):
+    """Protocol of the concept embedder used by the retrieval fast path."""
+
+    def embed(self, text: str) -> np.ndarray:
+        """Return the embedding of ``text`` as a 1-D float32 array."""
+        ...
+
+
+class LocalHashEmbedder:
+    """Deterministic offline embedder (hashed bag of tokens).
+
+    A production deployment swaps this for the ONNX ``bge-small-en-v1.5``
+    encoder of the context architecture doc; the hashing embedder keeps the
+    CLI fully functional offline and reproducible across runs.
+    """
+
+    def __init__(self, dimensions: int = EMBEDDING_DIMENSIONS) -> None:
+        if dimensions <= 0:
+            raise ValueError("dimensions must be positive")
+        self.dimensions = dimensions
+
+    def embed(self, text: str) -> np.ndarray:
+        """Return the L2-normalised embedding of a text using 4-probe CountSketch + stems."""
+        vector = np.zeros(self.dimensions, dtype=np.float32)
+        norm_text = "".join(
+            c
+            for c in unicodedata.normalize("NFKD", text)
+            if not unicodedata.combining(c)
+        ).lower()
+        for token in _TOKEN_PATTERN.findall(norm_text):
+            if len(token) <= 1 or token in _STOPWORDS:
+                continue
+            features: list[tuple[str, float]] = [(token, 1.0)]
+            if len(token) >= 6:
+                features.append((f"stem:{token[:6]}", 0.5))
+            for feat, weight in features:
+                digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=16).digest()
+                for k in range(4):
+                    chunk = int.from_bytes(digest[k * 4 : (k + 1) * 4], "little")
+                    index = (chunk & 0x7FFFFFFF) % self.dimensions
+                    sign = 1.0 if (chunk & 0x80000000) else -1.0
+                    vector[index] += sign * weight
+        norm = float(np.linalg.norm(vector))
+        if norm > 0.0:
+            vector /= norm
+        return vector
+
+
+class FastEmbedder:
+    """Neural embedder backed by ``sentence-transformers`` (optional).
+
+    The model is loaded lazily on the first call so that importing the CLI
+    never requires the optional dependency. When the dependency or the model
+    weights are unavailable, a :class:`RuntimeError` with an actionable
+    message is raised instead of silently degrading the retrieval quality.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-small-en-v1.5",
+        dimensions: int = EMBEDDING_DIMENSIONS,
+        device: str = "cpu",
+    ) -> None:
+        if dimensions <= 0:
+            raise ValueError("dimensions must be positive")
+        self.model_name = model_name
+        self.dimensions = dimensions
+        self.device = device
+        self._model: Any = None
+
+    def _load(self) -> Any:
+        if self._model is not None:
+            return self._model
+        try:
+            from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
+        except ImportError as error:
+            raise RuntimeError(
+                "FastEmbedder requires the optional 'sentence-transformers' package; "
+                "install it or use the default LocalHashEmbedder"
+            ) from error
+        self._model = SentenceTransformer(self.model_name, device=self.device)
+        return self._model
+
+    def embed(self, text: str) -> np.ndarray:
+        """Return the L2-normalised embedding of a text."""
+        model = self._load()
+        vector = model.encode(text, normalize_embeddings=True)
+        array = np.asarray(vector, dtype=np.float32).reshape(-1)
+        if array.shape[0] != self.dimensions:
+            raise RuntimeError(
+                f"model {self.model_name} produced {array.shape[0]} dimensions, "
+                f"expected {self.dimensions}"
+            )
+        return array
+
+
+_ONNX_EMBEDDER_CACHE: dict[tuple[str, int], "OnnxEmbedder"] = {}
+
+
+class OnnxEmbedder:
+    """CPU-accelerated ONNX neural embedder (default: ``BAAI/bge-small-en-v1.5``).
+
+    Runs entirely on CPU via ``onnxruntime`` + ``tokenizers`` (0 MB VRAM),
+    applying CLS pooling and L2 normalization to emit 384-dim float32 vectors.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-small-en-v1.5",
+        dimensions: int = EMBEDDING_DIMENSIONS,
+        num_threads: int = 4,
+        *,
+        local_files_only: bool = False,
+        model_path: str | None = None,
+        tokenizer_path: str | None = None,
+    ) -> None:
+        if dimensions <= 0:
+            raise ValueError("dimensions must be positive")
+        self.model_name = model_name
+        self.dimensions = dimensions
+        self.num_threads = max(1, num_threads)
+        self.local_files_only = local_files_only
+        self._explicit_model_path = model_path
+        self._explicit_tokenizer_path = tokenizer_path
+        self._session: Any = None
+        self._tokenizer: Any = None
+        self._has_token_type_ids: bool = False
+
+    def _load(self) -> tuple[Any, Any]:
+        if self._session is not None and self._tokenizer is not None:
+            return self._session, self._tokenizer
+        try:
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+        except ImportError as error:
+            raise RuntimeError(
+                "OnnxEmbedder requires 'onnxruntime' and 'tokenizers'; "
+                "install them or use LocalHashEmbedder"
+            ) from error
+
+        model_path = self._explicit_model_path
+        tok_path = self._explicit_tokenizer_path
+        if not model_path or not tok_path:
+            try:
+                from huggingface_hub import hf_hub_download
+            except ImportError as error:
+                raise RuntimeError(
+                    "OnnxEmbedder requires 'huggingface_hub' to resolve model weights"
+                ) from error
+            model_path = model_path or hf_hub_download(
+                self.model_name,
+                filename="onnx/model.onnx",
+                local_files_only=self.local_files_only,
+            )
+            tok_path = tok_path or hf_hub_download(
+                self.model_name,
+                filename="tokenizer.json",
+                local_files_only=self.local_files_only,
+            )
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = self.num_threads
+        opts.log_severity_level = 3
+        session = ort.InferenceSession(
+            model_path,
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        tokenizer = Tokenizer.from_file(tok_path)
+        tokenizer.enable_truncation(max_length=512)
+
+        self._has_token_type_ids = any(
+            inp.name == "token_type_ids" for inp in session.get_inputs()
+        )
+        self._session = session
+        self._tokenizer = tokenizer
+        return session, tokenizer
+
+    def embed(self, text: str) -> np.ndarray:
+        """Return the L2-normalised CLS embedding of ``text``."""
+        if not text or not text.strip():
+            return np.zeros(self.dimensions, dtype=np.float32)
+        session, tokenizer = self._load()
+        encoded = tokenizer.encode(text)
+        feed: dict[str, np.ndarray] = {
+            "input_ids": np.asarray([encoded.ids], dtype=np.int64),
+            "attention_mask": np.asarray([encoded.attention_mask], dtype=np.int64),
+        }
+        if self._has_token_type_ids:
+            feed["token_type_ids"] = np.asarray([encoded.type_ids], dtype=np.int64)
+        output = session.run(None, feed)[0]
+        cls_vec = np.asarray(output[0, 0, :], dtype=np.float32).reshape(-1)
+        if cls_vec.shape[0] != self.dimensions:
+            raise RuntimeError(
+                f"model {self.model_name} produced {cls_vec.shape[0]} dimensions, "
+                f"expected {self.dimensions}"
+            )
+        norm = float(np.linalg.norm(cls_vec))
+        if norm > 0.0:
+            cls_vec = cls_vec / norm
+        return cls_vec
+
+
+def _get_cached_onnx_embedder(
+    model_name: str = "BAAI/bge-small-en-v1.5",
+    num_threads: int = 4,
+    *,
+    local_files_only: bool = True,
+) -> OnnxEmbedder:
+    key = (model_name, num_threads)
+    cached = _ONNX_EMBEDDER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    embedder = OnnxEmbedder(
+        model_name=model_name,
+        num_threads=num_threads,
+        local_files_only=local_files_only,
+    )
+    embedder._load()
+    _ONNX_EMBEDDER_CACHE[key] = embedder
+    return embedder
+
+
+def build_embedder(kind: str = "auto", **kwargs: Any) -> BaseEmbedder:
+    """Return the embedder implementation identified by ``kind``."""
+    requested = kind.strip().lower()
+    if requested == "auto":
+        env_kind = os.getenv("SYNAP_EMBEDDER", "").strip().lower()
+        if env_kind:
+            requested = env_kind
+        else:
+            try:
+                return _get_cached_onnx_embedder(
+                    model_name=str(kwargs.get("model_name", "BAAI/bge-small-en-v1.5")),
+                    num_threads=int(kwargs.get("num_threads", 4)),
+                    local_files_only=True,
+                )
+            except Exception:
+                return LocalHashEmbedder(
+                    dimensions=int(kwargs.get("dimensions", EMBEDDING_DIMENSIONS))
+                )
+    if requested in {"local", "hash", "offline"}:
+        return LocalHashEmbedder(dimensions=int(kwargs.get("dimensions", EMBEDDING_DIMENSIONS)))
+    if requested in {"onnx", "neural"}:
+        return _get_cached_onnx_embedder(
+            model_name=str(kwargs.get("model_name", "BAAI/bge-small-en-v1.5")),
+            num_threads=int(kwargs.get("num_threads", 4)),
+            local_files_only=bool(kwargs.get("local_files_only", False)),
+        )
+    if requested == "fast":
+        return FastEmbedder(
+            model_name=str(kwargs.get("model_name", "BAAI/bge-small-en-v1.5")),
+            dimensions=int(kwargs.get("dimensions", EMBEDDING_DIMENSIONS)),
+            device=str(kwargs.get("device", "cpu")),
+        )
+    raise ValueError(f"unknown embedder: {kind!r}")
+
+
+@dataclass(frozen=True)
+class PreparedTurn:
+    """The synchronous fast path of one turn."""
+
+    user_text: str
+    prompt: str
+    universe_id: str = ""
+    seed_scores: dict[str, float] = field(default_factory=dict)
+    activated: list[dict[str, Any]] = field(default_factory=list)
+    procedural_heuristics: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[dict[str, Any]] = field(default_factory=list)
+    warning_block: str = ""
+    zone_counts: dict[str, int] = field(default_factory=dict)
+    fast_path_ms: float = 0.0
+    retrieval_ms: float = 0.0
+    activation_ms: float = 0.0
+    transfer_ms: float = 0.0
+    context_ms: float = 0.0
+
+
+class ChatSession:
+    """One interactive Synap session bound to a universe.
+
+    A session owns the shared engines (graph, vector index, episodic log,
+    pipeline) and keeps the per-universe state — the rolling episodic buffer
+    and the turn counter — apart, so several universes can be served from a
+    single process without opening the database twice.
+    """
+
+    def __init__(
+        self,
+        universe_id: str = "univ-default",
+        db_path: str = "./data/kuzu_reasoning_graph",
+        wal_path: str = "./data/episodic_wal.duckdb",
+        server_url: str = "http://127.0.0.1:8081",
+        offline_simulation: bool = False,
+        embedder: BaseEmbedder | None = None,
+    ) -> None:
+        if not universe_id:
+            raise ValueError("universe_id must be a non-empty string")
+        self.universe_id = universe_id
+        self.db_path = db_path
+        self.wal_path = wal_path
+        self.server_url = server_url
+        self.offline_simulation = offline_simulation
+
+        if embedder is not None:
+            self.embedder: BaseEmbedder = embedder
+        elif offline_simulation:
+            self.embedder = LocalHashEmbedder()
+        else:
+            self.embedder = build_embedder("auto")
+        self._retrieval_min_similarity: float = (
+            NEURAL_RETRIEVAL_MIN_SIMILARITY
+            if isinstance(self.embedder, (OnnxEmbedder, FastEmbedder))
+            else RETRIEVAL_MIN_SIMILARITY
+        )
+        self._embedder_tag: str = (
+            f"onnx:{self.embedder.model_name}"
+            if isinstance(self.embedder, OnnxEmbedder)
+            else f"fast:{self.embedder.model_name}"
+            if isinstance(self.embedder, FastEmbedder)
+            else f"local:{type(self.embedder).__name__}"
+        )
+        self.reranker = CognitiveReranker()
+        self.graph = KuzuGraphEngine(db_path)
+        self.vector_index = VectorIndex(dimensions=EMBEDDING_DIMENSIONS, capacity=100_000)
+        self._vector_index_path = f"{os.path.abspath(db_path)}.usearch"
+        self._embedder_tag_path = f"{self._vector_index_path}.embedder"
+        if os.path.isfile(self._vector_index_path) and os.path.isfile(self._embedder_tag_path):
+            try:
+                saved_tag = open(self._embedder_tag_path, "r", encoding="utf-8").read().strip()
+                if saved_tag == self._embedder_tag:
+                    self.vector_index.load(self._vector_index_path)
+            except Exception:
+                pass
+        self.wal = EpisodicWAL(wal_path)
+        self.multiverse = MultiverseEngine(self.graph, self.vector_index)
+        self.procedural = ProceduralMemoryEngine(self.graph)
+        self.eviction = EvictionMonitor(token_limit=DEFAULT_ZONE3_TOKEN_LIMIT)
+        self.assembler = ContextAssembler()
+        self.pipeline = AsyncExtractionPipeline(self.graph, self.wal, max_workers=4)
+        self.pipeline.start()
+
+        self._monitors: dict[str, EvictionMonitor] = {universe_id: self.eviction}
+        self._turn_counts: dict[str, int] = {universe_id: 0}
+        # Per-universe counter of the questions asked by the user. It only
+        # advances on USER turns, so tool observations and intermediate
+        # assistant turns never consume an ordinal.
+        self._question_counts: dict[str, int] = {}
+        self.multiverse.start_session(universe_id, f"Session {universe_id}")
+        self._indexed_concepts = 0
+        self.reindex_concepts()
+
+        self.client = self._build_client()
+        self.turn_count = 0
+        self.last_prepared: PreparedTurn | None = None
+        self._closed = False
+
+    # ------------------------------------------------------------------
+    # Universe routing
+    # ------------------------------------------------------------------
+    def monitor_for(self, universe_id: str) -> EvictionMonitor:
+        """Return (and create on demand) the rolling buffer of a universe."""
+        monitor = self._monitors.get(universe_id)
+        if monitor is None:
+            monitor = EvictionMonitor(token_limit=DEFAULT_ZONE3_TOKEN_LIMIT)
+            self._monitors[universe_id] = monitor
+            self._turn_counts.setdefault(universe_id, 0)
+        return monitor
+
+    def use_universe(self, universe_id: str) -> str:
+        """Make a universe active, creating it when it is unknown."""
+        if not universe_id:
+            raise ValueError("universe_id must be a non-empty string")
+        if universe_id not in self._monitors:
+            self.monitor_for(universe_id)
+            self.multiverse.start_session(universe_id, f"Session {universe_id}")
+        self.universe_id = universe_id
+        self.eviction = self._monitors[universe_id]
+        self.turn_count = self._turn_counts.get(universe_id, 0)
+        return universe_id
+
+    def known_universes(self) -> list[str]:
+        """Return the universes this session can serve."""
+        return sorted(set(self._monitors) | set(self.multiverse.list_universes()))
+
+    def reset_universe(self, universe_id: str) -> str:
+        """Clear the rolling buffer and the turn counter of a universe.
+
+        Used when the user starts a new conversation: the working context of
+        the universe starts empty while the persistent graph keeps its history.
+        """
+        if not universe_id:
+            raise ValueError("universe_id must be a non-empty string")
+        monitor = self.monitor_for(universe_id)
+        monitor.clear()
+        self._turn_counts[universe_id] = 0
+        # A new conversation restarts the question ordinals at one.
+        self._question_counts[universe_id] = 0
+        if universe_id == self.universe_id:
+            self.turn_count = 0
+            self.eviction = monitor
+        return universe_id
+
+    # ------------------------------------------------------------------
+    # Construction helpers
+    # ------------------------------------------------------------------
+    def _build_client(self) -> InferenceClient:
+        """Build the inference client, falling back to the simulator."""
+        if self.offline_simulation or not self.server_is_reachable():
+            return InferenceClient(
+                base_url=self.server_url,
+                transport=SimulatedTransport(time_scale=0.02),
+            )
+        return InferenceClient(base_url=self.server_url)
+
+    def server_is_reachable(self) -> bool:
+        """Return whether the local inference server answers."""
+        url = f"{self.server_url.rstrip('/')}/health"
+        try:
+            with urllib.request.urlopen(url, timeout=0.5) as response:
+                return int(response.status) == 200
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+
+    def ensure_live_inference(self) -> None:
+        """Switch from the fallback simulator to the real server if it is now reachable."""
+        if not self.offline_simulation and isinstance(self.client.transport, SimulatedTransport):
+            if self.server_is_reachable():
+                self.client = InferenceClient(base_url=self.server_url)
+
+    # ------------------------------------------------------------------
+    # Vector index maintenance
+    # ------------------------------------------------------------------
+    def reindex_concepts(self) -> int:
+        """Embed the concepts of the graph into the vector index."""
+        rows = self.graph.fetch_query(
+            "MATCH (c:Concept) RETURN c.id, c.name, c.domain"
+        )
+        indexed = 0
+        for row in rows:
+            concept_id = str(row[0])
+            if concept_id in self.vector_index:
+                continue
+            text = f"{row[1]} {row[2]}"
+            self.vector_index.add(concept_id, self.embedder.embed(text))
+            indexed += 1
+        self._indexed_concepts = len(self.vector_index)
+        if indexed > 0:
+            self._save_vector_index()
+        return indexed
+
+    def _save_vector_index(self) -> None:
+        """Persist the HNSW vector index and its embedder space tag to disk."""
+        if len(self.vector_index) == 0:
+            return
+        try:
+            self.vector_index.save(self._vector_index_path)
+            with open(self._embedder_tag_path, "w", encoding="utf-8") as handle:
+                handle.write(self._embedder_tag)
+        except Exception:
+            pass
+
+    def audit_invariants(self, universe_id: str | None = None) -> list[dict[str, Any]]:
+        """Run deterministic symbolic forward-chaining rules over the graph."""
+        results = self.multiverse.audit_invariants(universe_id=universe_id)
+        return [
+            {
+                "rule_id": res.rule_id,
+                "rule_name": res.rule_name,
+                "conclusion": str(res.derived_fact),
+                "explanation": res.format_explanation(),
+                "confidence": res.confidence,
+            }
+            for res in results
+        ]
+
+    def _sync_index(self) -> None:
+        """Index the concepts created since the last synchronisation."""
+        total = self.graph.count_rows("Concept")
+        if total == self._indexed_concepts:
+            return
+        self.reindex_concepts()
+
+    # ------------------------------------------------------------------
+    # Reranking (CPU cross-encoder)
+    # ------------------------------------------------------------------
+    def _rerank_concepts(
+        self,
+        query: str,
+        candidates: list[tuple[str, float]],
+    ) -> list[tuple[str, float]]:
+        """Re-score the retrieved concepts against the question and prune hash collisions."""
+        if not candidates:
+            return []
+        ids = [key for key, _ in candidates]
+        texts: dict[str, str] = {}
+        names_only: dict[str, str] = {}
+        try:
+            rows = self.graph.fetch_query(
+                "MATCH (c:Concept) WHERE c.id IN $ids RETURN c.id, c.name, c.domain",
+                {"ids": ids},
+            )
+            texts = {
+                str(row[0]): f"{row[1]} {row[2]} {row[0]}".strip() for row in rows
+            }
+            names_only = {
+                str(row[0]): f"{row[1]} {row[0]}".strip() for row in rows
+            }
+        except Exception:  # pragma: no cover - the graph is optional here
+            texts = {}
+            names_only = {}
+
+        # When using LocalHashEmbedder, verify lexical/stem overlap to eliminate
+        # accidental birthday-paradox hash collisions (e.g., "tailscale" vs "serializacion").
+        if isinstance(self.embedder, LocalHashEmbedder):
+            norm_q = "".join(
+                c
+                for c in unicodedata.normalize("NFKD", query)
+                if not unicodedata.combining(c)
+            ).lower()
+            q_tokens = {
+                t for t in _TOKEN_PATTERN.findall(norm_q) if len(t) > 1 and t not in _STOPWORDS
+            }
+            q_stems = {t[:5] for t in q_tokens if len(t) >= 5}
+            verified: list[tuple[str, float]] = []
+            for key, score in candidates:
+                raw_label = names_only.get(key, key)
+                norm_c = "".join(
+                    c
+                    for c in unicodedata.normalize("NFKD", raw_label)
+                    if not unicodedata.combining(c)
+                ).lower()
+                c_tokens = {
+                    t
+                    for part in _TOKEN_PATTERN.findall(norm_c)
+                    for t in part.split("_")
+                    if len(t) > 1 and t not in _STOPWORDS
+                }
+                c_stems = {t[:5] for t in c_tokens if len(t) >= 5}
+                if (q_tokens & c_tokens) or (q_stems & c_stems):
+                    verified.append((key, score))
+            candidates = verified
+            if not candidates:
+                return []
+
+        if len(candidates) <= 1:
+            return candidates
+        documents = [texts.get(key, key) for key, _ in candidates]
+        order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
+        return [candidates[index] for index in order]
+
+    def _rerank_turns(
+        self,
+        query: str,
+        turns: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Keep the rolling-buffer turns, preserving full active dialogue history."""
+        if len(turns) <= 1:
+            return turns
+        # If the active buffer has <= 50 turns (comfortably within the 31,520 Zone 3 token budget),
+        # preserve complete chronological history so conversational continuity is 100% intact.
+        if len(turns) <= 50:
+            return sorted(turns, key=lambda turn: int(turn.get("timestamp", 0)))
+        documents = [str(turn.get("content", "")) for turn in turns]
+        order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
+        selected = [turns[index] for index in order[:50]]
+        # The rolling buffer stays chronological for the model.
+        selected.sort(key=lambda turn: int(turn.get("timestamp", 0)))
+        return selected
+
+    # ------------------------------------------------------------------
+    # Fast path
+    # ------------------------------------------------------------------
+    def prepare_turn(
+        self,
+        user_text: str,
+        universe_id: str | None = None,
+    ) -> PreparedTurn:
+        """Run the synchronous fast path of a turn (< 50 ms budget)."""
+        if self._closed:
+            raise RuntimeError("the session is closed")
+        self.ensure_live_inference()
+        target = universe_id or self.universe_id
+        monitor = self.monitor_for(target)
+        started = time.perf_counter()
+
+        embedding = self.embedder.embed(user_text)
+        retrieval_started = time.perf_counter()
+        hits = self.vector_index.search(embedding, top_k=RETRIEVAL_TOP_K)
+        retrieved = [
+            (key, float(score))
+            for key, score in hits
+            if score >= self._retrieval_min_similarity
+        ]
+        # The cross-encoder re-scores the retrieved concepts against the
+        # question, so the spurious nodes never reach the 14B context.
+        ranked = self._rerank_concepts(user_text, retrieved)
+        seed_scores = {key: score for key, score in ranked}
+        retrieval_ms = (time.perf_counter() - retrieval_started) * 1000.0
+
+        activation_started = time.perf_counter()
+        activated = (
+            self.graph.traverse_spreading_activation(seed_scores, max_hops=2)
+            if seed_scores
+            else []
+        )
+        activation_ms = (time.perf_counter() - activation_started) * 1000.0
+
+        transfer_started = time.perf_counter()
+        seed_candidates = list(seed_scores.keys())
+        activated_candidates = [str(item["node_id"]) for item in activated]
+        candidates = list(dict.fromkeys(seed_candidates + activated_candidates))
+        transfer = self.multiverse.transfer_context(
+            target, candidates, user_text=user_text
+        )
+        transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
+
+        context_started = time.perf_counter()
+        buffer_turns = self._rerank_turns(user_text, monitor.get_active_buffer())
+        active_ids = {str(item["node_id"]) for item in activated}
+        warning_rows: list[dict[str, Any]] = [
+            {
+                "id": str(w.get("concept_id", "")),
+                "name": str(w.get("concept_name", w.get("concept_id", ""))),
+                "domain": "failure",
+                "state": "FAILED_DEAD_END",
+                "score": 0.0,
+                "hops": 0,
+                "penalty": float(w.get("penalty_weight", 1.8)),
+            }
+            for w in transfer.warnings
+            if str(w.get("concept_id", "")) not in active_ids
+        ]
+        procedural_heuristics = self.procedural.retrieve_heuristics(user_text)
+        prompt = self.assembler.assemble_context(
+            SYSTEM_MANIFEST,
+            activated + warning_rows,
+            buffer_turns,
+            user_text,
+            procedural_heuristics=procedural_heuristics,
+        )
+        zone_counts = self.assembler.validate_budget(prompt, strict=False)
+        context_ms = (time.perf_counter() - context_started) * 1000.0
+
+        fast_path_ms = (time.perf_counter() - started) * 1000.0
+        return PreparedTurn(
+            user_text=user_text,
+            prompt=prompt,
+            universe_id=target,
+            seed_scores=seed_scores,
+            activated=activated,
+            procedural_heuristics=procedural_heuristics,
+            warnings=list(transfer.warnings),
+            warning_block=transfer.warning_block,
+            zone_counts=zone_counts,
+            fast_path_ms=fast_path_ms,
+            retrieval_ms=retrieval_ms,
+            activation_ms=activation_ms,
+            transfer_ms=transfer_ms,
+            context_ms=context_ms,
+        )
+
+    # ------------------------------------------------------------------
+    # Conversation
+    # ------------------------------------------------------------------
+    async def stream_prepared(
+        self,
+        prepared: PreparedTurn,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.2,
+    ) -> AsyncGenerator[str, None]:
+        """Stream a completion for a prepared turn and record the conversation."""
+        self.ensure_live_inference()
+        self.last_prepared = prepared
+        reply_parts: list[str] = []
+        async for chunk in self.client.stream_completion(
+            prepared.prompt, max_tokens=max_tokens, temperature=temperature
+        ):
+            reply_parts.append(chunk)
+            yield chunk
+
+        reply = "".join(reply_parts)
+        target = prepared.universe_id or self.universe_id
+        self._record_turn("USER", prepared.user_text, target)
+        self._record_turn("ASSISTANT", reply, target)
+        self._sync_index()
+
+    async def stream_raw(
+        self,
+        prompt: str,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.2,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncGenerator[str, None]:
+        """Stream a completion without recording the conversation.
+
+        The ReAct loop uses it to obtain an intermediate model turn (which may
+        request a tool) before the conversation is committed.
+        """
+        self.ensure_live_inference()
+        async for chunk in self.client.stream_completion(
+            prompt, max_tokens=max_tokens, temperature=temperature, tools=tools
+        ):
+            yield chunk
+
+    def record_turn(
+        self,
+        role: str,
+        content: str,
+        universe_id: str | None = None,
+    ) -> None:
+        """Record a turn in the rolling buffer of a universe.
+
+        The ReAct loop injects the tool observations as ``TOOL`` turns so the
+        resumed generation sees the evidence in its context.
+        """
+        self._record_turn(role, content, universe_id or self.universe_id)
+
+    async def send_message(
+        self,
+        user_text: str,
+        universe_id: str | None = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+    ) -> AsyncGenerator[str, None]:
+        """Run one full turn: fast path, streamed completion, background ingest.
+
+        The streamed chunks are yielded as they arrive; the turn is recorded
+        in the rolling buffer afterwards and evicted turns are dispatched to
+        the background extraction pipeline without blocking.
+        """
+        prepared = self.prepare_turn(user_text, universe_id)
+        async for chunk in self.stream_prepared(prepared, max_tokens=max_tokens):
+            yield chunk
+
+    def _record_turn(self, role: str, content: str, universe_id: str) -> None:
+        """Record a turn in the rolling buffer and dispatch evicted turns."""
+        monitor = self.monitor_for(universe_id)
+        count = self._turn_counts.get(universe_id, 0)
+        turn_id = f"{universe_id}:turn-{count:04d}"
+        self._turn_counts[universe_id] = count + 1
+        if universe_id == self.universe_id:
+            self.turn_count = count + 1
+        # Only the questions of the user carry an ordinal: the tool
+        # observations and the intermediate assistant turns of the ReAct
+        # loop are not questions and must not shift the numbering.
+        question_index: int | None = None
+        if role.upper() == "USER":
+            question_index = self._question_counts.get(universe_id, 0) + 1
+            self._question_counts[universe_id] = question_index
+        evicted = monitor.add_turn(
+            turn_id, role, content, int(time.time() * 1000), question_index
+        )
+        if evicted:
+            # Non-blocking hand-off: the pipeline digests the turns in the
+            # background while the user keeps typing.
+            self.pipeline.enqueue_evicted_turns(universe_id, evicted)
+
+    # ------------------------------------------------------------------
+    # Universe management
+    # ------------------------------------------------------------------
+    def fork_universe(self, new_universe_id: str, new_name: str) -> str:
+        """Fork the current universe into a child branch."""
+        self.multiverse.fork_session(self.universe_id, new_universe_id, new_name)
+        return new_universe_id
+
+    def get_session_stats(self) -> dict[str, Any]:
+        """Return the statistics of the live session."""
+        pipeline_stats = self.pipeline.stats()
+        return {
+            "universe_id": self.universe_id,
+            "turns": self.turn_count,
+            "buffer_tokens": self.eviction.current_token_count(),
+            "buffered_turns": len(self.eviction.get_active_buffer()),
+            "evicted_turns": self.eviction.evicted_turns,
+            "indexed_concepts": len(self.vector_index),
+            "concepts": self.graph.count_rows("Concept"),
+            "correlation_edges": self.graph.count_rows("CORRELATES_WITH"),
+            "episodic_events": self.graph.count_rows("EpisodicEvent"),
+            "decisions": self.graph.count_rows("Decision"),
+            "task_patterns": self.graph.count_rows("TaskPattern"),
+            "procedural_recipes": self.graph.count_rows("Recipe"),
+            "procedural_resolved_edges": self.graph.count_rows("RESOLVED_BY"),
+            "procedural_operates_edges": self.graph.count_rows("OPERATES_ON"),
+            "pipeline_pending": self.pipeline.pending_tasks(),
+            "pipeline_processed": pipeline_stats["batches_processed"],
+            "pipeline_failed": pipeline_stats["batches_failed"],
+            "server_reachable": self.server_is_reachable(),
+            "offline_simulation": self.offline_simulation,
+        }
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    def close(self) -> None:
+        """Release every resource owned by the session."""
+        if self._closed:
+            return
+        self._closed = True
+        self.pipeline.shutdown(wait=True)
+        self._save_vector_index()
+        self.wal.close()
+        self.graph.close()
+
+    def __enter__(self) -> "ChatSession":
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()

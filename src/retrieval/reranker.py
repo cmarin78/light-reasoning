@@ -253,8 +253,8 @@ class CognitiveReranker:
     def _load(self) -> None:
         """Try to load the ONNX cross-encoder; fall back to the lexical model."""
         try:
-            import onnxruntime  # type: ignore[import-not-found]
-            from tokenizers import Tokenizer  # type: ignore[import-not-found]
+            import onnxruntime
+            from tokenizers import Tokenizer
         except ImportError:
             logger.debug("onnxruntime/tokenizers unavailable, using the lexical reranker")
             return
