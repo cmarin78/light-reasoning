@@ -29,6 +29,8 @@ from .conflict_arbitration import ConflictArbitrator, EvidenceTier
 from .cross_universe_bridge import CrossUniverseBridge
 from .dead_end_propagation import DeadEndPropagator
 from .universe_branch import UniverseBranch
+from reasoning.engine import DeterministicRuleEngine
+from reasoning.rules import InferenceResult
 
 __all__ = ["MultiverseEngine", "TransferQuery"]
 
@@ -83,6 +85,7 @@ class MultiverseEngine:
         )
         self.dead_ends = DeadEndPropagator(kuzu_engine)
         self.arbitrator = ConflictArbitrator(kuzu_engine)
+        self.reasoning = DeterministicRuleEngine()
         self._sessions: dict[str, UniverseBranch] = {}
 
     # ------------------------------------------------------------------
@@ -277,6 +280,16 @@ class MultiverseEngine:
     # ------------------------------------------------------------------
     # Introspection
     # ------------------------------------------------------------------
+    def audit_invariants(
+        self, universe_id: str | None = None
+    ) -> list[InferenceResult]:
+        """Execute deterministic forward-chaining rules over KùzuDB at zero token cost.
+
+        Evaluates integrity constraints (e.g. dead-end adoption, supersession retractions,
+        transitive penalty diffusion) and automatically writes back enforced state mutations.
+        """
+        return self.reasoning.apply_to_kuzu(self.kuzu_engine, universe_id=universe_id)
+
     def evidence_tiers(self) -> dict[str, float]:
         """Return the authority weight of every evidence tier."""
         return {tier.name: tier.authority_weight for tier in EvidenceTier}

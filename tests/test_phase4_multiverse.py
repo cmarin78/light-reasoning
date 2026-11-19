@@ -441,6 +441,34 @@ def test_universe_branching(graph: KuzuGraphEngine, engine: MultiverseEngine) ->
     check(len(snapshot["decisions"]) >= 1, "the snapshot carries the decisions")
 
 
+def test_multiverse_deterministic_reasoning_audit(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    """MultiverseEngine.audit_invariants catches dead-end adoptions and mutates Kùzu at 0 tokens."""
+    engine.start_session("univ-audit", "Audit Session")
+    graph.upsert_concept("c_bad_algo", "Flawed Algorithm", "math", STATE_FAILED_DEAD_END, 2.0)
+    graph.upsert_decision(
+        "dec_adopted_bad",
+        "univ-audit",
+        "Adopt Flawed Algorithm",
+        "Initial proposal",
+        "COMMITTED",
+        0.9,
+    )
+    graph.link_activates("Decision", "dec_adopted_bad", "c_bad_algo")
+
+    inferences = engine.audit_invariants(universe_id="univ-audit")
+    check(len(inferences) == 1, "expected 1 rule violation detected")
+    check(inferences[0].rule_name == "DeadEndDecisionConflict", "expected dead-end conflict rule")
+
+    decisions = graph.fetch_decisions("univ-audit")
+    matching = [d for d in decisions if d["id"] == "dec_adopted_bad"]
+    check(len(matching) == 1, "expected decision present")
+    check(matching[0]["state"] == "REJECTED", "expected decision state mutated to REJECTED")
+    check("[RULE ENFORCED]" in matching[0]["summary"], "expected summary tag")
+
+
 def _run_checks(checks: "list[Callable[[], None]]") -> None:
     """Run the checks, collecting the failures for the script-mode summary."""
     for check_call in checks:
@@ -465,6 +493,7 @@ def main() -> int:
                 lambda: test_dead_end_topological_bridging(graph, engine),
                 lambda: test_conflict_arbitration(graph, engine),
                 lambda: test_universe_branching(graph, engine),
+                lambda: test_multiverse_deterministic_reasoning_audit(graph, engine),
             ]
         )
     finally:

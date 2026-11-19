@@ -1,0 +1,28 @@
+"""Deterministic Symbolic Reasoning Engine for Synap.
+
+Provides forward-chaining deduction, invariant checking, and cross-universe
+negative knowledge propagation at zero token cost.
+"""
+
+from __future__ import annotations
+
+from reasoning.engine import DEFAULT_RULES, DeterministicRuleEngine
+from reasoning.rules import (
+    Fact,
+    InferenceResult,
+    Rule,
+    RuleType,
+    parse_fact_string,
+    unify_pattern,
+)
+
+__all__ = [
+    "Fact",
+    "Rule",
+    "RuleType",
+    "InferenceResult",
+    "DEFAULT_RULES",
+    "DeterministicRuleEngine",
+    "parse_fact_string",
+    "unify_pattern",
+]
