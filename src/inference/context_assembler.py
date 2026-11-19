@@ -52,8 +52,9 @@ DEAD_END_HEADING: Final[str] = "### ⚠️ KNOWN DEAD-ENDS"
 #: Node state of a disproven path.
 DEAD_END_STATE: Final[str] = "FAILED_DEAD_END"
 
-#: Total deterministic context budget of the architecture document.
-TOTAL_CONTEXT_TOKENS: Final[int] = 60_000
+#: Total deterministic working-context budget aligned to the 32,768-token native
+#: Qwen 2.5 window (with 768 tokens of BPE tokenization safety margin).
+TOTAL_CONTEXT_TOKENS: Final[int] = 32_000
 
 #: Conservative token overhead of the ``[ROLE] `` prefix of a buffered turn.
 _TURN_OVERHEAD_TOKENS: Final[int] = 6
@@ -85,12 +86,12 @@ class ContextBudgetError(ValueError):
 
 @dataclass(frozen=True)
 class ZoneBudget:
-    """Token allocation of the four zones."""
+    """Token allocation of the four zones (32k native Q8_0 envelope)."""
 
-    prefix_tokens: int = 4_096
-    subgraph_tokens: int = 16_384
-    buffer_tokens: int = 31_520
-    headroom_tokens: int = 8_000
+    prefix_tokens: int = 2_048
+    subgraph_tokens: int = 8_192
+    buffer_tokens: int = 17_664
+    headroom_tokens: int = 4_096
 
     @property
     def input_tokens(self) -> int:
@@ -127,12 +128,12 @@ class ContextAssembler:
 
     def __init__(
         self,
-        prefix_tokens: int = 4_096,
-        subgraph_tokens: int = 16_384,
-        buffer_tokens: int = 31_520,
-        headroom_tokens: int = 8_000,
+        prefix_tokens: int = 2_048,
+        subgraph_tokens: int = 8_192,
+        buffer_tokens: int = 17_664,
+        headroom_tokens: int = 4_096,
         *,
-        prompt_reserve_tokens: int = 4_096,
+        prompt_reserve_tokens: int = 2_048,
         token_counter: TokenCounter | None = None,
     ) -> None:
         if min(prefix_tokens, subgraph_tokens, buffer_tokens, headroom_tokens) < 0:

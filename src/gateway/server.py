@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from fastapi import UploadFile as FastAPIUploadFile
 
-from cli.chat_session import ChatSession
+from core.session import ChatSession
 from mcp.registry import default_registry
 
 from .react import (
@@ -593,18 +593,22 @@ def _tool_frame(
 
 
 def create_app(
-    db_path: str = "./data/kuzu_reasoning_graph",
-    wal_path: str = "./data/episodic_wal.duckdb",
-    server_url: str = "http://127.0.0.1:8081",
+    db_path: str | None = None,
+    wal_path: str | None = None,
+    server_url: str | None = None,
     offline_simulation: bool = False,
     threads_dir: str = DEFAULT_THREADS_DIR,
     uploads_dir: str = DEFAULT_UPLOADS_DIR,
 ) -> FastAPI:
     """Create and configure the FastAPI Gateway application."""
+    resolved_db_path: str = db_path if db_path is not None else os.getenv("SYNAP_DB_PATH", "./data/kuzu_reasoning_graph")
+    resolved_wal_path: str = wal_path if wal_path is not None else os.getenv("SYNAP_WAL_PATH", "./data/episodic_wal.duckdb")
+    resolved_server_url: str = server_url if server_url is not None else os.getenv("SYNAP_SERVER_URL", "http://127.0.0.1:8081")
+
     session_manager = SessionManager(
-        db_path=db_path,
-        wal_path=wal_path,
-        server_url=server_url,
+        db_path=resolved_db_path,
+        wal_path=resolved_wal_path,
+        server_url=resolved_server_url,
         offline_simulation=offline_simulation,
     )
     thread_store = ThreadStore(threads_dir)
@@ -951,9 +955,39 @@ def create_app(
         )
         return result
 
+    @app.post("/api/graph/audit")
+    async def audit_graph(
+        universe_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run deterministic symbolic reasoning rules over the KùzuDB graph."""
+        session = session_manager.session()
+        inferences = session.audit_invariants(universe_id=universe_id)
+        return {
+            "universe_id": universe_id or "all",
+            "inferences": inferences,
+            "count": len(inferences),
+        }
+
+    @app.get("/api/graph/as-of")
+    async def graph_as_of(
+        universe_id: str | None = None,
+        valid_at_ms: int | None = None,
+        recorded_at_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Return a bi-temporal point-in-time snapshot of concepts and decisions."""
+        session = session_manager.session()
+        return session.graph.query_as_of(
+            universe_id=universe_id,
+            as_of_valid_time=valid_at_ms,
+            as_of_recorded_at=recorded_at_ms,
+        )
+
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
         created = int(time.time())
+        active_model = os.getenv(
+            "SYNAP_MODEL", "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+        )
         return {
             "object": "list",
             "data": [
@@ -965,7 +999,7 @@ def create_app(
                     "permission": [],
                 },
                 {
-                    "id": "models/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+                    "id": active_model,
                     "object": "model",
                     "created": created,
                     "owned_by": "synap",

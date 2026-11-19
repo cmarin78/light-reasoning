@@ -317,6 +317,58 @@ def test_omp_integration(tmp_path: Any = None) -> None:
         check(call_args == ["/bin/omp", "--profile", "mock-synap", "-p", "hello"], "must call omp with correct flags")
 
 
+def test_cli_start_stop_restart() -> None:
+    """Test start, stop, and restart CLI commands."""
+    from unittest.mock import patch
+
+    # 1. Help outputs
+    for cmd in ["start", "stop", "restart"]:
+        res = runner.invoke(app, [cmd, "--help"])
+        check(res.exit_code == 0, f"synap {cmd} --help must succeed")
+        check(f"Synap cognitive services" in res.output, f"synap {cmd} --help output must match")
+
+    # 2. Invalid target
+    bad_res = runner.invoke(app, ["start", "bogus"])
+    check(bad_res.exit_code == 2, "start bogus target must fail with code 2")
+    check("unknown target: 'bogus'" in bad_res.output, "error message must report unknown target")
+
+    # 3. Invocation with mocks
+    with patch("cli.main._server_start") as mock_srv_start, \
+         patch("cli.main._gateway_start", return_value=True) as mock_gw_start, \
+         patch("cli.main._render_status") as mock_status, \
+         patch("cli.main._server_stop") as mock_srv_stop, \
+         patch("cli.main._gateway_stop") as mock_gw_stop:
+
+        # start gateway
+        res_gw = runner.invoke(app, ["start", "gateway", "--api-port", "8005"])
+        check(res_gw.exit_code == 0, f"start gateway failed: {res_gw.output}")
+        check(mock_gw_start.called, "_gateway_start must be called")
+        check(not mock_srv_start.called, "_server_start must NOT be called for gateway target")
+        check(mock_status.called, "status must be called after start")
+
+        mock_gw_start.reset_mock()
+        mock_srv_start.reset_mock()
+        mock_status.reset_mock()
+
+        # stop server
+        res_stop = runner.invoke(app, ["stop", "server"])
+        check(res_stop.exit_code == 0, f"stop server failed: {res_stop.output}")
+        check(mock_srv_stop.called, "_server_stop must be called")
+        check(not mock_gw_stop.called, "_gateway_stop must NOT be called for server target")
+
+        mock_srv_stop.reset_mock()
+        mock_gw_stop.reset_mock()
+
+        # restart all
+        res_restart = runner.invoke(app, ["restart", "all"])
+        check(res_restart.exit_code == 0, f"restart all failed: {res_restart.output}")
+        check(mock_gw_stop.called, "_gateway_stop must be called on restart all")
+        check(mock_srv_stop.called, "_server_stop must be called on restart all")
+        check(mock_srv_start.called, "_server_start must be called on restart all")
+        check(mock_gw_start.called, "_gateway_start must be called on restart all")
+
+
+
 def _run_checks(checks: "list[Callable[[], None]]") -> None:
     """Run the checks, collecting the failures for the script-mode summary."""
     for check_call in checks:
@@ -339,6 +391,7 @@ def main() -> int:
                 test_display_helpers,
                 test_hermes_tui_integration,
                 test_omp_integration,
+                test_cli_start_stop_restart,
             ]
         )
     finally:

@@ -40,10 +40,38 @@ warn_redundant_casts = true
 disallow_untyped_defs = true
 disallow_any_generics = true
 no_implicit_reexport = true
-files = ["src/storage", "src/pipeline", "src/inference", "src/multiverse", "src/cli", "src/gateway", "tests"]
+files = [
+    "src/storage",
+    "src/pipeline",
+    "src/inference",
+    "src/multiverse",
+    "src/reasoning",
+    "src/retrieval",
+    "src/workspace",
+    "src/mcp",
+    "src/core",
+    "src/cli",
+    "src/gateway",
+    "tests",
+]
 
 [[tool.mypy.overrides]]
-module = ["kuzu", "kuzu.*", "usearch", "usearch.*", "duckdb", "duckdb.*", "tiktoken", "tiktoken.*"]
+module = [
+    "kuzu",
+    "kuzu.*",
+    "usearch",
+    "usearch.*",
+    "duckdb",
+    "duckdb.*",
+    "tiktoken",
+    "tiktoken.*",
+    "onnxruntime",
+    "onnxruntime.*",
+    "tokenizers",
+    "tokenizers.*",
+    "huggingface_hub",
+    "huggingface_hub.*",
+]
 ignore_missing_imports = true
 
 [tool.setuptools.packages.find]

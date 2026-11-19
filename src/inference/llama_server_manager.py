@@ -54,7 +54,7 @@ class LlamaServerManager:
         draft_model_path: str | None = None,
         host: str = "127.0.0.1",
         port: int = 8081,
-        ctx_size: int = 65536,
+        ctx_size: int = 32768,
         threads: int = 16,
         *,
         executable: str | None = None,
@@ -63,6 +63,7 @@ class LlamaServerManager:
         extra_args: Sequence[str] | None = None,
         log_lines: int = 400,
         health_path: str = "/health",
+        log_file_path: str | None = None,
     ) -> None:
         if not model_path:
             raise ValueError("model_path must be a non-empty path")
@@ -86,6 +87,7 @@ class LlamaServerManager:
         self.parallel = parallel
         self.extra_args = list(extra_args) if extra_args else []
         self.health_path = health_path
+        self.log_file_path = log_file_path
 
         self._process: subprocess.Popen[str] | None = None
         self._logs: deque[str] = deque(maxlen=log_lines)
@@ -182,25 +184,45 @@ class LlamaServerManager:
                 raise LlamaServerError("llama-server is already running")
             command = self.build_command()
             self._logs.clear()
-            try:
-                self._process = subprocess.Popen(  # noqa: S603 - fixed argument vector
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    start_new_session=True,
+            if self.log_file_path:
+                from pathlib import Path
+                log_p = Path(self.log_file_path)
+                log_p.parent.mkdir(parents=True, exist_ok=True)
+                log_file = log_p.open("a", encoding="utf-8")
+                try:
+                    self._process = subprocess.Popen(
+                        command,
+                        stdout=log_file,
+                        stderr=log_file,
+                        text=True,
+                        start_new_session=True,
+                    )
+                    log_file.close()
+                except OSError as error:
+                    log_file.close()
+                    raise LlamaServerError(
+                        f"failed to launch llama-server: {' '.join(command)}"
+                    ) from error
+            else:
+                try:
+                    self._process = subprocess.Popen(  # noqa: S603 - fixed argument vector
+                        command,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                        start_new_session=True,
+                    )
+                except OSError as error:
+                    raise LlamaServerError(
+                        f"failed to launch llama-server: {' '.join(command)}"
+                    ) from error
+                self._reader = threading.Thread(
+                    target=self._pump_output,
+                    name="llama-server-log",
+                    daemon=True,
                 )
-            except OSError as error:
-                raise LlamaServerError(
-                    f"failed to launch llama-server: {' '.join(command)}"
-                ) from error
-            self._reader = threading.Thread(
-                target=self._pump_output,
-                name="llama-server-log",
-                daemon=True,
-            )
-            self._reader.start()
+                self._reader.start()
 
     def _pump_output(self) -> None:
         """Drain the server output into the log ring buffer."""
@@ -279,6 +301,13 @@ class LlamaServerManager:
     # ------------------------------------------------------------------
     def logs(self, limit: int = 50) -> list[str]:
         """Return the most recent server log lines."""
+        if self.log_file_path and os.path.exists(self.log_file_path):
+            try:
+                with open(self.log_file_path, "r", encoding="utf-8", errors="replace") as f:
+                    file_lines = deque(f, maxlen=limit)
+                return [line.rstrip("\n") for line in file_lines]
+            except Exception:
+                pass
         with self._lock:
             lines = list(self._logs)
         if limit <= 0:

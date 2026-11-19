@@ -7,6 +7,10 @@ import urllib.error
 import concurrent.futures
 from typing import Any
 
+import pytest
+
+pytestmark = pytest.mark.live
+
 GATEWAY_URL = "http://127.0.0.1:8000"
 
 

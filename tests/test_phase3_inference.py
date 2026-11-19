@@ -189,7 +189,7 @@ def test_budget_compliance() -> None:
     check(report["within_budget"] == 1, "a normal context must fit the input budget")
     check(
         report["total_tokens"] <= assembler.budget.input_tokens,
-        "the total must not exceed the 52,000 token input budget",
+        "the total must not exceed the 27,904 token input budget",
     )
     check(
         report["zone2_tokens"] <= assembler.budget.subgraph_tokens,
@@ -199,10 +199,10 @@ def test_budget_compliance() -> None:
         report["zone3_tokens"] <= assembler.budget.buffer_tokens,
         "Zone 3 must respect its nominal allocation",
     )
-    check(report["total_budget_tokens"] == 60_000, "the working budget is 60,000 tokens")
+    check(report["total_budget_tokens"] == 32_000, "the working budget is 32,000 tokens")
     check(
-        report["generation_headroom_tokens"] == 8_000,
-        "the generation headroom is 8,000 tokens",
+        report["generation_headroom_tokens"] == 4_096,
+        "the generation headroom is 4,096 tokens",
     )
     for zone in (1, 2, 3, 4):
         check(
@@ -265,7 +265,7 @@ def test_server_command() -> None:
     check(command[0] == "llama-server", "the executable must be the first argument")
     required_pairs = [
         ("--model", "models/qwen2.5-14b-instruct-q4_k_m.gguf"),
-        ("--ctx-size", "65536"),
+        ("--ctx-size", "32768"),
         ("--cache-type-k", "q8_0"),
         ("--cache-type-v", "q8_0"),
         ("--threads", "16"),

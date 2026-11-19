@@ -45,7 +45,7 @@ HARDWARE_SUMMARY: Final[tuple[tuple[str, str], ...]] = (
     ("GPU", "NVIDIA RTX 4060 Ti 16 GB (Q8_0 KV cache)"),
     ("RAM", "128 GB DDR5 — 32 GB KùzuDB pool / 16 GB HNSW"),
     ("Graph", "KùzuDB in-process · USearch HNSW · DuckDB WAL"),
-    ("Budget", "60,000 tokens (4,096 prefix / 16,384 subgraph / 31,520 buffer)"),
+    ("Budget", "32,000 tokens (2,048 prefix / 8,192 subgraph / 17,664 buffer / 4,096 headroom)"),
 )
 
 

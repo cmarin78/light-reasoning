@@ -21,8 +21,8 @@ __all__ = [
     "DEFAULT_ZONE3_TOKEN_LIMIT",
 ]
 
-#: Zone 3 (Rolling Episodic Buffer) ceiling from the context architecture doc.
-DEFAULT_ZONE3_TOKEN_LIMIT: Final[int] = 31_520
+#: Zone 3 (Rolling Episodic Buffer) ceiling aligned to the 32k native context envelope.
+DEFAULT_ZONE3_TOKEN_LIMIT: Final[int] = 17_664
 
 #: Average characters per BPE token for English prose (cl100k_base ~4.0).
 _CHARS_PER_TOKEN: Final[int] = 4

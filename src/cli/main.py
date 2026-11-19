@@ -16,6 +16,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -28,7 +29,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from cli.chat_session import SYSTEM_MANIFEST, ChatSession
+from core.session import SYSTEM_MANIFEST, ChatSession
 from cli.display import (
     get_console,
     print_banner,
@@ -54,7 +55,9 @@ DEFAULT_MODEL: Final[str] = (
 )
 DEFAULT_WORKER_MODEL: Final[str] = "models/qwen2.5-3b-instruct-q8_0.gguf"
 DEFAULT_DRAFT_MODEL: Final[str] = "models/Qwen2.5-0.5B-Instruct-Q8_0.gguf"
+DEFAULT_CTX_SIZE: Final[int] = 32768
 SERVER_STATE_PATH: Final[str] = "./data/synap_server.json"
+GATEWAY_STATE_PATH: Final[str] = "./data/synap_gateway.json"
 
 #: Default endpoint of the local Synap gateway (``synap api``).
 DEFAULT_GATEWAY_URL: Final[str] = "http://127.0.0.1:8000"
@@ -125,8 +128,8 @@ def ensure_hermes_synap_profile(
         f"  base_url: {api_base}\n"
         f"  api_key: synap-local\n"
         f"  streaming: true\n"
-        f"  context_length: 65536\n"
-        f"  max_tokens: 8192\n"
+        f"  context_length: 32768\n"
+        f"  max_tokens: 4096\n"
         f"_config_version: 52\n"
     )
 
@@ -350,6 +353,37 @@ def _write_server_state(state: dict[str, Any]) -> None:
 
 def _clear_server_state() -> None:
     path = _server_state_path()
+    if path.exists():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _gateway_state_path() -> Path:
+    return Path(GATEWAY_STATE_PATH)
+
+
+def _read_gateway_state() -> dict[str, Any]:
+    path = _gateway_state_path()
+    if not path.exists():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_gateway_state(state: dict[str, Any]) -> None:
+    path = _gateway_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _clear_gateway_state() -> None:
+    path = _gateway_state_path()
     if path.exists():
         try:
             path.unlink()
@@ -936,20 +970,31 @@ def _session_fork(
 
 @app.command()
 def graph(
-    action: str = typer.Argument("stats", help="stats | dead-ends"),
+    action: str = typer.Argument("stats", help="stats | dead-ends | audit | history"),
     domain: str = typer.Option("", help="Restrict the statistics to a domain."),
+    universe_id: str = typer.Option("", help="Optional universe filter for audit/history."),
+    valid_at_ms: int = typer.Option(0, help="Valid-time epoch ms for bi-temporal history (0 = now)."),
+    recorded_at_ms: int = typer.Option(0, help="Recorded-at epoch ms for bi-temporal history (0 = now)."),
     db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
 ) -> None:
-    """Inspect the reasoning graph."""
+    """Inspect, audit, or time-travel the reasoning graph."""
     console = get_console()
     normalised = action.strip().lower()
-    # Read-only: prefer the running gateway to avoid the KùzuDB file lock.
+    # Read-only / gateway-backed paths avoid KùzuDB exclusive file lock conflicts.
     if normalised == "stats" and _use_gateway(db_path) and _graph_stats_from_gateway(domain, console):
         return
     if (
         normalised in {"dead-ends", "deadends"}
         and _use_gateway(db_path)
         and _graph_dead_ends_from_gateway(console)
+    ):
+        return
+    if normalised == "audit" and _use_gateway(db_path) and _graph_audit_from_gateway(universe_id, console):
+        return
+    if (
+        normalised == "history"
+        and _use_gateway(db_path)
+        and _graph_history_from_gateway(universe_id, valid_at_ms, recorded_at_ms, console)
     ):
         return
     engine = _open_graph(db_path)
@@ -960,10 +1005,160 @@ def graph(
         if normalised in {"dead-ends", "deadends"}:
             _graph_dead_ends(engine, console)
             return
+        if normalised == "audit":
+            _graph_audit(engine, universe_id or None, console)
+            return
+        if normalised == "history":
+            _graph_history(
+                engine,
+                universe_id or None,
+                valid_at_ms or None,
+                recorded_at_ms or None,
+                console,
+            )
+            return
         console.print(Text(f"unknown action: {action}", style="red"))
         raise typer.Exit(code=2)
     finally:
         engine.close()
+
+
+def _graph_audit_from_gateway(universe_id: str, console: Console) -> bool:
+    """Trigger symbolic reasoning audit via the running gateway."""
+    if not _gateway_online():
+        return False
+    query = f"?universe_id={universe_id}" if universe_id else ""
+    req = urllib.request.Request(
+        f"{DEFAULT_GATEWAY_URL.rstrip('/')}/api/graph/audit{query}",
+        data=b"",
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            if int(resp.status) != 200:
+                return False
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return False
+    _render_audit_table(payload.get("inferences", []), console, via_gateway=True)
+    return True
+
+
+def _graph_audit(engine: KuzuGraphEngine, universe_id: str | None, console: Console) -> None:
+    """Run deterministic symbolic rules directly against KùzuDB."""
+    from reasoning.engine import DeterministicRuleEngine
+
+    reasoner = DeterministicRuleEngine()
+    results = reasoner.apply_to_kuzu(engine, universe_id=universe_id)
+    inferences = [
+        {
+            "rule_id": res.rule_id,
+            "rule_name": res.rule_name,
+            "conclusion": str(res.derived_fact),
+            "explanation": res.format_explanation(),
+            "confidence": res.confidence,
+        }
+        for res in results
+    ]
+    _render_audit_table(inferences, console, via_gateway=False)
+
+
+def _render_audit_table(
+    inferences: list[dict[str, Any]],
+    console: Console,
+    *,
+    via_gateway: bool,
+) -> None:
+    if not inferences:
+        console.print(Text("No invariant violations or new symbolic deductions.", style="green"))
+        if via_gateway:
+            console.print(Text("served by the running Synap gateway", style="dim"))
+        return
+    table = Table(title="Symbolic Reasoning Audit", header_style="bold magenta", expand=False)
+    table.add_column("Rule", style="bold")
+    table.add_column("Conclusion", style="yellow")
+    table.add_column("Explanation")
+    for item in inferences:
+        table.add_row(
+            f"{item.get('rule_id', '')} ({item.get('rule_name', '')})",
+            str(item.get("conclusion", "")),
+            str(item.get("explanation", "")),
+        )
+    console.print(table)
+    if via_gateway:
+        console.print(Text("served by the running Synap gateway", style="dim"))
+
+
+def _graph_history_from_gateway(
+    universe_id: str,
+    valid_at_ms: int,
+    recorded_at_ms: int,
+    console: Console,
+) -> bool:
+    """Fetch a bi-temporal snapshot from the running gateway."""
+    if not _gateway_online():
+        return False
+    params: list[str] = []
+    if universe_id:
+        params.append(f"universe_id={universe_id}")
+    if valid_at_ms:
+        params.append(f"valid_at_ms={valid_at_ms}")
+    if recorded_at_ms:
+        params.append(f"recorded_at_ms={recorded_at_ms}")
+    qs = f"?{'&'.join(params)}" if params else ""
+    payload = _gateway_json(f"/api/graph/as-of{qs}")
+    if not isinstance(payload, dict):
+        return False
+    _render_history_table(payload, console, via_gateway=True)
+    return True
+
+
+def _graph_history(
+    engine: KuzuGraphEngine,
+    universe_id: str | None,
+    valid_at_ms: int | None,
+    recorded_at_ms: int | None,
+    console: Console,
+) -> None:
+    """Query a bi-temporal snapshot directly against KùzuDB."""
+    snapshot = engine.query_as_of(
+        universe_id=universe_id,
+        as_of_valid_time=valid_at_ms,
+        as_of_recorded_at=recorded_at_ms,
+    )
+    _render_history_table(snapshot, console, via_gateway=False)
+
+
+def _render_history_table(
+    snapshot: dict[str, Any],
+    console: Console,
+    *,
+    via_gateway: bool,
+) -> None:
+    concepts = snapshot.get("concepts", [])
+    decisions = snapshot.get("decisions", [])
+    table = Table(
+        title=f"Bi-Temporal Snapshot (valid_at={snapshot.get('as_of_valid_time')} | recorded_at={snapshot.get('as_of_recorded_at')})",
+        header_style="bold cyan",
+        expand=False,
+    )
+    table.add_column("Kind", style="bold")
+    table.add_column("ID")
+    table.add_column("Name / Summary")
+    table.add_column("State", style="yellow")
+    for c in concepts[:25]:
+        table.add_row("Concept", str(c.get("id", "")), str(c.get("name", "")), str(c.get("state", "")))
+    for d in decisions[:25]:
+        table.add_row("Decision", str(d.get("id", "")), str(d.get("summary", ""))[:60], str(d.get("state", "")))
+    console.print(table)
+    console.print(
+        Text(
+            f"Total active at snapshot: {len(concepts)} concepts, {len(decisions)} decisions",
+            style="dim",
+        )
+    )
+    if via_gateway:
+        console.print(Text("served by the running Synap gateway", style="dim"))
 
 
 def _graph_stats_from_gateway(domain: str, console: Console) -> bool:
@@ -1103,6 +1298,7 @@ def _server_start(
     port: int,
     timeout: float,
     console: Console,
+    ctx_size: int = DEFAULT_CTX_SIZE,
 ) -> None:
     """Launch llama-server and record its state."""
     state = _read_server_state()
@@ -1115,6 +1311,8 @@ def _server_start(
         draft_model_path=draft_model or None,
         host=host,
         port=port,
+        ctx_size=ctx_size,
+        log_file_path="./data/synap_server.log",
     )
     try:
         manager.start()
@@ -1129,6 +1327,7 @@ def _server_start(
             "port": port,
             "model": model,
             "draft_model": draft_model,
+            "ctx_size": ctx_size,
             "ready": ready,
             "started_at": int(time.time()),
         }
@@ -1138,10 +1337,21 @@ def _server_start(
             Text(f"llama-server ready on http://{host}:{port} (pid {manager.pid})", style="green")
         )
         return
+    if not manager.is_running():
+        recent_logs = manager.logs(5)
+        err_detail = ("\nLast log lines:\n" + "\n".join(recent_logs)) if recent_logs else ""
+        console.print(
+            Text(
+                f"llama-server exited unexpectedly on startup — see ./data/synap_server.log{err_detail}",
+                style="red",
+            )
+        )
+        _clear_server_state()
+        return
     console.print(
         Text(
             f"llama-server started (pid {manager.pid}) but not ready after {timeout:.0f}s — "
-            "see the server logs.",
+            "see ./data/synap_server.log",
             style="yellow",
         )
     )
@@ -1170,6 +1380,139 @@ def _server_stop(console: Console) -> None:
             pass
     _clear_server_state()
     console.print(Text(f"stopped llama-server (pid {pid})", style="green"))
+
+
+def _gateway_start(
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    timeout: float = 15.0,
+    server_url: str = DEFAULT_SERVER_URL,
+    console: Console | None = None,
+) -> bool:
+    """Launch the Synap Cognitive Gateway in the background and record its state."""
+    if console is None:
+        console = get_console()
+
+    gw_url = f"http://{host}:{port}"
+    gw_info = _gateway_json("/health", url=gw_url)
+    if isinstance(gw_info, dict) and gw_info.get("status") == "ok":
+        console.print(Text(f"Synap Gateway already running on {gw_url}", style="yellow"))
+        return True
+
+    state = _read_gateway_state()
+    old_pid = state.get("pid")
+    if isinstance(old_pid, int) and _process_alive(old_pid):
+        console.print(Text(f"Synap Gateway already running (pid {old_pid}) on {gw_url}", style="yellow"))
+        return True
+
+    log_path = Path("./data/synap_gateway.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_file = log_path.open("a", encoding="utf-8")
+
+    project_root = str(Path(__file__).resolve().parents[2])
+    src_dir = str(Path(__file__).resolve().parents[1])
+    current_pythonpath = os.environ.get("PYTHONPATH", "")
+    new_pythonpath = f"{src_dir}:{current_pythonpath}" if current_pythonpath else src_dir
+    env = {
+        **os.environ,
+        "PYTHONPATH": new_pythonpath,
+        "SYNAP_SERVER_URL": server_url,
+    }
+
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "gateway.server:create_app",
+                "--factory",
+                "--host",
+                host,
+                "--port",
+                str(port),
+            ],
+            cwd=project_root,
+            env=env,
+            stdout=log_file,
+            stderr=log_file,
+            start_new_session=True,
+        )
+        log_file.close()
+    except Exception as exc:
+        console.print(Text(f"Failed to start Synap Gateway: {exc}", style="red"))
+        return False
+
+    deadline = time.monotonic() + timeout
+    ready = False
+    while time.monotonic() < deadline:
+        if not _process_alive(proc.pid):
+            break
+        info = _gateway_json("/health", url=gw_url)
+        if isinstance(info, dict) and info.get("status") == "ok":
+            ready = True
+            break
+        time.sleep(0.3)
+
+    _write_gateway_state(
+        {
+            "pid": proc.pid,
+            "host": host,
+            "port": port,
+            "ready": ready,
+            "started_at": int(time.time()),
+        }
+    )
+
+    if ready:
+        console.print(
+            Text(f"Synap Gateway ready on {gw_url} (pid {proc.pid})", style="green")
+        )
+        return True
+
+    if not _process_alive(proc.pid):
+        console.print(
+            Text(f"Synap Gateway crashed on startup — check {log_path}", style="red")
+        )
+        _clear_gateway_state()
+        return False
+
+    console.print(
+        Text(f"Synap Gateway started (pid {proc.pid}) — health check pending, see {log_path}", style="yellow")
+    )
+    return True
+
+
+def _gateway_stop(console: Console | None = None) -> None:
+    """Stop the supervised Synap Gateway process."""
+    if console is None:
+        console = get_console()
+
+    state = _read_gateway_state()
+    pid = state.get("pid")
+    if not isinstance(pid, int) or not _process_alive(pid):
+        _clear_gateway_state()
+        console.print(Text("no running Synap Gateway process found", style="dim"))
+        return
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as err:
+        console.print(Text(f"failed to stop Synap Gateway: {err}", style="red"))
+        _clear_gateway_state()
+        return
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _process_alive(pid):
+        time.sleep(0.1)
+    if _process_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    _clear_gateway_state()
+    console.print(Text(f"stopped Synap Gateway (pid {pid})", style="green"))
 
 
 def _server_status(console: Console) -> None:
@@ -1222,16 +1565,17 @@ def _server_status(console: Console) -> None:
     console.print(table)
 
 
-@app.command(name="status")
-def status(
-    gateway_url: str = typer.Option(DEFAULT_GATEWAY_URL, help="Synap Gateway URL."),
-    gpu_server_url: str = typer.Option(DEFAULT_SERVER_URL, help="GPU llama-server URL."),
-    cpu_server_url: str = typer.Option(DEFAULT_CPU_SERVER_URL, help="CPU llama-server URL."),
-    searxng_url: str = typer.Option(DEFAULT_SEARXNG_URL, help="SearXNG URL."),
-    db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
+def _render_status(
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+    gpu_server_url: str = DEFAULT_SERVER_URL,
+    cpu_server_url: str = DEFAULT_CPU_SERVER_URL,
+    searxng_url: str = DEFAULT_SEARXNG_URL,
+    db_path: str = DEFAULT_DB_PATH,
+    console: Console | None = None,
 ) -> None:
-    """Report the comprehensive status of the Synap cognitive cluster."""
-    console = get_console()
+    """Render the cluster status table."""
+    if console is None:
+        console = get_console()
     table = Table(title="Synap Cognitive Cluster Status", header_style="bold cyan", expand=False)
     table.add_column("Component", style="bold")
     table.add_column("Endpoint")
@@ -1270,13 +1614,16 @@ def status(
 
     # 3. Synap Cognitive Gateway
     gw_info = _gateway_json("/health", url=gateway_url)
+    gw_state = _read_gateway_state()
+    gw_pid = gw_state.get("pid") if isinstance(gw_state, dict) else None
     if isinstance(gw_info, dict) and gw_info.get("status") == "ok":
         univs = gw_info.get("active_universes", 0)
+        pid_str = f" · PID {gw_pid}" if gw_pid and _process_alive(gw_pid) else ""
         table.add_row(
             "Synap API Gateway",
             gateway_url,
             "[bold green]ONLINE[/bold green]",
-            f"Dual-Memory + ReAct Loop ({univs} active universes)",
+            f"Dual-Memory + ReAct Loop ({univs} active universes{pid_str})",
         )
     else:
         table.add_row("Synap API Gateway", gateway_url, "[bold red]OFFLINE[/bold red]", "—")
@@ -1325,6 +1672,24 @@ def status(
     table.add_row("Cognitive Storage", db_path, "[bold green]READY[/bold green]", storage_desc)
 
     console.print(table)
+
+
+@app.command(name="status")
+def status(
+    gateway_url: str = typer.Option(DEFAULT_GATEWAY_URL, help="Synap Gateway URL."),
+    gpu_server_url: str = typer.Option(DEFAULT_SERVER_URL, help="GPU llama-server URL."),
+    cpu_server_url: str = typer.Option(DEFAULT_CPU_SERVER_URL, help="CPU llama-server URL."),
+    searxng_url: str = typer.Option(DEFAULT_SEARXNG_URL, help="SearXNG URL."),
+    db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
+) -> None:
+    """Report the comprehensive status of the Synap cognitive cluster."""
+    _render_status(
+        gateway_url=gateway_url,
+        gpu_server_url=gpu_server_url,
+        cpu_server_url=cpu_server_url,
+        searxng_url=searxng_url,
+        db_path=db_path,
+    )
 
 
 @app.command(name="tui")
@@ -1392,6 +1757,101 @@ def api(
         uploads_dir=uploads_dir,
     )
     uvicorn.run(gateway_app, host=host, port=port, log_level="info")
+
+
+@app.command(name="start")
+def start(
+    target: str = typer.Argument("all", help="Target component to start: all | gateway | server."),
+    host: str = typer.Option("127.0.0.1", help="Host address for services."),
+    api_port: int = typer.Option(8000, help="Synap Gateway port."),
+    server_port: int = typer.Option(8081, help="llama-server port."),
+    model: str = typer.Option(DEFAULT_MODEL, help="Primary GGUF model path."),
+    draft_model: str = typer.Option(DEFAULT_DRAFT_MODEL, help="Speculative draft GGUF model path."),
+    ctx_size: int = typer.Option(DEFAULT_CTX_SIZE, help="Context size in tokens."),
+    timeout: float = typer.Option(60.0, help="Wait timeout in seconds for readiness."),
+) -> None:
+    """Start Synap cognitive services (gateway, server, or all)."""
+    console = get_console()
+    normalised = target.strip().lower()
+    if normalised not in {"all", "gateway", "server"}:
+        console.print(Text(f"unknown target: '{target}' (valid: all | gateway | server)", style="red"))
+        raise typer.Exit(code=2)
+
+    if normalised in {"server", "all"}:
+        try:
+            _server_start(
+                model=model,
+                draft_model=draft_model,
+                host=host,
+                port=server_port,
+                ctx_size=ctx_size,
+                timeout=timeout,
+                console=console,
+            )
+        except (typer.Exit, Exception) as exc:
+            if normalised == "server":
+                raise
+            console.print(Text(f"Warning: could not start llama-server ({exc}). Continuing with gateway...", style="yellow"))
+
+    if normalised in {"gateway", "all"}:
+        server_url = f"http://{host}:{server_port}"
+        _gateway_start(
+            host=host,
+            port=api_port,
+            timeout=min(timeout, 15.0),
+            server_url=server_url,
+            console=console,
+        )
+
+    console.print()
+    _render_status(
+        gateway_url=f"http://{host}:{api_port}",
+        gpu_server_url=f"http://{host}:{server_port}",
+        console=console,
+    )
+
+
+@app.command(name="stop")
+def stop(
+    target: str = typer.Argument("all", help="Target component to stop: all | gateway | server."),
+) -> None:
+    """Stop Synap cognitive services (gateway, server, or all)."""
+    console = get_console()
+    normalised = target.strip().lower()
+    if normalised not in {"all", "gateway", "server"}:
+        console.print(Text(f"unknown target: '{target}' (valid: all | gateway | server)", style="red"))
+        raise typer.Exit(code=2)
+
+    if normalised in {"gateway", "all"}:
+        _gateway_stop(console=console)
+
+    if normalised in {"server", "all"}:
+        _server_stop(console=console)
+
+
+@app.command(name="restart")
+def restart(
+    target: str = typer.Argument("all", help="Target component to restart: all | gateway | server."),
+    host: str = typer.Option("127.0.0.1", help="Host address for services."),
+    api_port: int = typer.Option(8000, help="Synap Gateway port."),
+    server_port: int = typer.Option(8081, help="llama-server port."),
+    model: str = typer.Option(DEFAULT_MODEL, help="Primary GGUF model path."),
+    draft_model: str = typer.Option(DEFAULT_DRAFT_MODEL, help="Speculative draft GGUF model path."),
+    ctx_size: int = typer.Option(DEFAULT_CTX_SIZE, help="Context size in tokens."),
+    timeout: float = typer.Option(60.0, help="Wait timeout in seconds for readiness."),
+) -> None:
+    """Restart Synap cognitive services (gateway, server, or all)."""
+    stop(target=target)
+    start(
+        target=target,
+        host=host,
+        api_port=api_port,
+        server_port=server_port,
+        model=model,
+        draft_model=draft_model,
+        ctx_size=ctx_size,
+        timeout=timeout,
+    )
 
 
 def main() -> None:
