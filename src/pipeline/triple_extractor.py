@@ -13,9 +13,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
+import urllib.error
+import urllib.request
 import uuid
 from typing import Any, Final, Mapping, Sequence
+
+logger = logging.getLogger("synap.pipeline.triple_extractor")
 
 __all__ = [
     "TripleExtractor",
@@ -133,8 +138,85 @@ def _slugify(value: str) -> str:
 class TripleExtractor:
     """Validating front-end for the relational triple extraction contract."""
 
-    def __init__(self, task_id: str | None = None) -> None:
+    def __init__(
+        self,
+        task_id: str | None = None,
+        *,
+        worker_url: str | None = None,
+        worker_timeout: float = 45.0,
+    ) -> None:
         self.task_id = task_id
+        self.worker_url = worker_url.rstrip("/") if worker_url else None
+        self.worker_timeout = max(1.0, worker_timeout)
+
+    def extract(self, text: str, universe_id: str) -> dict[str, Any]:
+        """Extract relational triples via CPU LLM worker when online, else heuristics."""
+        if self.worker_url and text.strip():
+            llm_payload = self._extract_via_worker(text, universe_id)
+            if llm_payload is not None:
+                return llm_payload
+        return self.heuristic_extract(text, universe_id)
+
+    def _extract_via_worker(self, text: str, universe_id: str) -> dict[str, Any] | None:
+        """Dispatch a JSON-constrained extraction call to the CPU llama-server worker."""
+        if not self.worker_url:
+            return None
+        task_id = self.task_id or f"extract-{uuid.uuid4().hex[:12]}"
+        system_prompt = (
+            "You are a lossless relational knowledge-graph extractor. "
+            "Extract typed entities and decisions strictly as a single JSON object matching:\n"
+            '{"task_id": "<id>", "concepts": [{"id": "snake_case", "name": "...", "domain": "...", '
+            '"state": "HYPOTHESIS|ACTIVE|VALIDATED|FAILED_DEAD_END", "penalty_weight": 0.0}], '
+            '"decisions": [{"id": "snake_case", "summary": "...", "rationale": "...", '
+            '"state": "PROPOSED|COMMITTED|SUPERSEDED|REJECTED"}], '
+            '"relations": [{"source_id": "snake_case", "target_id": "snake_case", '
+            '"relation_type": "ACTIVATES|CORRELATES_WITH|RESULTED_IN", "weight": 0.8}]}\n'
+            "Output ONLY compact single-line JSON (no indentation, no markdown fences, max 5 concepts)."
+        )
+        body = {
+            "model": "qwen2.5-3b-instruct",
+            "temperature": 0.0,
+            "max_tokens": 512,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": f"task_id={task_id}\nuniverse_id={universe_id}\n\nTranscript:\n{text[:6000]}",
+                },
+            ],
+        }
+        req = urllib.request.Request(
+            f"{self.worker_url}/v1/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.worker_timeout) as resp:
+                if int(resp.status) != 200:
+                    return None
+                raw = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError):
+            return None
+
+        try:
+            choices = raw.get("choices") or []
+            content = str(choices[0]["message"]["content"]).strip()
+            # Strip accidental markdown json fences if the model emitted them
+            if content.startswith("```"):
+                content = re.sub(r"^```(?:json)?\s*", "", content)
+                content = re.sub(r"\s*```$", "", content)
+            parsed = json.loads(content)
+            if isinstance(parsed, dict):
+                parsed.setdefault("task_id", task_id)
+                parsed.setdefault("concepts", [])
+                parsed.setdefault("decisions", [])
+                parsed.setdefault("relations", [])
+                return self.parse_and_validate(parsed)
+        except Exception as exc:
+            logger.debug("CPU worker extraction fallback to heuristics: %s", exc)
+        return None
 
     # ------------------------------------------------------------------
     # Validation

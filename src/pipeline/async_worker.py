@@ -21,6 +21,7 @@ from typing import Any, Final, Mapping, Sequence
 
 import duckdb
 
+from reasoning.engine import DeterministicRuleEngine
 from storage.episodic_log import EpisodicWAL
 from storage.kuzu_graph import KuzuGraphEngine
 
@@ -65,6 +66,8 @@ class AsyncExtractionPipeline:
         extractor: TripleExtractor | None = None,
         decay_engine: HebbianDecayEngine | None = None,
         decay_interval_batches: int = DEFAULT_DECAY_INTERVAL,
+        reasoning_engine: DeterministicRuleEngine | None = None,
+        audit_interval_batches: int = 1,
     ) -> None:
         if max_workers <= 0:
             raise ValueError("max_workers must be positive")
@@ -80,6 +83,12 @@ class AsyncExtractionPipeline:
             decay_engine if decay_engine is not None else HebbianDecayEngine(kuzu_engine)
         )
         self.decay_interval_batches = max(1, decay_interval_batches)
+        self.reasoning_engine = (
+            reasoning_engine
+            if reasoning_engine is not None
+            else DeterministicRuleEngine()
+        )
+        self.audit_interval_batches = max(1, audit_interval_batches)
 
         self._queue: queue.Queue[ExtractionBatch | None] = queue.Queue(
             maxsize=queue_size
@@ -96,8 +105,11 @@ class AsyncExtractionPipeline:
         self._last_error: str | None = None
         self._in_flight = 0
         self._batches_since_decay = 0
+        self._batches_since_audit = 0
         self._metrics: dict[str, int] = {
             "batches_enqueued": 0,
+            "audits_executed": 0,
+            "inferences_derived": 0,
             "batches_processed": 0,
             "batches_failed": 0,
             "batches_retried": 0,
@@ -254,11 +266,11 @@ class AsyncExtractionPipeline:
         # 1. Lossless episodic log.
         event_rows = self._persist_events(universe_id, turns)
 
-        # 2. Relational extraction.
+        # 2. Relational extraction (LLM CPU worker when reachable, heuristic fallback).
         payload = batch.raw_payload
         if payload is None:
             text = "\n".join(str(turn.get("content", "")) for turn in turns)
-            payload = self.extractor.heuristic_extract(text, universe_id)
+            payload = self.extractor.extract(text, universe_id)
         validated = self.extractor.parse_and_validate(payload)
 
         # 3. Graph ingestion.
@@ -273,6 +285,20 @@ class AsyncExtractionPipeline:
         if due:
             self.decay_engine.decay_cycle(universe_id, int(time.time() * 1000))
             self._increment("decay_cycles")
+
+        # 5. Deterministic symbolic invariant audit (zero token cost, <1ms).
+        with self._metrics_lock:
+            self._batches_since_audit += 1
+            audit_due = self._batches_since_audit >= self.audit_interval_batches
+            if audit_due:
+                self._batches_since_audit = 0
+        if audit_due:
+            inferences = self.reasoning_engine.apply_to_kuzu(
+                self.kuzu_engine, universe_id=universe_id
+            )
+            with self._metrics_lock:
+                self._metrics["audits_executed"] += 1
+                self._metrics["inferences_derived"] += len(inferences)
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         end_to_end_ms = (time.perf_counter() - batch.enqueued_at) * 1000.0

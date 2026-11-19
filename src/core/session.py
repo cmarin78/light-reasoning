@@ -36,6 +36,7 @@ from inference.context_assembler import ContextAssembler
 from multiverse.engine import MultiverseEngine
 from pipeline.async_worker import AsyncExtractionPipeline
 from pipeline.eviction_monitor import DEFAULT_ZONE3_TOKEN_LIMIT, EvictionMonitor
+from pipeline.triple_extractor import TripleExtractor
 from retrieval.reranker import CognitiveReranker
 from storage.episodic_log import EpisodicWAL
 from storage.kuzu_graph import KuzuGraphEngine
@@ -437,7 +438,18 @@ class ChatSession:
         self.procedural = ProceduralMemoryEngine(self.graph)
         self.eviction = EvictionMonitor(token_limit=DEFAULT_ZONE3_TOKEN_LIMIT)
         self.assembler = ContextAssembler()
-        self.pipeline = AsyncExtractionPipeline(self.graph, self.wal, max_workers=4)
+        worker_url = (
+            None
+            if offline_simulation
+            else os.getenv("SYNAP_WORKER_URL", "http://127.0.0.1:8082")
+        )
+        self.pipeline = AsyncExtractionPipeline(
+            self.graph,
+            self.wal,
+            max_workers=4,
+            extractor=TripleExtractor(worker_url=worker_url),
+            reasoning_engine=self.multiverse.reasoning,
+        )
         self.pipeline.start()
 
         self._monitors: dict[str, EvictionMonitor] = {universe_id: self.eviction}
@@ -884,6 +896,8 @@ class ChatSession:
             "pipeline_pending": self.pipeline.pending_tasks(),
             "pipeline_processed": pipeline_stats["batches_processed"],
             "pipeline_failed": pipeline_stats["batches_failed"],
+            "pipeline_audits": pipeline_stats["audits_executed"],
+            "pipeline_inferences": pipeline_stats["inferences_derived"],
             "server_reachable": self.server_is_reachable(),
             "offline_simulation": self.offline_simulation,
         }
