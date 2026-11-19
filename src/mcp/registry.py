@@ -142,8 +142,17 @@ class MCPRegistry:
             concept_slug = f"tool_{name}_{_slugify(arg_summary)}"
 
             if outcome == "error":
-                # Record as FAILED_DEAD_END in KuzuDB
-                error_msg = str(result.get("error", "Unknown tool error"))[:200]
+                # Ensure the tool-failure concept exists in KuzuDB before recording the dead-end
+                error_msg = str(
+                    result.get("error") or result.get("stderr") or "Unknown tool error"
+                ).strip()[:240]
+                session.graph.upsert_concept(
+                    concept_id=concept_slug,
+                    name=f"{name} failure",
+                    domain="tool_failure",
+                    state="FAILED_DEAD_END",
+                    penalty_weight=1.5,
+                )
                 session.multiverse.record_failure(
                     origin_universe_id=universe_id,
                     concept_id=concept_slug,

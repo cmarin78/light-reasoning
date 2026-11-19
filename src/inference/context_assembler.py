@@ -277,7 +277,9 @@ class ContextAssembler:
                 identifier = str(row.get("id", row.get("node_id", "")))
                 name = str(row.get("name", identifier))
                 penalty = float(row.get("penalty", row.get("penalty_weight", 0.0)))
-                lines.append(f"- `{identifier}` {name} — penalty {penalty:.2f}; do not revisit.")
+                rationale = str(row.get("rationale", "")).strip()
+                suffix = f" Reason: {rationale}" if rationale else ""
+                lines.append(f"- `{identifier}` {name} — penalty {penalty:.2f}; do not revisit.{suffix}")
             lines.append("")
         lines.append("| Concept | Domain | State | Score | Hops |")
         lines.append("| --- | --- | --- | --- | --- |")

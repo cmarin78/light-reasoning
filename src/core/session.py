@@ -969,7 +969,7 @@ class ChatSession:
         activated_candidates = [str(item["node_id"]) for item in activated]
         candidates = list(dict.fromkeys(seed_candidates + activated_candidates))
         transfer = self.multiverse.transfer_context(
-            target, candidates, user_text=user_text
+            target, candidates, include_local=True, user_text=user_text
         )
         transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
 
@@ -980,6 +980,15 @@ class ChatSession:
         )
         hydrated_epochs = self._hydrate_epoch_summaries(target, user_text, limit=10)
         extra_context = hydrated_epochs + hydrated_wal
+        warning_by_id = {
+            str(w.get("concept_id", "")): w
+            for w in transfer.warnings
+            if w.get("concept_id")
+        }
+        for item in activated:
+            cid = str(item.get("node_id", item.get("id", "")))
+            if cid in warning_by_id and not item.get("rationale"):
+                item["rationale"] = str(warning_by_id[cid].get("rationale", "")).strip()
         active_ids = {str(item["node_id"]) for item in activated}
         warning_rows: list[dict[str, Any]] = [
             {
@@ -990,6 +999,7 @@ class ChatSession:
                 "score": 0.0,
                 "hops": 0,
                 "penalty": float(w.get("penalty_weight", 1.8)),
+                "rationale": str(w.get("rationale", "")).strip(),
             }
             for w in transfer.warnings
             if str(w.get("concept_id", "")) not in active_ids

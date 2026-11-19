@@ -545,3 +545,45 @@ def test_dead_end_no_spurious_hash_collision_on_tailscale() -> None:
     serial_warning_ids = [w["concept_id"] for w in prep_serial.warnings]
     assert "pickle" in serial_warning_ids
 
+
+def test_same_universe_dead_end_warning_survives_and_renders_rationale() -> None:
+    """Same-universe dead-ends must fire in Zone 2 with their rationale (critical after Zone 3 eviction)."""
+    universe_id = "univ-local-regression-test"
+    payload = {
+        "concept_name": "wall_clock_ttl_cache",
+        "rationale": "Fails under backward NTP clock skew; use time.monotonic() instead.",
+        "penalty_weight": 2.5,
+        "domain": "concurrency",
+        "trigger_keywords": ["TTLCache", "ttl", "cache", "clock"],
+    }
+    status, _ = _request_api("POST", f"/api/universes/{universe_id}/dead-ends", payload=payload)
+    assert status == 200
+
+    session = _APP.state.session_manager.session()
+    prep = session.prepare_turn(
+        "Implement TTLCache with reliable clock expiration.",
+        universe_id,
+    )
+    warning_ids = [w["concept_id"] for w in prep.warnings]
+    assert "wall_clock_ttl_cache" in warning_ids
+    assert "Reason: Fails under backward NTP clock skew" in prep.prompt
+
+
+def test_registry_failed_tool_execution_persists_dead_end() -> None:
+    """Failed tool executions (with stderr instead of error) must persist as FAILED_DEAD_END in KuzuDB."""
+    session = _APP.state.session_manager.session()
+    universe_id = "univ-tool-failure-persist"
+    session.multiverse.start_session(universe_id, "Tool Failure Persist Test")
+
+    default_registry._record_cognitive_memory(
+        session=session,
+        universe_id=universe_id,
+        name="docker_sandbox",
+        arguments={"code": "assert False, 'boom_subcent_drift'"},
+        result={"status": "error", "exit_code": 1, "stderr": "AssertionError: boom_subcent_drift"},
+    )
+    dead_ends = session.graph.fetch_all_dead_ends()
+    matched = [d for d in dead_ends if str(d.get("concept_id", "")).startswith("tool_docker_sandbox_")]
+    assert len(matched) >= 1
+
+
