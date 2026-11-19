@@ -27,7 +27,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Final, Protocol
+from typing import Any, AsyncGenerator, Final, Protocol, Sequence
 
 import numpy as np
 
@@ -89,6 +89,28 @@ CROSS_ENCODER_MIN_LOGIT: Final[float] = -9.5
 DEFAULT_MAX_TOKENS: Final[int] = 2048
 
 _TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
+_ENTITY_SUBQUERY_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:[A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑáéíóúñ0-9]*(?:-[A-Za-zÁÉÍÓÚÑáéíóúñ0-9]+)+|"
+    r"[A-ZÁÉÍÓÚÑ][a-zA-Záéíóúñ0-9]+(?:\s+[A-ZÁÉÍÓÚÑ][a-zA-Záéíóúñ0-9]+)+|"
+    r"[A-Za-z]+_[A-Za-z0-9_]+|"
+    r"v\d+\.\d+(?:\.\d+)?)\b"
+)
+
+
+def _extract_entity_subqueries(text: str, max_subqueries: int = 4) -> list[str]:
+    """Extract distinct named-entity / identifier sub-queries for multi-hop recall."""
+    seen: set[str] = set()
+    subqueries: list[str] = []
+    for match in _ENTITY_SUBQUERY_PATTERN.finditer(text):
+        frag = match.group(0).strip()
+        key = frag.lower()
+        if len(frag) < 3 or key in seen:
+            continue
+        seen.add(key)
+        subqueries.append(frag)
+        if len(subqueries) >= max_subqueries:
+            break
+    return subqueries
 
 #: Common Spanish and English stop-words that produce spurious hash overlaps.
 _STOPWORDS: Final[frozenset[str]] = frozenset({
@@ -449,10 +471,12 @@ class ChatSession:
             if offline_simulation
             else os.getenv("SYNAP_WORKER_URL", "http://127.0.0.1:8082")
         )
+        # Single dedicated background writer thread prevents KùzuDB checkpoint
+        # transaction timeouts under heavy concurrent ingestion bursts.
         self.pipeline = AsyncExtractionPipeline(
             self.graph,
             self.wal,
-            max_workers=4,
+            max_workers=1,
             extractor=TripleExtractor(worker_url=worker_url),
             reasoning_engine=self.multiverse.reasoning,
         )
@@ -606,6 +630,7 @@ class ChatSession:
         self,
         query: str,
         candidates: list[tuple[str, float]],
+        subqueries: Sequence[str] = (),
     ) -> list[tuple[str, float]]:
         """Re-score the retrieved concepts against the question and prune hash collisions."""
         if not candidates:
@@ -663,11 +688,16 @@ class ChatSession:
 
         documents = [texts.get(key, key) for key, _ in candidates]
         if self.reranker.is_cross_encoder:
-            scores = self.reranker.score(query, documents)
+            best_scores = list(self.reranker.score(query, documents))
+            for subq in subqueries:
+                sub_scores = self.reranker.score(subq, documents)
+                for idx, sc in enumerate(sub_scores):
+                    if sc > best_scores[idx]:
+                        best_scores[idx] = sc
             kept = [
-                (candidates[idx], scores[idx])
+                (candidates[idx], best_scores[idx])
                 for idx in range(len(candidates))
-                if scores[idx] >= CROSS_ENCODER_MIN_LOGIT
+                if best_scores[idx] >= CROSS_ENCODER_MIN_LOGIT
             ]
             kept.sort(key=lambda item: -item[1])
             return [cand for cand, _ in kept]
@@ -725,15 +755,32 @@ class ChatSession:
 
         embedding = self.embedder.embed(user_text)
         retrieval_started = time.perf_counter()
-        hits = self.vector_index.search(embedding, top_k=RETRIEVAL_TOP_K)
-        retrieved = [
-            (key, float(score))
-            for key, score in hits
-            if score >= self._retrieval_min_similarity
-        ]
+        merged_hits: dict[str, float] = {}
+        for key, score in self.vector_index.search(embedding, top_k=RETRIEVAL_TOP_K):
+            if score > merged_hits.get(key, -1.0):
+                merged_hits[key] = float(score)
+
+        # Multi-entity retrieval: when a question mentions multiple distinct entities
+        # (e.g. cross-span synthesis), search each entity sub-query so a single
+        # averaged sentence embedding cannot drown out secondary entities.
+        subqueries = _extract_entity_subqueries(user_text)
+        for subq in subqueries:
+            sub_emb = self.embedder.embed(subq)
+            for key, score in self.vector_index.search(sub_emb, top_k=5):
+                if score > merged_hits.get(key, -1.0):
+                    merged_hits[key] = float(score)
+
+        retrieved = sorted(
+            (
+                (key, score)
+                for key, score in merged_hits.items()
+                if score >= self._retrieval_min_similarity
+            ),
+            key=lambda item: -item[1],
+        )
         # The cross-encoder re-scores the retrieved concepts against the
-        # question, so the spurious nodes never reach the 14B context.
-        ranked = self._rerank_concepts(user_text, retrieved)
+        # question (and extracted entity sub-queries) and prunes spurious nodes.
+        ranked = self._rerank_concepts(user_text, retrieved, subqueries=subqueries)
         seed_scores = {key: score for key, score in ranked}
         retrieval_ms = (time.perf_counter() - retrieval_started) * 1000.0
 

@@ -441,7 +441,11 @@ class ContextAssembler:
         prompt_budget = max(0, input_budget - prefix_tokens - subgraph_tokens - buffer_budget)
         prompt_text, _prompt_tokens = self.render_prompt(user_prompt, prompt_budget)
 
-        return "\n".join([prefix_text, subgraph_text, buffer_text, prompt_text])
+        # Place the stable chronological Zone 3 buffer BEFORE the dynamic Zone 2
+        # subgraph so GPU KV prefix caching retains both Zone 1 and the rolling
+        # conversation history across turns instead of re-prefilling Zone 3
+        # whenever Zone 2 retrieved concepts change.
+        return "\n".join([prefix_text, buffer_text, subgraph_text, prompt_text])
 
     # ------------------------------------------------------------------
     # Budget validation

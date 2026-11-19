@@ -396,16 +396,17 @@ class KuzuGraphEngine:
             self._conn.execute(query, dict(params) if params is not None else {})
 
     def _fetch(self, query: str, params: Mapping[str, Any] | None = None) -> list[tuple[Any, ...]]:
-        """Execute a read statement on the calling thread's read connection."""
-        result = self._read_connection().execute(
-            query, dict(params) if params is not None else {}
-        )
-        if isinstance(result, list):
-            result = result[-1]
-        rows: list[tuple[Any, ...]] = []
-        while result.has_next():
-            rows.append(tuple(result.get_next()))
-        return rows
+        """Execute a read statement serialized against write checkpoints via RLock."""
+        with self._write_lock:
+            result = self._read_connection().execute(
+                query, dict(params) if params is not None else {}
+            )
+            if isinstance(result, list):
+                result = result[-1]
+            rows: list[tuple[Any, ...]] = []
+            while result.has_next():
+                rows.append(tuple(result.get_next()))
+            return rows
 
     def fetch_query(
         self,
