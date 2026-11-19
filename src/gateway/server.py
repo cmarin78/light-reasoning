@@ -40,9 +40,11 @@ from mcp.registry import default_registry
 
 from .react import (
     MAX_TOOL_ITERATIONS,
+    MAX_TOOL_ITERATIONS_CEILING,
     ToolCall,
     ToolCallStreamParser,
     format_observation,
+    resolve_max_tool_iterations,
     strip_tool_calls,
     tool_event_result,
     tool_event_start,
@@ -152,6 +154,15 @@ class ChatCompletionRequest(BaseModel):
     user: str | None = None
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any | None = None
+    max_tool_iterations: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_TOOL_ITERATIONS_CEILING,
+        description=(
+            "Maximum number of ReAct tool rounds for this request. "
+            f"Defaults to {MAX_TOOL_ITERATIONS}; hard ceiling {MAX_TOOL_ITERATIONS_CEILING}."
+        ),
+    )
 
 
 class ToolExecuteRequest(BaseModel):
@@ -1064,6 +1075,9 @@ def create_app(
         max_tokens = request.max_tokens if request.max_tokens < 0 else min(request.max_tokens, 32768)
         # The model is told which tools exist so it can request them.
         tool_schemas = request.tools or default_registry.get_tool_schemas()
+        # The ReAct budget is dynamic per request (repository audits need more
+        # rounds) but always clamped by the hard safety ceiling.
+        max_iterations = resolve_max_tool_iterations(request.max_tool_iterations)
 
         if request.stream:
             async def sse_stream() -> AsyncGenerator[str, None]:
@@ -1098,6 +1112,7 @@ def create_app(
                     max_tokens,
                     request.temperature,
                     tool_schemas,
+                    max_iterations,
                 ):
                     yield frame
 
@@ -1148,6 +1163,7 @@ def create_app(
             max_tokens,
             request.temperature,
             tool_schemas,
+            max_iterations,
         ):
             payload = frame[len("data: ") :].strip()
             try:

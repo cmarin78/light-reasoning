@@ -477,6 +477,32 @@ def test_empty_messages_are_rejected() -> None:
     assert status == 400
 
 
+def test_max_tool_iterations_is_accepted_and_bounded() -> None:
+    """The request must accept a dynamic ReAct budget and reject one above the ceiling."""
+    from gateway.server import ChatCompletionRequest, ChatMessage
+
+    request = ChatCompletionRequest(
+        messages=[ChatMessage(role="user", content="audit this repo")],
+        max_tool_iterations=12,
+    )
+    assert request.max_tool_iterations == 12
+
+    default_request = ChatCompletionRequest(
+        messages=[ChatMessage(role="user", content="hi")]
+    )
+    assert default_request.max_tool_iterations is None
+
+    try:
+        ChatCompletionRequest(
+            messages=[ChatMessage(role="user", content="hi")],
+            max_tool_iterations=21,
+        )
+    except Exception:
+        pass
+    else:
+        raise AssertionError("a budget above the safety ceiling must be rejected")
+
+
 def test_upload_file_endpoint_image() -> None:
     """POST /api/upload must store an image and flag OCR readiness."""
     import base64

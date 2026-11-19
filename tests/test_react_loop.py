@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from gateway.react import (  # noqa: E402
     MAX_TOOL_ITERATIONS,
+    MAX_TOOL_ITERATIONS_CEILING,
     TOOL_CALL_END,
     TOOL_CALL_MARKER,
     ToolCall,
@@ -26,6 +27,7 @@ from gateway.react import (  # noqa: E402
     parse_openai_tool_calls,
     parse_tool_call_block,
     parse_tool_calls,
+    resolve_max_tool_iterations,
     strip_tool_calls,
     tool_event_result,
     tool_event_start,
@@ -428,6 +430,48 @@ def test_react_loop_respects_the_iteration_limit() -> None:
     check(
         len(executions) == MAX_TOOL_ITERATIONS,
         f"expected {MAX_TOOL_ITERATIONS} tool rounds, got {len(executions)}",
+    )
+
+
+def test_react_loop_honours_a_custom_iteration_budget() -> None:
+    """A caller-supplied budget must replace the static default."""
+    executions: list[str] = []
+
+    def looping_tool(**kwargs: Any) -> dict[str, Any]:
+        executions.append("call")
+        return {"status": "success", "output": "again"}
+
+    original = default_registry.get_tool("web_search")
+    default_registry.register("web_search", looping_tool, {"type": "function"})
+    try:
+        session = FakeSession(
+            scripts=[
+                "loop " + TOOL_CALL_MARKER
+                + json.dumps({"name": "web_search", "arguments": {}})
+                + TOOL_CALL_END
+            ]
+        )
+        session.client.scripts = session.scripts
+        asyncio.run(_collect_frames(session, max_iterations=12))
+    finally:
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
+
+    check(
+        len(executions) == 12,
+        f"expected 12 tool rounds with a custom budget, got {len(executions)}",
+    )
+
+
+def test_resolve_max_tool_iterations_clamps_to_the_safety_ceiling() -> None:
+    """The dynamic budget must default to 5 and never exceed the hard ceiling."""
+    check(resolve_max_tool_iterations(None) == MAX_TOOL_ITERATIONS, "None must fall back to the default")
+    check(resolve_max_tool_iterations(0) == MAX_TOOL_ITERATIONS, "0 must fall back to the default")
+    check(resolve_max_tool_iterations(1) == 1, "1 must be honoured")
+    check(resolve_max_tool_iterations(12) == 12, "12 must be honoured")
+    check(
+        resolve_max_tool_iterations(99) == MAX_TOOL_ITERATIONS_CEILING,
+        "requests above the ceiling must be clamped",
     )
 
 

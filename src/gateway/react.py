@@ -25,6 +25,8 @@ __all__ = [
     "ToolCall",
     "ToolCallStreamParser",
     "MAX_TOOL_ITERATIONS",
+    "MAX_TOOL_ITERATIONS_CEILING",
+    "resolve_max_tool_iterations",
     "TOOL_CALL_MARKER",
     "TOOL_CALL_END",
     "parse_tool_calls",
@@ -39,6 +41,20 @@ __all__ = [
 
 #: Maximum number of tool iterations in a single ReAct loop.
 MAX_TOOL_ITERATIONS: Final[int] = 5
+
+#: Hard safety ceiling for a client-requested iteration budget.
+MAX_TOOL_ITERATIONS_CEILING: Final[int] = 20
+
+
+def resolve_max_tool_iterations(value: int | None) -> int:
+    """Clamp a requested ReAct iteration budget into ``[1, MAX_TOOL_ITERATIONS_CEILING]``.
+
+    ``None`` (or a non-positive value) falls back to the default budget of
+    :data:`MAX_TOOL_ITERATIONS`.
+    """
+    if value is None or value <= 0:
+        return MAX_TOOL_ITERATIONS
+    return max(1, min(int(value), MAX_TOOL_ITERATIONS_CEILING))
 
 #: Default tool names recognized for bare tool calls when no registry is supplied.
 DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = (
