@@ -69,6 +69,7 @@ flowchart TD
 | **Source Code** | `.py`, `.js`, `.ts`, `.go`, `.rs`, `.c`, `.java`, `.sh` | AST / Tree-sitter skeletonization | **KùzuDB** + **USearch** | File path, classes, function signatures, docstrings, `IMPORTS` and `CALLS` edges, byte offsets. |
 | **Tabular & Structured** | `.csv`, `.tsv`, `.parquet`, `.json`, `.jsonl`, `.xml`, `.yaml` | Zero-copy schema & statistical profiling | **DuckDB** + **KùzuDB** | Column names, data types, row counts, null ratios, min/max/quantiles, and 3 sample rows. |
 | **Documents & Text** | `.txt`, `.md`, `.rst`, `.adoc`, `.log`, `.cfg`, `.ini` | Heading-aware sliding window chunking (512 tokens, 64 overlap) | **USearch** + **KùzuDB** | Document outline, section headers, 384-d vector embeddings, and `(file_path, start_byte, end_byte)` pointers. |
+| **PDF Documentation** | `.pdf` | `pypdf` page-text extraction, page-bounded semantic chunks | **USearch** + **KùzuDB** | Page-level chunks with `(file_path, page_number)` pointers; degrades to a clear `pdf_error` when `pypdf` is absent. |
 
 ---
 
@@ -181,5 +182,6 @@ This guarantees **zero context saturation** whether the project contains 10 file
   - [x] Python `ast` + polyglot regex symbol/import/call extractor for source files.
   - [x] DuckDB zero-copy `DESCRIBE` / `SUMMARIZE` profiler and virtual SQL view engine for `.csv`, `.tsv`, `.json`, `.jsonl`, and `.parquet`.
   - [x] Section-aware sliding window chunker with line pointers for `.txt`, `.md`, `.rst`, `.log`, and configs.
+  - [x] PDF page-text extractor (`pypdf`) producing page-referenced semantic chunks, with graceful degradation when the parser is not installed.
 - [x] **Phase C — MCP Tool Registration (`src/mcp/tools/workspace.py`):** Expose `workspace_index`, `workspace_map`, `workspace_query`, and `workspace_inspect` in `MCPRegistry` and `DEFAULT_KNOWN_TOOLS`.
 - [x] **Phase D — Verification Suite (`tests/test_workspace_indexer.py`):** Multi-format project test battery (117+ files across Python, TypeScript, CSV, JSON, JSONL, Markdown, TXT, and logs) verifying incremental delta caching, DuckDB SQL aggregations, symbol graph lookup, semantic chunk search, and surgical line caps.
