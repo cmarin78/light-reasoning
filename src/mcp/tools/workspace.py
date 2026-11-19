@@ -93,7 +93,8 @@ WORKSPACE_INDEX_SCHEMA: Final[dict[str, Any]] = {
         "description": (
             "Index or incrementally update a project directory containing source code, "
             "tabular datasets (.csv, .tsv, .parquet), structured JSON (.json, .jsonl), "
-            "and unstructured text (.txt, .md, .log, configs) using fast Blake2b delta hashing."
+            "unstructured text (.txt, .md, .log, configs) and PDF documentation (.pdf) "
+            "using fast Blake2b delta hashing."
         ),
         "parameters": {
             "type": "object",
@@ -149,7 +150,7 @@ WORKSPACE_QUERY_SCHEMA: Final[dict[str, Any]] = {
             "Supports three modes: "
             "'sql' (execute read-only DuckDB SQL queries like SELECT/GROUP BY/SUM over any .csv, .tsv, .json, .jsonl, or .parquet table alias listed in workspace_map), "
             "'graph' (search code classes, functions, signatures, imports, and call relationships), "
-            "and 'semantic' (CPU Cross-Encoder reranked search across .txt, .md, .log, .json, and code chunks)."
+            "and 'semantic' (CPU Cross-Encoder reranked search across .txt, .md, .log, .json, .pdf pages, and code chunks)."
         ),
         "parameters": {
             "type": "object",
@@ -186,7 +187,8 @@ WORKSPACE_INSPECT_SCHEMA: Final[dict[str, Any]] = {
         "name": "workspace_inspect",
         "description": (
             f"Tier-2 Microscope: Read a surgical line range (capped at {MAX_INSPECT_LINES} lines) "
-            "or a specific class/function symbol definition from a file in the workspace."
+            "or a specific class/function symbol definition from a file in the workspace. "
+            "For PDF documents the line range is interpreted as a page range."
         ),
         "parameters": {
             "type": "object",

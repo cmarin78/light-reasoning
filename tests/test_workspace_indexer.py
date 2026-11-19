@@ -20,6 +20,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from mcp import default_registry  # noqa: E402
@@ -118,6 +120,138 @@ def _build_synthetic_multi_format_project(root: Path, bulk_txt_count: int = 110)
             f"Field report #{idx}: routine sensor calibration completed in sector {idx % 7}.\n",
             encoding="utf-8",
         )
+
+
+def _build_minimal_pdf(pages: list[str]) -> bytes:
+    """Build a valid single-font PDF whose pages carry the given text lines."""
+    objects: list[bytes] = []
+    font_obj_num = 3 + 2 * len(pages)
+    kids = " ".join(f"{3 + 2 * i} 0 R" for i in range(len(pages)))
+    objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    objects.append(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode())
+    for index, page_text in enumerate(pages):
+        page_num = 3 + 2 * index
+        content_num = page_num + 1
+        escaped = page_text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        stream = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode()
+        objects.append(
+            (
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                f"/Contents {content_num} 0 R "
+                f"/Resources << /Font << /F1 {font_obj_num} 0 R >> >> >>"
+            ).encode()
+        )
+        objects.append(
+            b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream"
+        )
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for num, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{num} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref_offset = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_offset}\n%%EOF\n"
+    ).encode()
+    return bytes(out)
+
+
+def test_workspace_pdf_pages_are_indexed_as_semantic_chunks(tmp_path: Path) -> None:
+    """PDF documents are ingested as page-referenced semantic chunks."""
+    pytest.importorskip("pypdf")
+
+    ws_dir = tmp_path / "project"
+    docs_dir = ws_dir / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    (docs_dir / "architecture.pdf").write_bytes(
+        _build_minimal_pdf(
+            [
+                "Synap architecture overview and design rationale",
+                "The workspace indexer supports progressive zoom over documents",
+                "Audit findings and remediation notes",
+            ]
+        )
+    )
+    (ws_dir / "notes.md").write_text("# Notes\n", encoding="utf-8")
+
+    indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
+    res = indexer.index_workspace(ws_dir)
+    assert res["status"] == "success"
+    assert res["modality_counts"]["pdf"] == 1
+    assert res["pdf_errors"] == []
+
+    cached = indexer._load_cached(ws_dir)
+    assert cached is not None
+    fmeta = cached["files"]["docs/architecture.pdf"]
+    assert fmeta["modality"] == "pdf"
+    assert fmeta["page_count"] == 3
+    chunks = fmeta["chunks"]
+    assert len(chunks) == 3
+    assert chunks[0]["page"] == 1
+    assert chunks[0]["start_line"] == 1
+    assert chunks[2]["page"] == 3
+    assert "design rationale" in chunks[0]["text"]
+    assert "docs/architecture.pdf" in chunks[0]["text"]
+
+    # Tier-1 semantic search must reach the PDF page content.
+    semantic = indexer.query(
+        "progressive zoom over documents",
+        path=ws_dir,
+        mode="semantic",
+        top_k=5,
+    )
+    assert semantic["status"] == "success"
+    hits = [r for r in semantic["results"] if r.get("file") == "docs/architecture.pdf"]
+    assert hits, "the PDF page must be retrievable through semantic search"
+
+    # Tier-2 inspection reads the requested page range.
+    inspection = indexer.inspect("docs/architecture.pdf", start_line=2, end_line=3, workspace_path=ws_dir)
+    assert inspection["status"] == "success"
+    assert inspection["total_pages"] == 3
+    assert inspection["start_page"] == 2
+    assert "[page 2]" in inspection["content"]
+    assert "[page 3]" in inspection["content"]
+    assert "remediation notes" in inspection["content"]
+
+    # Tier-0 atlas lists the PDF among the documentation files.
+    atlas = indexer.get_map(ws_dir)
+    assert any(f["file"] == "docs/architecture.pdf" for f in atlas["text_and_docs"])
+
+
+def test_workspace_pdf_degrades_when_parser_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without pypdf the PDF is still indexed but reports a clear, actionable error."""
+    ws_dir = tmp_path / "project"
+    docs_dir = ws_dir / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    (docs_dir / "manual.pdf").write_bytes(_build_minimal_pdf(["Manual content"]))
+
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+
+    indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
+    res = indexer.index_workspace(ws_dir)
+    assert res["status"] == "success"
+    assert res["modality_counts"]["pdf"] == 1
+    assert len(res["pdf_errors"]) == 1
+    assert "pypdf" in res["pdf_errors"][0]["error"]
+
+    cached = indexer._load_cached(ws_dir)
+    assert cached is not None
+    fmeta = cached["files"]["docs/manual.pdf"]
+    assert fmeta["chunks"] == []
+    assert "pypdf" in fmeta["pdf_error"]
+
+    inspection = indexer.inspect("docs/manual.pdf", workspace_path=ws_dir)
+    assert inspection["status"] == "error"
+    assert "pypdf" in inspection["error"]
 
 
 def test_workspace_multi_format_indexing_and_incremental_delta(tmp_path: Path) -> None:

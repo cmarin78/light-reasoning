@@ -2,8 +2,9 @@
 
 Implements the tri-modal workspace ingestion and 3-tier progressive zoom
 architecture (Atlas -> Compass -> Microscope) across source code, structured
-tabular datasets (.csv, .tsv, .parquet, .json, .jsonl), and unstructured text
-(.txt, .md, .rst, .log, configs) without context saturation or GPU VRAM load.
+tabular datasets (.csv, .tsv, .parquet, .json, .jsonl), unstructured text
+(.txt, .md, .rst, .log, configs) and PDF documentation (.pdf) without context
+saturation or GPU VRAM load.
 """
 
 from __future__ import annotations
@@ -108,6 +109,11 @@ TEXT_EXTENSIONS: Final[frozenset[str]] = frozenset({
     ".xml",
 })
 
+#: Portable Document Format files, parsed into page-level semantic chunks.
+PDF_EXTENSIONS: Final[frozenset[str]] = frozenset({
+    ".pdf",
+})
+
 #: Prohibited SQL keywords to ensure workspace_query(mode="sql") stays strictly read-only.
 _FORBIDDEN_SQL_RE: Final[re.Pattern[str]] = re.compile(
     r"\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|COPY|EXPORT|ATTACH|DETACH|INSTALL|LOAD|PRAGMA|CALL)\b",
@@ -162,6 +168,8 @@ def _classify_modality(ext: str) -> str | None:
         return "json"
     if lower in TEXT_EXTENSIONS:
         return "text"
+    if lower in PDF_EXTENSIONS:
+        return "pdf"
     return None
 
 
@@ -190,6 +198,33 @@ def _is_test_path(rel_path: str) -> bool:
         fname.startswith("test_")
         or fname.endswith(("_test.py", "_test.go", ".test.ts", ".spec.ts", ".test.js", ".spec.js"))
     )
+
+
+def _read_pdf_pages(path: Path) -> tuple[list[str], str | None]:
+    """Extract the text of every page of a PDF document.
+
+    Returns ``(pages, error)``. ``error`` is ``None`` on success; otherwise it
+    explains why the document could not be parsed (e.g. ``pypdf`` is missing).
+    """
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return [], (
+            "PDF parsing requires the 'pypdf' package. "
+            "Install it with: pip install pypdf"
+        )
+    try:
+        reader: Any = PdfReader(str(path))
+        pages: list[str] = []
+        for page in reader.pages:
+            try:
+                pages.append(str(page.extract_text() or ""))
+            except Exception as exc:  # pragma: no cover - defensive per-page guard
+                logger.debug("Could not extract text from a PDF page: %s", exc)
+                pages.append("")
+        return pages, None
+    except Exception as exc:
+        return [], f"Failed to parse PDF {str(path)!r}: {exc}"
 
 
 def _extract_doc_excerpt(lines: list[str], max_chars: int = 900) -> str:
@@ -326,6 +361,7 @@ class WorkspaceIndexer:
             "tabular": 0,
             "json": 0,
             "text": 0,
+            "pdf": 0,
         }
 
         file_candidates: list[tuple[Path, str, str]] = []
@@ -400,6 +436,11 @@ class WorkspaceIndexer:
         total_chunks = sum(
             len(f.get("chunks", [])) for f in new_files.values()
         )
+        pdf_errors = [
+            {"file": rel_path, "error": str(fmeta.get("pdf_error"))}
+            for rel_path, fmeta in new_files.items()
+            if fmeta.get("pdf_error")
+        ]
 
         index_payload: dict[str, Any] = {
             "root": str(root),
@@ -424,6 +465,7 @@ class WorkspaceIndexer:
             "total_symbols": total_symbols,
             "total_schemas": total_schemas,
             "total_chunks": total_chunks,
+            "pdf_errors": pdf_errors,
             "elapsed_ms": round(elapsed_ms, 2),
         }
 
@@ -465,6 +507,9 @@ class WorkspaceIndexer:
         elif modality == "text":
             text_info = self._chunk_text_file(full_path, rel_path)
             base.update(text_info)
+        elif modality == "pdf":
+            pdf_info = self._extract_pdf_file(full_path, rel_path)
+            base.update(pdf_info)
 
         return base
 
@@ -835,6 +880,64 @@ class WorkspaceIndexer:
             "line_count": len(lines),
             "doc_excerpt": excerpt,
             "chunks": chunks,
+        }
+
+    def _extract_pdf_file(self, full_path: Path, rel_path: str) -> dict[str, Any]:
+        """Extract page-level text chunks from a PDF document.
+
+        The document degrades gracefully: when the parser is unavailable the
+        file is still indexed, but it carries a ``pdf_error`` explaining the
+        cause and contributes no chunks.
+        """
+        pages, error = _read_pdf_pages(full_path)
+        if error is not None:
+            return {
+                "line_count": 0,
+                "page_count": 0,
+                "doc_excerpt": "",
+                "chunks": [],
+                "pdf_error": error,
+            }
+        chunks = self._chunk_pdf_pages(pages, rel_path)
+        excerpt = _extract_doc_excerpt("\n".join(pages[:3]).splitlines())
+        return {
+            "line_count": len(pages),
+            "page_count": len(pages),
+            "doc_excerpt": excerpt,
+            "chunks": chunks,
+            "pdf_error": None,
+        }
+
+    def _chunk_pdf_pages(self, pages: list[str], rel_path: str) -> list[dict[str, Any]]:
+        """Segment PDF pages into bounded semantic chunks carrying page references."""
+        chunks: list[dict[str, Any]] = []
+        for page_no, page_text in enumerate(pages, start=1):
+            window: list[str] = []
+            chars = 0
+            for line in page_text.splitlines():
+                if window and chars + len(line) + 1 > CHUNK_MAX_CHARS:
+                    chunks.append(self._pdf_chunk(rel_path, page_no, window))
+                    window = []
+                    chars = 0
+                window.append(line)
+                chars += len(line) + 1
+            if window:
+                chunks.append(self._pdf_chunk(rel_path, page_no, window))
+            if len(chunks) >= 60:
+                break
+        return chunks
+
+    @staticmethod
+    def _pdf_chunk(rel_path: str, page_no: int, window: list[str]) -> dict[str, Any]:
+        """Build a single page-bounded semantic chunk."""
+        body = "\n".join(window).strip()
+        return {
+            "file": rel_path,
+            "modality": "pdf",
+            "start_line": page_no,
+            "end_line": page_no,
+            "page": page_no,
+            "text": f"[{rel_path} p{page_no}]\n{body}",
         }
 
     def _build_relation_aware_chunks(
@@ -1221,7 +1324,7 @@ class WorkspaceIndexer:
                     ],
                 })
 
-        # 5. Documentation & Text files summary
+        # 5. Documentation & Text files summary (PDF documents included)
         text_files = [
             {
                 "file": rel_path,
@@ -1229,7 +1332,7 @@ class WorkspaceIndexer:
                 "chunks": len(fmeta.get("chunks", [])),
             }
             for rel_path, fmeta in files_map.items()
-            if fmeta.get("modality") == "text"
+            if fmeta.get("modality") in ("text", "pdf")
         ][:15]
 
         return {
@@ -1541,6 +1644,39 @@ class WorkspaceIndexer:
                 "file": rel_path,
                 "modality": "tabular",
                 "schema": schema,
+            }
+
+        # PDFs are not plain text: return the requested page range instead.
+        if target.suffix.lower() == ".pdf":
+            pages, pdf_error = _read_pdf_pages(target)
+            if pdf_error is not None:
+                return {
+                    "status": "error",
+                    "file": rel_path,
+                    "error": pdf_error,
+                }
+            page_count = len(pages)
+            first_page = max(1, start_line)
+            last_page = min(max(first_page, end_line), page_count)
+            if first_page > page_count:
+                return {
+                    "status": "error",
+                    "file": rel_path,
+                    "error": f"Page {first_page} is out of range (document has {page_count} pages).",
+                }
+            body = "".join(
+                f"[page {page_no}]\n{pages[page_no - 1].strip()}\n\n"
+                for page_no in range(first_page, last_page + 1)
+                if pages[page_no - 1].strip()
+            )
+            return {
+                "status": "success",
+                "file": rel_path,
+                "modality": "pdf",
+                "total_pages": page_count,
+                "start_page": first_page,
+                "end_page": last_page,
+                "content": body,
             }
 
         # Resolve symbol line boundaries if requested

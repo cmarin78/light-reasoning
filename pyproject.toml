@@ -26,6 +26,11 @@ rerank = [
     "onnxruntime>=1.17",
     "tokenizers>=0.15",
 ]
+# PDF documentation parsing for the workspace indexer. Without it, PDF files
+# are still indexed but report a clear "pypdf is not installed" error.
+pdf = [
+    "pypdf>=4.0",
+]
 
 [project.scripts]
 synap = "cli.main:app"
@@ -71,6 +76,8 @@ module = [
     "tokenizers.*",
     "huggingface_hub",
     "huggingface_hub.*",
+    "pypdf",
+    "pypdf.*",
 ]
 ignore_missing_imports = true
 
