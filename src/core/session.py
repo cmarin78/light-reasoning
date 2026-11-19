@@ -790,17 +790,33 @@ class ChatSession:
             return []
 
         try:
-            wal_hits = self.wal.search_verbatim(universe_id, dedup_terms, limit=10)
+            wal_hits = self.wal.search_verbatim(
+                universe_id,
+                dedup_terms,
+                limit=5,
+                priority_terms=subqueries,
+                exclude_questions=True,
+            )
         except Exception:
             return []
         if not wal_hits:
             return []
 
         # Exclude turns still resident in Zone 3 rolling buffer (avoid duplication)
+        # and filter out near-duplicate echoes of the current query itself.
         active_contents = {str(t.get("content", ""))[:160] for t in active_turns}
-        candidates = [
-            hit for hit in wal_hits if str(hit.get("content", ""))[:160] not in active_contents
-        ]
+        q_norm_set = {t.lower() for t in _TOKEN_PATTERN.findall(query) if len(t) >= 3}
+        candidates: list[dict[str, Any]] = []
+        for hit in wal_hits:
+            raw_content = str(hit.get("content", ""))
+            if raw_content[:160] in active_contents:
+                continue
+            hit_tokens = {t.lower() for t in _TOKEN_PATTERN.findall(raw_content) if len(t) >= 3}
+            if hit_tokens and q_norm_set:
+                novel = hit_tokens - q_norm_set
+                if not novel:
+                    continue
+            candidates.append(hit)
         if not candidates:
             return []
 

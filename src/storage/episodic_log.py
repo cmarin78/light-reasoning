@@ -142,31 +142,47 @@ class EpisodicWAL:
         universe_id: str,
         terms: Sequence[str],
         limit: int = 8,
+        *,
+        priority_terms: Sequence[str] = (),
+        exclude_questions: bool = True,
     ) -> list[dict[str, Any]]:
         """Retrieve evicted verbatim turns matching any of ``terms`` in DuckDB.
 
-        Ranks hits by the number of distinct matched terms (descending) and
-        recency (``turn_index DESC``). Runs entirely in-process in ~1-3 ms.
+        ``priority_terms`` (named entities / code identifiers) receive 3x match
+        weight over generic words. When ``exclude_questions`` is True, pure
+        interrogative USER turns are excluded so repeated questions cannot
+        displace original declarative facts (echo-chamber self-matching).
         """
-        cleaned: list[str] = []
+        cleaned: list[tuple[str, int]] = []
         seen: set[str] = set()
+        for raw in priority_terms:
+            t = raw.strip()
+            low = t.lower()
+            if len(t) >= 3 and low not in seen:
+                seen.add(low)
+                cleaned.append((t, 3))
         for raw in terms:
             t = raw.strip()
             low = t.lower()
             if len(t) >= 3 and low not in seen:
                 seen.add(low)
-                cleaned.append(t)
+                cleaned.append((t, 1))
         if not cleaned or limit <= 0:
             return []
 
-        match_exprs = ["CASE WHEN content ILIKE ? THEN 1 ELSE 0 END" for _ in cleaned]
+        match_exprs = [f"CASE WHEN content ILIKE ? THEN {w} ELSE 0 END" for _, w in cleaned]
         where_exprs = ["content ILIKE ?" for _ in cleaned]
-        patterns = [f"%{t}%" for t in cleaned]
+        patterns = [f"%{t}%" for t, _ in cleaned]
+        q_filter = (
+            " AND NOT (upper(role) = 'USER' AND (trim(content) LIKE '%?' OR trim(content) LIKE '¿%'))"
+            if exclude_questions
+            else ""
+        )
         sql = (
             f"SELECT id, universe_id, turn_index, role, content, timestamp, "
             f"({' + '.join(match_exprs)}) AS match_hits "
             f"FROM events "
-            f"WHERE universe_id = ? AND ({' OR '.join(where_exprs)}) "
+            f"WHERE universe_id = ?{q_filter} AND ({' OR '.join(where_exprs)}) "
             f"ORDER BY match_hits DESC, turn_index DESC "
             f"LIMIT ?"
         )

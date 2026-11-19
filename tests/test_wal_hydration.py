@@ -58,3 +58,43 @@ def test_wal_verbatim_hydration_recovers_unextracted_evicted_fact(tmp_path: Path
         # Unrelated query must NOT hydrate unrelated WAL noise
         unrelated = session.prepare_turn("Tell me a short joke about penguins in Antarctica.")
         assert "0.0048192" not in unrelated.prompt
+
+
+def test_wal_hydration_resists_echo_chamber_repeated_questions(tmp_path: Path) -> None:
+    """Repeating the same question many times must NOT displace the original
+    declarative fact in DuckDB WAL hydration (prevents echo-chamber self-matching).
+    """
+    db_path = str(tmp_path / "kuzu_echo")
+    wal_path = str(tmp_path / "wal_echo.duckdb")
+
+    with ChatSession(
+        universe_id="u-echo",
+        db_path=db_path,
+        wal_path=wal_path,
+        offline_simulation=True,
+        embedder=LocalHashEmbedder(),
+    ) as session:
+        session.eviction.token_limit = 200
+        # Original declarative fact at Turn 0
+        session._record_turn(
+            "USER",
+            "En solver_rk4.py definimos THERMAL_DAMPING_LAMBDA = 0.0073914 para estabilidad.",
+            "u-echo",
+        )
+        session._record_turn("ASSISTANT", "Anotado THERMAL_DAMPING_LAMBDA.", "u-echo")
+
+        # Repeat the exact same question 8 times later (all getting evicted into WAL!)
+        repeated_q = "¿Cuál es el valor numérico exacto de THERMAL_DAMPING_LAMBDA en solver_rk4.py?"
+        for i in range(8):
+            session._record_turn("USER", repeated_q, "u-echo")
+            session._record_turn("ASSISTANT", f"Sin datos en iteración {i}.", "u-echo")
+        for i in range(10):
+            session._record_turn("USER", f"Relleno de contexto numero {i} sobre redes TCP " * 4, "u-echo")
+            session._record_turn("ASSISTANT", f"Ack {i}.", "u-echo")
+
+        session.pipeline.shutdown(wait=True)
+
+        prep = session.prepare_turn(repeated_q)
+        assert "0.0073914" in prep.prompt, (
+            "Repeated questions displaced the original declarative WAL fact!"
+        )
