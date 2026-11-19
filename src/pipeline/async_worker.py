@@ -39,6 +39,12 @@ DEFAULT_QUEUE_SIZE: Final[int] = 1000
 #: Number of processed batches between two Hebbian decay cycles.
 DEFAULT_DECAY_INTERVAL: Final[int] = 10
 
+#: Number of evicted turns rolled up into one Level-1 hierarchical epoch summary.
+DEFAULT_EPOCH_TURNS: Final[int] = 20
+
+#: Number of Level-1 epochs rolled up into one Level-2 macro-chapter summary.
+DEFAULT_CHAPTER_EPOCHS: Final[int] = 5
+
 #: Upper bound of the in-memory event id cache (the graph stays authoritative).
 _MAX_CACHED_EVENT_IDS: Final[int] = 20_000
 
@@ -68,6 +74,7 @@ class AsyncExtractionPipeline:
         decay_interval_batches: int = DEFAULT_DECAY_INTERVAL,
         reasoning_engine: DeterministicRuleEngine | None = None,
         audit_interval_batches: int = DEFAULT_DECAY_INTERVAL,
+        epoch_interval_turns: int = DEFAULT_EPOCH_TURNS,
     ) -> None:
         if max_workers <= 0:
             raise ValueError("max_workers must be positive")
@@ -89,6 +96,10 @@ class AsyncExtractionPipeline:
             else DeterministicRuleEngine()
         )
         self.audit_interval_batches = max(1, audit_interval_batches)
+        self.epoch_interval_turns = max(4, epoch_interval_turns)
+        self._epoch_buffers: dict[str, list[dict[str, Any]]] = {}
+        self._epoch_entities: dict[str, list[str]] = {}
+        self._epoch_lock = threading.Lock()
 
         self._queue: queue.Queue[ExtractionBatch | None] = queue.Queue(
             maxsize=queue_size
@@ -110,6 +121,7 @@ class AsyncExtractionPipeline:
             "batches_enqueued": 0,
             "audits_executed": 0,
             "inferences_derived": 0,
+            "epochs_summarized": 0,
             "batches_processed": 0,
             "batches_failed": 0,
             "batches_retried": 0,
@@ -299,6 +311,9 @@ class AsyncExtractionPipeline:
             with self._metrics_lock:
                 self._metrics["audits_executed"] += 1
                 self._metrics["inferences_derived"] += len(inferences)
+
+        # 6. Hierarchical epoch summary roll-up (Level-1 blocks -> Level-2 chapters).
+        self._maybe_rollup_epoch(universe_id, event_rows, turns, validated)
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         end_to_end_ms = (time.perf_counter() - batch.enqueued_at) * 1000.0
@@ -502,3 +517,87 @@ class AsyncExtractionPipeline:
     def _increment(self, key: str, amount: int = 1) -> None:
         with self._metrics_lock:
             self._metrics[key] = self._metrics.get(key, 0) + amount
+
+    def _maybe_rollup_epoch(
+        self,
+        universe_id: str,
+        event_rows: Sequence[Mapping[str, Any]],
+        turns: Sequence[Mapping[str, Any]],
+        validated: Mapping[str, Any],
+    ) -> None:
+        """Roll up evicted turns into deterministic Level-1 and Level-2 epoch summaries."""
+        if not event_rows:
+            return
+        concepts = [str(c.get("name", "")) for c in validated.get("concepts", []) if c.get("name")]
+        decisions = [str(d.get("summary", "")) for d in validated.get("decisions", []) if d.get("summary")]
+        new_items: list[dict[str, Any]] = []
+        for row, turn in zip(event_rows, turns):
+            new_items.append(
+                {
+                    "turn_index": int(row["turn_index"]),
+                    "role": str(turn.get("role", "USER")).upper(),
+                    "content": str(turn.get("content", "")).strip(),
+                }
+            )
+        block_to_flush: list[dict[str, Any]] | None = None
+        entities_to_flush: list[str] = []
+        with self._epoch_lock:
+            buf = self._epoch_buffers.setdefault(universe_id, [])
+            ent = self._epoch_entities.setdefault(universe_id, [])
+            buf.extend(new_items)
+            ent.extend(concepts)
+            ent.extend(decisions)
+            if len(buf) >= self.epoch_interval_turns:
+                block_to_flush = buf[: self.epoch_interval_turns]
+                self._epoch_buffers[universe_id] = buf[self.epoch_interval_turns :]
+                entities_to_flush = list(dict.fromkeys(ent))[:12]
+                self._epoch_entities[universe_id] = []
+
+        if not block_to_flush:
+            return
+
+        start_t = int(block_to_flush[0]["turn_index"])
+        end_t = int(block_to_flush[-1]["turn_index"])
+        user_highlights: list[str] = []
+        for item in block_to_flush:
+            if item["role"] == "USER" and item["content"]:
+                first_line = item["content"].splitlines()[0].strip()
+                if first_line and first_line not in user_highlights:
+                    user_highlights.append(first_line[:110])
+            if len(user_highlights) >= 3:
+                break
+        summary_parts: list[str] = []
+        if entities_to_flush:
+            summary_parts.append(f"Topics/Decisions: {'; '.join(entities_to_flush[:8])}")
+        if user_highlights:
+            summary_parts.append(f"Highlights: {' | '.join(user_highlights)}")
+        summary_text = " — ".join(summary_parts) or f"Turns {start_t}-{end_t} archived."
+        epoch_id = f"{universe_id}:L1:{start_t}-{end_t}"
+        self.episodic_wal.append_epoch_summary(
+            epoch_id, universe_id, 1, start_t, end_t, summary_text, entities_to_flush
+        )
+        self._increment("epochs_summarized")
+
+        # Level-2 Macro Chapter rollup every DEFAULT_CHAPTER_EPOCHS Level-1 epochs
+        l1_count = self.episodic_wal.count_epoch_summaries(universe_id, level=1)
+        if l1_count > 0 and l1_count % DEFAULT_CHAPTER_EPOCHS == 0:
+            recent_l1 = self.episodic_wal.fetch_epoch_summaries(
+                universe_id, level=1, limit=DEFAULT_CHAPTER_EPOCHS
+            )
+            if recent_l1:
+                ch_start = int(recent_l1[0]["start_turn"])
+                ch_end = int(recent_l1[-1]["end_turn"])
+                ch_entities: list[str] = []
+                ch_snippets: list[str] = []
+                for ep in recent_l1:
+                    for e in str(ep.get("key_entities", "")).split(","):
+                        clean_e = e.strip()
+                        if clean_e and clean_e not in ch_entities:
+                            ch_entities.append(clean_e)
+                    ch_snippets.append(f"[{ep['start_turn']}-{ep['end_turn']}] {str(ep['summary'])[:140]}")
+                ch_text = " || ".join(ch_snippets)
+                ch_id = f"{universe_id}:L2:{ch_start}-{ch_end}"
+                self.episodic_wal.append_epoch_summary(
+                    ch_id, universe_id, 2, ch_start, ch_end, ch_text, ch_entities[:15]
+                )
+                self._increment("epochs_summarized")

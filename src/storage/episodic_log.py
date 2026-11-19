@@ -30,6 +30,19 @@ CREATE TABLE IF NOT EXISTS events (
 )
 """
 
+EPOCH_SUMMARIES_SCHEMA: Final[str] = """
+CREATE TABLE IF NOT EXISTS epoch_summaries (
+    id VARCHAR PRIMARY KEY,
+    universe_id VARCHAR,
+    level INTEGER,
+    start_turn INTEGER,
+    end_turn INTEGER,
+    summary TEXT,
+    key_entities TEXT,
+    created_at BIGINT
+)
+"""
+
 
 class EpisodicWAL:
     """Embedded DuckDB-backed append-only episodic log.
@@ -49,6 +62,7 @@ class EpisodicWAL:
         self._lock = threading.Lock()
         self._conn = duckdb.connect(db_path)
         self._conn.execute(EVENTS_SCHEMA)
+        self._conn.execute(EPOCH_SUMMARIES_SCHEMA)
 
     # ------------------------------------------------------------------
     # Writes
@@ -201,6 +215,107 @@ class EpisodicWAL:
             }
             for row in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Hierarchical epoch summaries (Macro-arc memory)
+    # ------------------------------------------------------------------
+    def append_epoch_summary(
+        self,
+        summary_id: str,
+        universe_id: str,
+        level: int,
+        start_turn: int,
+        end_turn: int,
+        summary: str,
+        key_entities: Sequence[str] = (),
+    ) -> None:
+        """Persist a hierarchical epoch summary (level 1 = block, level 2 = macro chapter)."""
+        entities_str = ", ".join(str(e).strip() for e in key_entities if str(e).strip())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO epoch_summaries
+                    (id, universe_id, level, start_turn, end_turn, summary, key_entities, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    summary_id,
+                    universe_id,
+                    int(level),
+                    int(start_turn),
+                    int(end_turn),
+                    summary,
+                    entities_str,
+                    int(time.time() * 1000),
+                ],
+            )
+
+    def fetch_epoch_summaries(
+        self,
+        universe_id: str,
+        level: int | None = None,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Return hierarchical epoch summaries for ``universe_id`` in chronological order."""
+        if limit <= 0:
+            return []
+        with self._lock:
+            if level is None:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, universe_id, level, start_turn, end_turn, summary, key_entities, created_at
+                    FROM epoch_summaries
+                    WHERE universe_id = ?
+                    ORDER BY level DESC, end_turn DESC
+                    LIMIT ?
+                    """,
+                    [universe_id, int(limit)],
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, universe_id, level, start_turn, end_turn, summary, key_entities, created_at
+                    FROM epoch_summaries
+                    WHERE universe_id = ? AND level = ?
+                    ORDER BY end_turn DESC
+                    LIMIT ?
+                    """,
+                    [universe_id, int(level), int(limit)],
+                ).fetchall()
+        items: list[dict[str, Any]] = [
+            {
+                "id": str(row[0]),
+                "universe_id": str(row[1]),
+                "level": int(row[2]),
+                "start_turn": int(row[3]),
+                "end_turn": int(row[4]),
+                "summary": str(row[5]),
+                "key_entities": str(row[6]),
+                "created_at": int(row[7]),
+            }
+            for row in rows
+        ]
+        items.sort(key=lambda item: (int(item["start_turn"]), -int(item["level"])))
+        return items
+
+    def count_epoch_summaries(
+        self,
+        universe_id: str,
+        level: int | None = None,
+    ) -> int:
+        """Count stored epoch summaries for ``universe_id``."""
+        with self._lock:
+            if level is None:
+                row = self._conn.execute(
+                    "SELECT count(*) FROM epoch_summaries WHERE universe_id = ?",
+                    [universe_id],
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT count(*) FROM epoch_summaries WHERE universe_id = ? AND level = ?",
+                    [universe_id, int(level)],
+                ).fetchone()
+        return int(row[0]) if row else 0
 
     # ------------------------------------------------------------------
     # Lifecycle

@@ -97,6 +97,20 @@ _ENTITY_SUBQUERY_PATTERN: Final[re.Pattern[str]] = re.compile(
 )
 
 
+_GLOBAL_OVERVIEW_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\b(resum[eií]|resumen|evoluci[oó]n|evolucion[oó]|cronol[oó]gic\w*|historia\s+completa|"
+    r"desde\s+el\s+principio|todo\s+lo\s+que\s+(?:hicimos|hablamos|decidimos|vimos)|"
+    r"overview|timeline|chronolog\w*|summarize\s+(?:everything|the\s+whole|our\s+session)|"
+    r"summary\s+of\s+(?:the\s+)?(?:whole|entire|full)|how\s+did\s+.*\s+evolve)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_global_overview_query(text: str) -> bool:
+    """Return whether ``text`` asks for a global/chronological synthesis of the session."""
+    return bool(_GLOBAL_OVERVIEW_PATTERN.search(text))
+
+
 def _extract_entity_subqueries(text: str, max_subqueries: int = 4) -> list[str]:
     """Extract distinct named-entity / identifier sub-queries for multi-hop recall."""
     seen: set[str] = set()
@@ -707,6 +721,37 @@ class ChatSession:
         order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
         return [candidates[index] for index in order]
 
+    def _hydrate_epoch_summaries(
+        self,
+        universe_id: str,
+        query: str,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Inject hierarchical Level-2/Level-1 epoch summaries for global overview queries."""
+        if not _is_global_overview_query(query):
+            return []
+        try:
+            epochs = self.wal.fetch_epoch_summaries(universe_id, limit=limit)
+        except Exception:
+            return []
+        nodes: list[dict[str, Any]] = []
+        for ep in epochs:
+            lvl = int(ep["level"])
+            start_t = int(ep["start_turn"])
+            end_t = int(ep["end_turn"])
+            summary = str(ep["summary"])[:420]
+            nodes.append(
+                {
+                    "id": f"epoch_L{lvl}_{start_t}_{end_t}",
+                    "name": f"[Macro Epoch L{lvl} · Turns {start_t}-{end_t}] {summary}",
+                    "domain": "macro_timeline",
+                    "state": "EPOCH_SUMMARY",
+                    "score": 0.95 if lvl >= 2 else 0.85,
+                    "hops": 1,
+                }
+            )
+        return nodes
+
     def _hydrate_evicted_wal_snippets(
         self,
         universe_id: str,
@@ -917,6 +962,8 @@ class ChatSession:
         hydrated_wal = self._hydrate_evicted_wal_snippets(
             target, user_text, subqueries, buffer_turns, max_snippets=3
         )
+        hydrated_epochs = self._hydrate_epoch_summaries(target, user_text, limit=10)
+        extra_context = hydrated_epochs + hydrated_wal
         active_ids = {str(item["node_id"]) for item in activated}
         warning_rows: list[dict[str, Any]] = [
             {
@@ -934,7 +981,7 @@ class ChatSession:
         procedural_heuristics = self.procedural.retrieve_heuristics(user_text)
         prompt = self.assembler.assemble_context(
             SYSTEM_MANIFEST,
-            activated + warning_rows + hydrated_wal,
+            activated + warning_rows + extra_context,
             buffer_turns,
             user_text,
             procedural_heuristics=procedural_heuristics,
@@ -948,7 +995,7 @@ class ChatSession:
             prompt=prompt,
             universe_id=target,
             seed_scores=seed_scores,
-            activated=activated + hydrated_wal,
+            activated=activated + extra_context,
             procedural_heuristics=procedural_heuristics,
             warnings=list(transfer.warnings),
             warning_block=transfer.warning_block,

@@ -721,6 +721,21 @@ def create_app(
         session.reset_universe(universe_id)
         return {"status": "ok", "universe_id": universe_id}
 
+    @app.get("/api/universes/{universe_id}/timeline")
+    async def universe_timeline(
+        universe_id: str,
+        level: int | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Return hierarchical epoch summaries (macro timeline) for a universe."""
+        session = session_manager.session()
+        epochs = session.wal.fetch_epoch_summaries(universe_id, level=level, limit=limit)
+        return {
+            "universe_id": universe_id,
+            "count": len(epochs),
+            "epochs": epochs,
+        }
+
     @app.get("/api/threads")
     async def list_threads(q: str | None = None) -> dict[str, Any]:
         """List or search the persisted conversation threads."""
