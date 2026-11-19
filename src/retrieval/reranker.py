@@ -224,6 +224,11 @@ def _document_text(document: Mapping[str, Any] | str) -> str:
     return " \n".join(parts)
 
 
+DEFAULT_HF_RERANKER_REPO: Final[str] = "Xenova/ms-marco-MiniLM-L-6-v2"
+
+_ONNX_RERANKER_CACHE: dict[tuple[str, str, int, int], tuple[Any, Any]] = {}
+
+
 class CognitiveReranker:
     """Re-scores retrieval candidates with a CPU cross-encoder.
 
@@ -262,14 +267,23 @@ class CognitiveReranker:
         model_file = self._discover(self.model_path, DEFAULT_MODEL_CANDIDATES)
         tokenizer_file = self._discover(None, DEFAULT_TOKENIZER_CANDIDATES)
         if model_file is None or tokenizer_file is None:
+            model_file, tokenizer_file = self._discover_hf_cache()
+        if model_file is None or tokenizer_file is None:
             logger.debug("no local cross-encoder found, using the lexical reranker")
+            return
+        cache_key = (model_file, tokenizer_file, self.max_length, self.num_threads)
+        cached = _ONNX_RERANKER_CACHE.get(cache_key)
+        if cached is not None:
+            self._session, self._tokenizer = cached
+            self._backend = "onnx"
             return
         try:
             options = onnxruntime.SessionOptions()
             options.intra_op_num_threads = self.num_threads
             options.inter_op_num_threads = 1
+            options.log_severity_level = 3
             options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
-            self._session = onnxruntime.InferenceSession(
+            session = onnxruntime.InferenceSession(
                 model_file,
                 sess_options=options,
                 providers=["CPUExecutionProvider"],
@@ -277,6 +291,8 @@ class CognitiveReranker:
             tokenizer = Tokenizer.from_file(tokenizer_file)
             tokenizer.enable_truncation(max_length=self.max_length)
             tokenizer.enable_padding()
+            _ONNX_RERANKER_CACHE[cache_key] = (session, tokenizer)
+            self._session = session
             self._tokenizer = tokenizer
             self._backend = "onnx"
         except Exception as error:  # pragma: no cover - depends on the model file
@@ -284,6 +300,30 @@ class CognitiveReranker:
             self._session = None
             self._tokenizer = None
             self._backend = "lexical"
+
+    @staticmethod
+    def _discover_hf_cache() -> tuple[str | None, str | None]:
+        """Resolve a cached ONNX cross-encoder from the local HuggingFace hub cache."""
+        try:
+            from huggingface_hub import hf_hub_download
+        except ImportError:
+            return None, None
+        for filename in ("onnx/model_quantized.onnx", "onnx/model.onnx"):
+            try:
+                model_file = hf_hub_download(
+                    DEFAULT_HF_RERANKER_REPO,
+                    filename=filename,
+                    local_files_only=True,
+                )
+                tok_file = hf_hub_download(
+                    DEFAULT_HF_RERANKER_REPO,
+                    filename="tokenizer.json",
+                    local_files_only=True,
+                )
+                return model_file, tok_file
+            except Exception:
+                continue
+        return None, None
 
     @staticmethod
     def _discover(explicit: str | None, candidates: Iterable[str]) -> str | None:
@@ -329,9 +369,9 @@ class CognitiveReranker:
         """Score the documents with the ONNX cross-encoder."""
         import numpy as np
 
-        encodings = [
-            self._tokenizer.encode(query, document) for document in documents
-        ]
+        encodings = self._tokenizer.encode_batch(
+            [(query, document) for document in documents]
+        )
         input_names = {model_input.name for model_input in self._session.get_inputs()}
         feed: dict[str, Any] = {}
         for name in ("input_ids", "attention_mask", "token_type_ids"):
