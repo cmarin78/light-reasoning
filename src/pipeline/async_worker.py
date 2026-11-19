@@ -67,7 +67,7 @@ class AsyncExtractionPipeline:
         decay_engine: HebbianDecayEngine | None = None,
         decay_interval_batches: int = DEFAULT_DECAY_INTERVAL,
         reasoning_engine: DeterministicRuleEngine | None = None,
-        audit_interval_batches: int = 1,
+        audit_interval_batches: int = DEFAULT_DECAY_INTERVAL,
     ) -> None:
         if max_workers <= 0:
             raise ValueError("max_workers must be positive")

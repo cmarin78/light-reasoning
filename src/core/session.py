@@ -37,7 +37,7 @@ from multiverse.engine import MultiverseEngine
 from pipeline.async_worker import AsyncExtractionPipeline
 from pipeline.eviction_monitor import DEFAULT_ZONE3_TOKEN_LIMIT, EvictionMonitor
 from pipeline.triple_extractor import TripleExtractor
-from retrieval.reranker import CognitiveReranker
+from retrieval.reranker import CognitiveReranker, lexical_score
 from storage.episodic_log import EpisodicWAL
 from storage.kuzu_graph import KuzuGraphEngine
 from storage.procedural_memory import ProceduralMemoryEngine
@@ -682,17 +682,28 @@ class ChatSession:
         query: str,
         turns: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Keep the rolling-buffer turns, preserving full active dialogue history."""
+        """Keep the rolling-buffer turns within the <50ms fast-path SLA.
+
+        When the buffer holds <= 50 turns, preserves complete chronological
+        history. Above 50 turns, retains the 30 most recent turns for
+        conversational continuity and selects the 20 most relevant earlier
+        buffer turns via the sub-millisecond lexical scorer (avoiding running
+        the neural Cross-Encoder over hundreds of rolling turns per query).
+        """
         if len(turns) <= 1:
             return turns
-        # If the active buffer has <= 50 turns (comfortably within the 31,520 Zone 3 token budget),
-        # preserve complete chronological history so conversational continuity is 100% intact.
-        if len(turns) <= 50:
-            return sorted(turns, key=lambda turn: int(turn.get("timestamp", 0)))
-        documents = [str(turn.get("content", "")) for turn in turns]
-        order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
-        selected = [turns[index] for index in order[:50]]
-        # The rolling buffer stays chronological for the model.
+        ordered = sorted(turns, key=lambda turn: int(turn.get("timestamp", 0)))
+        if len(ordered) <= 50:
+            return ordered
+        recent = ordered[-30:]
+        older = ordered[:-30]
+        older_docs = [str(turn.get("content", "")) for turn in older]
+        scores = lexical_score(query, older_docs)
+        top_older_idx = sorted(
+            range(len(older)),
+            key=lambda idx: (-scores[idx], idx),
+        )[:20]
+        selected = [older[idx] for idx in top_older_idx] + recent
         selected.sort(key=lambda turn: int(turn.get("timestamp", 0)))
         return selected
 
