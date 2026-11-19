@@ -334,9 +334,11 @@ def test_cli_start_stop_restart() -> None:
 
     # 3. Invocation with mocks
     with patch("cli.main._server_start") as mock_srv_start, \
+         patch("cli.main._worker_start") as mock_wrk_start, \
          patch("cli.main._gateway_start", return_value=True) as mock_gw_start, \
          patch("cli.main._render_status") as mock_status, \
          patch("cli.main._server_stop") as mock_srv_stop, \
+         patch("cli.main._worker_stop") as mock_wrk_stop, \
          patch("cli.main._gateway_stop") as mock_gw_stop:
 
         # start gateway
@@ -344,10 +346,12 @@ def test_cli_start_stop_restart() -> None:
         check(res_gw.exit_code == 0, f"start gateway failed: {res_gw.output}")
         check(mock_gw_start.called, "_gateway_start must be called")
         check(not mock_srv_start.called, "_server_start must NOT be called for gateway target")
+        check(not mock_wrk_start.called, "_worker_start must NOT be called for gateway target")
         check(mock_status.called, "status must be called after start")
 
         mock_gw_start.reset_mock()
         mock_srv_start.reset_mock()
+        mock_wrk_start.reset_mock()
         mock_status.reset_mock()
 
         # stop server
@@ -355,16 +359,20 @@ def test_cli_start_stop_restart() -> None:
         check(res_stop.exit_code == 0, f"stop server failed: {res_stop.output}")
         check(mock_srv_stop.called, "_server_stop must be called")
         check(not mock_gw_stop.called, "_gateway_stop must NOT be called for server target")
+        check(not mock_wrk_stop.called, "_worker_stop must NOT be called for server target")
 
         mock_srv_stop.reset_mock()
         mock_gw_stop.reset_mock()
+        mock_wrk_stop.reset_mock()
 
         # restart all
         res_restart = runner.invoke(app, ["restart", "all"])
         check(res_restart.exit_code == 0, f"restart all failed: {res_restart.output}")
         check(mock_gw_stop.called, "_gateway_stop must be called on restart all")
         check(mock_srv_stop.called, "_server_stop must be called on restart all")
+        check(mock_wrk_stop.called, "_worker_stop must be called on restart all")
         check(mock_srv_start.called, "_server_start must be called on restart all")
+        check(mock_wrk_start.called, "_worker_start must be called on restart all")
         check(mock_gw_start.called, "_gateway_start must be called on restart all")
 
 

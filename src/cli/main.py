@@ -57,6 +57,7 @@ DEFAULT_WORKER_MODEL: Final[str] = "models/qwen2.5-3b-instruct-q8_0.gguf"
 DEFAULT_DRAFT_MODEL: Final[str] = "models/Qwen2.5-0.5B-Instruct-Q8_0.gguf"
 DEFAULT_CTX_SIZE: Final[int] = 32768
 SERVER_STATE_PATH: Final[str] = "./data/synap_server.json"
+WORKER_STATE_PATH: Final[str] = "./data/synap_worker.json"
 GATEWAY_STATE_PATH: Final[str] = "./data/synap_gateway.json"
 
 #: Default endpoint of the local Synap gateway (``synap api``).
@@ -384,6 +385,37 @@ def _write_gateway_state(state: dict[str, Any]) -> None:
 
 def _clear_gateway_state() -> None:
     path = _gateway_state_path()
+    if path.exists():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _worker_state_path() -> Path:
+    return Path(WORKER_STATE_PATH)
+
+
+def _read_worker_state() -> dict[str, Any]:
+    path = _worker_state_path()
+    if not path.exists():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_worker_state(state: dict[str, Any]) -> None:
+    path = _worker_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _clear_worker_state() -> None:
+    path = _worker_state_path()
     if path.exists():
         try:
             path.unlink()
@@ -1759,22 +1791,122 @@ def api(
     uvicorn.run(gateway_app, host=host, port=port, log_level="info")
 
 
+def _worker_start(
+    model: str = DEFAULT_WORKER_MODEL,
+    host: str = "127.0.0.1",
+    port: int = 8082,
+    timeout: float = 30.0,
+    console: Console | None = None,
+) -> None:
+    """Launch the CPU-only llama-server worker pool (0 MB VRAM, DDR5 RAM)."""
+    if console is None:
+        console = get_console()
+    state = _read_worker_state()
+    pid = state.get("pid")
+    if isinstance(pid, int) and _process_alive(pid):
+        console.print(Text(f"CPU worker pool already running (pid {pid})", style="yellow"))
+        return
+    if not os.path.isfile(model):
+        console.print(Text(f"CPU worker model not found: {model}", style="red"))
+        raise typer.Exit(code=1)
+    manager = LlamaServerManager(
+        model_path=model,
+        draft_model_path=None,
+        host=host,
+        port=port,
+        ctx_size=8192,
+        threads=16,
+        gpu_layers=0,
+        parallel=4,
+        log_file_path="./data/synap_worker.log",
+    )
+    try:
+        manager.start()
+    except LlamaServerError as error:
+        console.print(Text(str(error), style="red"))
+        raise typer.Exit(code=1) from error
+    ready = manager.wait_until_ready(timeout_sec=timeout)
+    _write_worker_state(
+        {
+            "pid": manager.pid,
+            "host": host,
+            "port": port,
+            "model": model,
+            "ready": ready,
+            "started_at": int(time.time()),
+        }
+    )
+    if ready:
+        console.print(
+            Text(f"CPU worker pool ready on http://{host}:{port} (pid {manager.pid}, 0 MB VRAM)", style="green")
+        )
+        return
+    if not manager.is_running():
+        recent_logs = manager.logs(5)
+        err_detail = ("\nLast log lines:\n" + "\n".join(recent_logs)) if recent_logs else ""
+        console.print(
+            Text(
+                f"CPU worker exited unexpectedly on startup — see ./data/synap_worker.log{err_detail}",
+                style="red",
+            )
+        )
+        _clear_worker_state()
+        return
+    console.print(
+        Text(
+            f"CPU worker started (pid {manager.pid}) but not ready after {timeout:.0f}s — "
+            "see ./data/synap_worker.log",
+            style="yellow",
+        )
+    )
+
+
+def _worker_stop(console: Console | None = None) -> None:
+    """Stop the supervised CPU worker pool."""
+    if console is None:
+        console = get_console()
+    state = _read_worker_state()
+    pid = state.get("pid")
+    if not isinstance(pid, int) or not _process_alive(pid):
+        _clear_worker_state()
+        console.print(Text("no running CPU worker pool", style="dim"))
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as error:
+        console.print(Text(f"failed to stop CPU worker pool: {error}", style="red"))
+        _clear_worker_state()
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _process_alive(pid):
+        time.sleep(0.1)
+    if _process_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    _clear_worker_state()
+    console.print(Text(f"stopped CPU worker pool (pid {pid})", style="green"))
+
+
 @app.command(name="start")
 def start(
-    target: str = typer.Argument("all", help="Target component to start: all | gateway | server."),
+    target: str = typer.Argument("all", help="Target component to start: all | gateway | server | worker."),
     host: str = typer.Option("127.0.0.1", help="Host address for services."),
     api_port: int = typer.Option(8000, help="Synap Gateway port."),
-    server_port: int = typer.Option(8081, help="llama-server port."),
+    server_port: int = typer.Option(8081, help="GPU llama-server port."),
+    worker_port: int = typer.Option(8082, help="CPU worker pool port."),
     model: str = typer.Option(DEFAULT_MODEL, help="Primary GGUF model path."),
     draft_model: str = typer.Option(DEFAULT_DRAFT_MODEL, help="Speculative draft GGUF model path."),
+    worker_model: str = typer.Option(DEFAULT_WORKER_MODEL, help="CPU worker GGUF model path."),
     ctx_size: int = typer.Option(DEFAULT_CTX_SIZE, help="Context size in tokens."),
     timeout: float = typer.Option(60.0, help="Wait timeout in seconds for readiness."),
 ) -> None:
-    """Start Synap cognitive services (gateway, server, or all)."""
+    """Start Synap cognitive services (gateway, server, worker, or all)."""
     console = get_console()
     normalised = target.strip().lower()
-    if normalised not in {"all", "gateway", "server"}:
-        console.print(Text(f"unknown target: '{target}' (valid: all | gateway | server)", style="red"))
+    if normalised not in {"all", "gateway", "server", "worker"}:
+        console.print(Text(f"unknown target: '{target}' (valid: all | gateway | server | worker)", style="red"))
         raise typer.Exit(code=2)
 
     if normalised in {"server", "all"}:
@@ -1791,7 +1923,21 @@ def start(
         except (typer.Exit, Exception) as exc:
             if normalised == "server":
                 raise
-            console.print(Text(f"Warning: could not start llama-server ({exc}). Continuing with gateway...", style="yellow"))
+            console.print(Text(f"Warning: could not start llama-server ({exc}). Continuing...", style="yellow"))
+
+    if normalised in {"worker", "all"}:
+        try:
+            _worker_start(
+                model=worker_model,
+                host=host,
+                port=worker_port,
+                timeout=min(timeout, 30.0),
+                console=console,
+            )
+        except (typer.Exit, Exception) as exc:
+            if normalised == "worker":
+                raise
+            console.print(Text(f"Warning: could not start CPU worker ({exc}). Continuing...", style="yellow"))
 
     if normalised in {"gateway", "all"}:
         server_url = f"http://{host}:{server_port}"
@@ -1807,19 +1953,20 @@ def start(
     _render_status(
         gateway_url=f"http://{host}:{api_port}",
         gpu_server_url=f"http://{host}:{server_port}",
+        cpu_server_url=f"http://{host}:{worker_port}",
         console=console,
     )
 
 
 @app.command(name="stop")
 def stop(
-    target: str = typer.Argument("all", help="Target component to stop: all | gateway | server."),
+    target: str = typer.Argument("all", help="Target component to stop: all | gateway | server | worker."),
 ) -> None:
-    """Stop Synap cognitive services (gateway, server, or all)."""
+    """Stop Synap cognitive services (gateway, server, worker, or all)."""
     console = get_console()
     normalised = target.strip().lower()
-    if normalised not in {"all", "gateway", "server"}:
-        console.print(Text(f"unknown target: '{target}' (valid: all | gateway | server)", style="red"))
+    if normalised not in {"all", "gateway", "server", "worker"}:
+        console.print(Text(f"unknown target: '{target}' (valid: all | gateway | server | worker)", style="red"))
         raise typer.Exit(code=2)
 
     if normalised in {"gateway", "all"}:
@@ -1828,27 +1975,34 @@ def stop(
     if normalised in {"server", "all"}:
         _server_stop(console=console)
 
+    if normalised in {"worker", "all"}:
+        _worker_stop(console=console)
+
 
 @app.command(name="restart")
 def restart(
-    target: str = typer.Argument("all", help="Target component to restart: all | gateway | server."),
+    target: str = typer.Argument("all", help="Target component to restart: all | gateway | server | worker."),
     host: str = typer.Option("127.0.0.1", help="Host address for services."),
     api_port: int = typer.Option(8000, help="Synap Gateway port."),
-    server_port: int = typer.Option(8081, help="llama-server port."),
+    server_port: int = typer.Option(8081, help="GPU llama-server port."),
+    worker_port: int = typer.Option(8082, help="CPU worker pool port."),
     model: str = typer.Option(DEFAULT_MODEL, help="Primary GGUF model path."),
     draft_model: str = typer.Option(DEFAULT_DRAFT_MODEL, help="Speculative draft GGUF model path."),
+    worker_model: str = typer.Option(DEFAULT_WORKER_MODEL, help="CPU worker GGUF model path."),
     ctx_size: int = typer.Option(DEFAULT_CTX_SIZE, help="Context size in tokens."),
     timeout: float = typer.Option(60.0, help="Wait timeout in seconds for readiness."),
 ) -> None:
-    """Restart Synap cognitive services (gateway, server, or all)."""
+    """Restart Synap cognitive services (gateway, server, worker, or all)."""
     stop(target=target)
     start(
         target=target,
         host=host,
         api_port=api_port,
         server_port=server_port,
+        worker_port=worker_port,
         model=model,
         draft_model=draft_model,
+        worker_model=worker_model,
         ctx_size=ctx_size,
         timeout=timeout,
     )
