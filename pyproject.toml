@@ -86,6 +86,10 @@ where = ["src"]
 include = ["*"]
 
 [tool.pytest.ini_options]
+# Collect only the project's own suite. Runtime artifacts (data/) and cloned
+# audit targets live inside the repository root and would otherwise be
+# collected as foreign test packages.
+testpaths = ["tests"]
 markers = [
     "live: exercises a running Synap Gateway (skipped when it is unreachable)",
 ]
