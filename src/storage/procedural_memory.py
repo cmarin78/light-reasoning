@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from typing import Any, Final, Sequence
 
 from storage.kuzu_graph import (
@@ -33,6 +34,18 @@ __all__ = ["ProceduralMemoryEngine", "BASELINE_PATTERNS", "BASELINE_RECIPES"]
 
 #: Token splitting pattern for intent signature matching.
 _TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _tokenize(text: str) -> set[str]:
+    """Tokenize text into lowercase tokens with diacritics stripped.
+
+    Spanish prompts carry accents ("capítulos", "datos"), while the intent
+    signatures are plain ASCII. Normalizing both sides keeps matching
+    accent-insensitive instead of splitting accented words into fragments.
+    """
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return {token.lower() for token in _TOKEN_PATTERN.findall(stripped)}
 
 BASELINE_PATTERNS: Final[list[dict[str, Any]]] = [
     {
@@ -58,6 +71,18 @@ BASELINE_PATTERNS: Final[list[dict[str, Any]]] = [
         "name": "First-Principles Conceptual Design",
         "signature": "que es como funciona explain arquitectura patrones solid diseño teoria concepto",
         "domain": "architecture",
+    },
+    {
+        "id": "pattern_bulk_data_generation",
+        "name": "Bulk and Synthetic Data Generation",
+        "signature": "csv tabla filas datos sinteticos dataset registros masivo bulk synthetic rows dataframe",
+        "domain": "data_engineering",
+    },
+    {
+        "id": "pattern_long_form_authoring",
+        "name": "Long-Form Multi-Chapter Authoring",
+        "signature": "capitulos capitulo libro exhaustivo documento completo historia novela partes dense chapters book manual",
+        "domain": "authoring",
     },
 ]
 
@@ -129,6 +154,52 @@ BASELINE_RECIPES: Final[list[dict[str, Any]]] = [
         "reward_weight": 2.0,
         "penalty_weight": 0.0,
     },
+    {
+        "id": "recipe_procedural_bulk_generator",
+        "pattern_id": "pattern_bulk_data_generation",
+        "name": "Procedural Bulk Data Generator",
+        "tool_sequence": ["docker_sandbox", "workspace_exec"],
+        "guidelines": (
+            "For bulk tabular or synthetic data generation (>100 records), NEVER stream raw rows "
+            "into chat or hardcode large literal arrays inside tool calls. Write a compact "
+            "algorithmic/procedural Python script and execute it via docker_sandbox or "
+            "workspace_exec to output directly to disk. Report generation metrics and file path "
+            "upon completion."
+        ),
+        "state": STATE_VALIDATED,
+        "reward_weight": 2.5,
+        "penalty_weight": 0.0,
+    },
+    {
+        "id": "recipe_bulk_data_hardcode_deadend",
+        "pattern_id": "pattern_bulk_data_generation",
+        "name": "Hardcoded Bulk Data Emission Antipattern",
+        "tool_sequence": [],
+        "guidelines": (
+            "Antipattern: Hardcoding large literal lists or attempting single-turn chat emission "
+            "of thousands of rows causes token budget overflow, truncation mid-JSON, and "
+            "execution failure."
+        ),
+        "state": STATE_FAILED_DEAD_END,
+        "reward_weight": 0.0,
+        "penalty_weight": 3.0,
+    },
+    {
+        "id": "recipe_stateful_long_form_authoring",
+        "pattern_id": "pattern_long_form_authoring",
+        "name": "Stateful Long-Form Authoring with Checkpoints",
+        "tool_sequence": ["workspace_write", "workspace_exec"],
+        "guidelines": (
+            "For extensive multi-chapter documents or books, do not attempt monolithic generation "
+            "in chat. Create a target markdown file on disk, maintain a progress checkpoint "
+            "ledger, generate dense batches of 2-3 chapters per turn, append to disk, and end "
+            "each turn with an exact checkpoint marker for zero-fluff idempotent continuation "
+            "when prompted."
+        ),
+        "state": STATE_VALIDATED,
+        "reward_weight": 2.5,
+        "penalty_weight": 0.0,
+    },
 ]
 
 
@@ -173,11 +244,11 @@ class ProceduralMemoryEngine:
 
     def match_patterns(self, text: str) -> list[str]:
         """Match query text against task pattern signatures."""
-        tokens = {t.lower() for t in _TOKEN_PATTERN.findall(text)}
+        tokens = _tokenize(text)
         matched: list[tuple[int, str]] = []
 
         for pattern in BASELINE_PATTERNS:
-            sig_tokens = {t.lower() for t in _TOKEN_PATTERN.findall(pattern["signature"])}
+            sig_tokens = _tokenize(str(pattern["signature"]))
             overlap = len(tokens & sig_tokens)
             if overlap > 0:
                 matched.append((overlap, pattern["id"]))

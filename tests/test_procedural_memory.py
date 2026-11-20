@@ -20,7 +20,11 @@ from storage.kuzu_graph import (
     STATE_VALIDATED,
     KuzuGraphEngine,
 )
-from storage.procedural_memory import ProceduralMemoryEngine
+from storage.procedural_memory import (
+    BASELINE_PATTERNS,
+    BASELINE_RECIPES,
+    ProceduralMemoryEngine,
+)
 
 
 @pytest.fixture
@@ -116,6 +120,97 @@ def test_procedural_memory_engine(temp_graph_dir: str) -> None:
     assert graph.count_rows("OPERATES_ON") >= 1
 
     graph.close()
+
+
+def test_bulk_data_prompt_retrieves_generator_and_deadend(temp_graph_dir: str) -> None:
+    """A bulk CSV request must surface the procedural generator and its antipattern."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    engine = ProceduralMemoryEngine(graph)
+
+    heuristics = engine.retrieve_heuristics(
+        "Genera una tabla en formato CSV de 5000 filas", top_k=4
+    )
+    # The bulk pattern must drive the retrieval (not the generic fallback).
+    assert "pattern_bulk_data_generation" in engine.match_patterns(
+        "Genera una tabla en formato CSV de 5000 filas"
+    )
+    assert len(heuristics) == 2
+    ids = {h["id"] for h in heuristics}
+    assert "recipe_procedural_bulk_generator" in ids
+    assert "recipe_bulk_data_hardcode_deadend" in ids
+
+    generator = next(h for h in heuristics if h["id"] == "recipe_procedural_bulk_generator")
+    assert generator["state"] == STATE_VALIDATED
+    assert generator["reward_weight"] == 2.5
+    assert "docker_sandbox" in generator["tool_sequence"]
+    assert "workspace_exec" in generator["tool_sequence"]
+    assert "NEVER stream raw rows" in generator["guidelines"]
+
+    dead_end = next(h for h in heuristics if h["id"] == "recipe_bulk_data_hardcode_deadend")
+    assert dead_end["state"] == STATE_FAILED_DEAD_END
+    assert dead_end["penalty_weight"] == 3.0
+    assert "Antipattern" in dead_end["guidelines"]
+
+    graph.close()
+
+
+def test_long_form_prompt_retrieves_stateful_authoring(temp_graph_dir: str) -> None:
+    """A multi-chapter authoring request must surface the checkpointed recipe."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    engine = ProceduralMemoryEngine(graph)
+
+    heuristics = engine.retrieve_heuristics(
+        "Escribe un documento exhaustivo de 100 capítulos sobre computación", top_k=4
+    )
+    # The accented prompt must match the long-form pattern and nothing else.
+    assert engine.match_patterns(
+        "Escribe un documento exhaustivo de 100 capítulos sobre computación"
+    ) == ["pattern_long_form_authoring"]
+    ids = {h["id"] for h in heuristics}
+    assert "recipe_stateful_long_form_authoring" in ids
+
+    recipe = next(h for h in heuristics if h["id"] == "recipe_stateful_long_form_authoring")
+    assert recipe["state"] == STATE_VALIDATED
+    assert recipe["reward_weight"] == 2.5
+    assert "checkpoint" in recipe["guidelines"].lower()
+    assert "append to disk" in recipe["guidelines"]
+
+    graph.close()
+
+
+def test_baseline_patterns_and_recipes_are_seeded_idempotently(temp_graph_dir: str) -> None:
+    """Seeding the baseline twice must not duplicate patterns, recipes, or links."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    engine = ProceduralMemoryEngine(graph)
+
+    engine.ensure_baseline_recipes()
+    engine.ensure_baseline_recipes()
+
+    assert graph.count_rows("TaskPattern") == len(BASELINE_PATTERNS)
+    assert graph.count_rows("Recipe") == len(BASELINE_RECIPES)
+    expected_links = sum(1 for r in BASELINE_RECIPES if r.get("pattern_id"))
+    assert graph.count_rows("RESOLVED_BY") == expected_links
+
+    bulk_recipes = {
+        rec["id"] for rec in graph.get_recipes_for_pattern("pattern_bulk_data_generation")
+    }
+    assert bulk_recipes == {
+        "recipe_procedural_bulk_generator",
+        "recipe_bulk_data_hardcode_deadend",
+    }
+    authoring_recipes = {
+        rec["id"] for rec in graph.get_recipes_for_pattern("pattern_long_form_authoring")
+    }
+    assert authoring_recipes == {"recipe_stateful_long_form_authoring"}
+
+    graph.close()
+
+
+def test_operating_manifest_declares_scale_triage() -> None:
+    """Zone 1 must formalize the scale triage rule for bulk and long-form work."""
+    assert "Scale triage:" in SYSTEM_MANIFEST
+    assert "bulk data (>100 rows)" in SYSTEM_MANIFEST
+    assert "long-form works (>10 pages/chapters)" in SYSTEM_MANIFEST
 
 
 def test_dual_memory_context_assembly() -> None:

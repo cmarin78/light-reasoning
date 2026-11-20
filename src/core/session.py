@@ -62,7 +62,9 @@ SYSTEM_MANIFEST: Final[str] = (
     "Extraction contract: MiniMaxTripleExtractionResponse\n"
     "Dead ends are first-class citizens: never re-attempt a FAILED_DEAD_END path.\n"
     "Evidence hierarchy: execution > static analysis > user input > generation.\n"
-    "Link integrity: NEVER fabricate or guess URLs from memory; only cite URLs verified by web_search or verify_source."
+    "Link integrity: NEVER fabricate or guess URLs from memory; only cite URLs verified by web_search or verify_source.\n"
+    "Scale triage: bulk data (>100 rows) must be algorithmically generated via script execution to disk; "
+    "long-form works (>10 pages/chapters) must be incrementally persisted to disk with checkpointed batches."
 )
 
 #: Dimensionality of the concept embeddings.
