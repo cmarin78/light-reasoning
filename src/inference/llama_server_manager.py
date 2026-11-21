@@ -184,6 +184,9 @@ class LlamaServerManager:
                 raise LlamaServerError("llama-server is already running")
             command = self.build_command()
             self._logs.clear()
+            spawn_env = dict(os.environ)
+            if self.gpu_layers == 0:
+                spawn_env["CUDA_VISIBLE_DEVICES"] = ""
             if self.log_file_path:
                 from pathlib import Path
                 log_p = Path(self.log_file_path)
@@ -195,6 +198,7 @@ class LlamaServerManager:
                         stdout=log_file,
                         stderr=log_file,
                         text=True,
+                        env=spawn_env,
                         start_new_session=True,
                     )
                     log_file.close()
@@ -210,6 +214,7 @@ class LlamaServerManager:
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
+                        env=spawn_env,
                         bufsize=1,
                         start_new_session=True,
                     )
