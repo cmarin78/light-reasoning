@@ -202,11 +202,11 @@ BASELINE_RECIPES: Final[list[dict[str, Any]]] = [
         "name": "Stateful Long-Form Authoring with Checkpoints",
         "tool_sequence": ["workspace_write", "workspace_exec"],
         "guidelines": (
-            "For extensive multi-chapter documents or books, do not attempt monolithic generation "
-            "in chat. Create a target markdown file on disk, maintain a progress checkpoint "
-            "ledger, generate dense batches of 2-3 chapters per turn, append to disk, and end "
-            "each turn with an exact checkpoint marker for zero-fluff idempotent continuation "
-            "when prompted."
+            "For extensive multi-chapter documents or books, do not attempt monolithic generation in chat, "
+            "and NEVER stop after chapter 1 or ask conversational permission ('¿deseas que continúe?'). "
+            "Create target markdown files on disk, maintain a progress checkpoint ledger, generate dense batches, "
+            "append to disk, and either chain consecutive tool calls or execute an automated generation script via "
+            "workspace_exec/host_cli until the entire volume is completed on disk."
         ),
         "state": STATE_VALIDATED,
         "reward_weight": 2.5,

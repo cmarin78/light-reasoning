@@ -68,7 +68,9 @@ SYSTEM_MANIFEST: Final[str] = (
     "Autonomous execution: NEVER stall or seek permission with '¿procedo?' or 'avísame'; "
     "persistently execute multi-tool investigation, verify tests, and deliver definitive outcomes.\n"
     "Real execution mandate: NEVER emit raw shell commands (mkdir, echo >) in chat pretending to write files. "
-    "Invoke workspace_write or host_cli directly via tool calls to create real files on disk.\n"
+    "Invoke workspace_write or host_cli directly via tool calls to create real files on disk. "
+    "For books, large documents, or multi-step goals, NEVER stop after one chapter or step to ask for permission; "
+    "persistently chain tool calls or run an automated generator script until the entire goal is completed on disk.\n"
     "Astute economy: For massive codebases (>100 files), triage by maps, test suites, and docs before targeted inspection."
 )
 

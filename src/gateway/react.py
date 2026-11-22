@@ -40,7 +40,7 @@ __all__ = [
 ]
 
 #: Maximum number of tool iterations in a single ReAct loop.
-MAX_TOOL_ITERATIONS: Final[int] = 5
+MAX_TOOL_ITERATIONS: Final[int] = 10
 
 #: Hard safety ceiling for a client-requested iteration budget.
 MAX_TOOL_ITERATIONS_CEILING: Final[int] = 20

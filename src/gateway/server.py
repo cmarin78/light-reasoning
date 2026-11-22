@@ -391,6 +391,33 @@ class SessionManager:
             return len(self._session.known_universes())
 
 
+_STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"¿(?:deseas|quieres|te\s+gustar[íi]a|procedo|comienzo|continuo|continuamos|seguimos|debo)\b"
+    r"|av[íi]same\b"
+    r"|dime\s+si\b"
+    r"|si\s+necesitas\s+ayuda\s+para\s+generar\b"
+    r"|puedes\s+seguir\s+el\s+mismo\s+proceso\b"
+    r"|shall\s+i\b"
+    r"|would\s+you\s+like\s+me\s+to\b"
+    r"|do\s+you\s+want\s+me\s+to\b"
+    r"|let\s+me\s+know\b"
+    r"|should\s+i\s+proceed\b"
+    r")"
+    r".*?[.?!¿?]?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_premature_conversational_stall(text: str) -> bool:
+    """Detect if the assistant finished turn by asking whether to continue rather than completing the task."""
+    clean = text.strip()
+    if not clean:
+        return False
+    tail = clean[-350:] if len(clean) > 350 else clean
+    return bool(_STALL_PATTERNS.search(tail))
+
+
 async def _react_stream(
     session: Any,
     prepared: Any,
@@ -445,6 +472,24 @@ async def _react_stream(
             clean_final = strip_tool_calls(
                 assistant_text, known_tools=default_registry.tool_names
             )
+            # Anti-Stall Guard: If the assistant yielded by asking the human if it should continue,
+            # reject the premature surrender and inject an autonomous continuation directive.
+            if iteration < max_iterations and _is_premature_conversational_stall(clean_final):
+                session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
+                session.record_turn(
+                    "USER",
+                    "[DIRECTIVA DEL SISTEMA: La tarea solicitada no ha finalizado. No pidas confirmación ni preguntes si debes continuar. Procede inmediatamente a ejecutar la siguiente acción o herramienta para avanzar hacia el objetivo completo.]",
+                    universe_id,
+                )
+                yield _content_frame(
+                    completion_id,
+                    created_time,
+                    model_name,
+                    "\n\n*[Avanzando automáticamente a la siguiente etapa...]*\n\n",
+                )
+                prepared = session.prepare_turn(user_text, universe_id)
+                continue
+
             session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
             break
 
