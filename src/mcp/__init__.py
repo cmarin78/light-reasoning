@@ -1,6 +1,7 @@
 """Synap Model Context Protocol (MCP) tool integration."""
 
 from .registry import MCPRegistry, default_registry
+from .tools.deep_reasoning import deep_reasoning
 from .tools.docker_sandbox import docker_sandbox
 from .tools.git_tool import git_clone, git_inspect
 from .tools.host_cli import host_cli
@@ -23,6 +24,7 @@ __all__ = [
     "verify_source_url",
     "host_cli",
     "docker_sandbox",
+    "deep_reasoning",
     "ocr",
     "git_clone",
     "git_inspect",

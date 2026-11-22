@@ -84,6 +84,18 @@ BASELINE_PATTERNS: Final[list[dict[str, Any]]] = [
         "signature": "capitulos capitulo libro exhaustivo documento completo historia novela partes dense chapters book manual",
         "domain": "authoring",
     },
+    {
+        "id": "pattern_complex_deduction",
+        "name": "Complex Deductive and Mathematical Reasoning",
+        "signature": "acertijo deduccion prueba teorema probabilidad puzzle marbles satisfaccion razonamiento matematico logic riddle",
+        "domain": "reasoning",
+    },
+    {
+        "id": "pattern_codebase_audit",
+        "name": "Autonomous Technical and Architectural Codebase Audit",
+        "signature": "revisar estado proyecto arquitectura codigo espectativas auditoria audit review inspect health",
+        "domain": "engineering",
+    },
 ]
 
 BASELINE_RECIPES: Final[list[dict[str, Any]]] = [
@@ -195,6 +207,37 @@ BASELINE_RECIPES: Final[list[dict[str, Any]]] = [
             "ledger, generate dense batches of 2-3 chapters per turn, append to disk, and end "
             "each turn with an exact checkpoint marker for zero-fluff idempotent continuation "
             "when prompted."
+        ),
+        "state": STATE_VALIDATED,
+        "reward_weight": 2.5,
+        "penalty_weight": 0.0,
+    },
+    {
+        "id": "recipe_deep_reasoning_delegation",
+        "pattern_id": "pattern_complex_deduction",
+        "name": "Deep Reasoning Engine Delegation",
+        "tool_sequence": ["deep_reasoning"],
+        "guidelines": (
+            "For complex multi-step logic riddles, probability puzzles, mathematical proofs, "
+            "or constraint satisfaction problems, delegate formal deduction directly to "
+            "the deep_reasoning tool. Never guess or hallucinate logic shortcuts. Once the "
+            "deep_reasoning observation arrives, synthesize the solution clearly and concisely."
+        ),
+        "state": STATE_VALIDATED,
+        "reward_weight": 2.5,
+        "penalty_weight": 0.0,
+    },
+    {
+        "id": "recipe_deep_codebase_audit",
+        "pattern_id": "pattern_codebase_audit",
+        "name": "Autonomous Technical and Architectural Codebase Audit",
+        "tool_sequence": ["workspace_map", "host_cli", "workspace_inspect"],
+        "guidelines": (
+            "When tasked with reviewing, auditing, or determining whether a codebase meets "
+            "expectations, never stop at line 100 or ask conversational permission. "
+            "First map project structure, execute test suites via host_cli (e.g. pytest), "
+            "inspect architecture documentation, and examine the critical execution pipeline "
+            "before synthesizing a definitive architectural verdict."
         ),
         "state": STATE_VALIDATED,
         "reward_weight": 2.5,

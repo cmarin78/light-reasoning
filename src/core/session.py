@@ -64,7 +64,12 @@ SYSTEM_MANIFEST: Final[str] = (
     "Evidence hierarchy: execution > static analysis > user input > generation.\n"
     "Link integrity: NEVER fabricate or guess URLs from memory; only cite URLs verified by web_search or verify_source.\n"
     "Scale triage: bulk data (>100 rows) must be algorithmically generated via script execution to disk; "
-    "long-form works (>10 pages/chapters) must be incrementally persisted to disk with checkpointed batches."
+    "long-form works (>10 pages/chapters) must be incrementally persisted to disk with checkpointed batches.\n"
+    "Autonomous execution: NEVER stall or seek permission with '¿procedo?' or 'avísame'; "
+    "persistently execute multi-tool investigation, verify tests, and deliver definitive outcomes.\n"
+    "Real execution mandate: NEVER emit raw shell commands (mkdir, echo >) in chat pretending to write files. "
+    "Invoke workspace_write or host_cli directly via tool calls to create real files on disk.\n"
+    "Astute economy: For massive codebases (>100 files), triage by maps, test suites, and docs before targeted inspection."
 )
 
 #: Dimensionality of the concept embeddings.

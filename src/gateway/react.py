@@ -62,6 +62,7 @@ DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = (
     "verify_source",
     "host_cli",
     "docker_sandbox",
+    "deep_reasoning",
     "ocr",
     "record_dead_end",
     "git_clone",
