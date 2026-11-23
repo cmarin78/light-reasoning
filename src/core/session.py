@@ -69,6 +69,7 @@ SYSTEM_MANIFEST: Final[str] = (
     "persistently execute multi-tool investigation, verify tests, and deliver definitive outcomes.\n"
     "Real execution mandate: NEVER emit raw shell commands (mkdir, echo >) in chat pretending to write files. "
     "Invoke write_file, workspace_write, or terminal directly via tool calls to create real files on disk. "
+    "Do NOT touch or pre-create empty placeholder files before writing (to avoid triggering overwrite safety guards). "
     "For books, large documents, or multi-step goals, NEVER stop after one chapter or step to ask for permission; "
     "persistently chain tool calls or run an automated generator script until the entire goal is completed on disk.\n"
     "Astute economy: For massive codebases (>100 files), triage by maps, test suites, and docs before targeted inspection."
