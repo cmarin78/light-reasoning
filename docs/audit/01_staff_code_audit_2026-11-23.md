@@ -1,0 +1,190 @@
+# Staff Code Audit — Synap (`light-reasoning`)
+
+Date: 2026-11-23 · Commit under audit: `d597db8` (`feat(gateway): implement anti-stall guard and autonomous continuation loop`)
+Hardware: RTX 4060 Ti (16 GB) · Models: Qwen2.5-3B-Q8 (live benchmark), Qwen2.5-14B-Q4_K_M (available)
+
+All numbers below come from scripts executed against the real system; the raw
+evidence is stored next to this report in `data/audit/` (git-ignored) and every
+script is reproducible from `scripts/staff_audit_*.py`.
+
+| Artifact | Script |
+| :--- | :--- |
+| `data/audit/staff_audit_static.json` | `scripts/staff_audit_static.py` |
+| `data/audit/staff_audit_metrics.json` | `scripts/staff_audit_metrics.py` |
+| `data/audit/staff_audit_semantic_profile.json` | `scripts/staff_audit_semantic_profile.py` |
+| `data/audit/staff_audit_e2e_latency.json` | `scripts/staff_audit_e2e_latency.py` |
+| `data/audit/staff_audit_tool_prefill.json` | `scripts/staff_audit_tool_prefill.py` |
+| `data/audit/staff_audit_eventloop_probe.json` | `scripts/staff_audit_eventloop_probe.py` |
+| `data/audit/coverage.json` | `pytest --cov=src --cov-report=json` |
+
+---
+
+## 1. Architecture & data flow
+
+**Shape.** 46 source modules / 18,306 LOC under `src/` in 11 packages, plus
+45 test modules / 15,014 LOC (`test_to_source_ratio = 0.82`). The layering is
+acyclic at package level and matches the documented architecture:
+
+```
+cli ──▶ gateway ──▶ core ──▶ multiverse ──▶ storage
+                        ├──▶ pipeline ──▶ storage
+                        ├──▶ inference ──▶ retrieval
+                        └──▶ mcp ──▶ workspace ──▶ retrieval
+```
+
+**Data flow of a turn** (`src/core/session.py:924` `prepare_turn` → `src/inference/context_assembler.py` → `src/gateway/react.py:444` `_react_stream` → `src/mcp/registry.py`):
+
+1. `prepare_turn` embeds the question, searches the USearch index, reranks with
+   the ONNX cross-encoder, spreads activation over KùzuDB, transfers
+   cross-universe context and renders Zones 1-4.
+2. The gateway streams the completion, parses the inline `<tool_call>`
+   dialect, executes the tool through `MCPRegistry.execute`, appends the
+   observation to the Zone 3 buffer and repeats.
+
+**Verified strengths.** Zone 1 (`SYSTEM_MANIFEST`) is byte-stable, so the KV
+prefix survives across turns; the anti-stall guard re-prepares the turn instead
+of asking the user; dead-ends are first-class graph nodes.
+
+**Drift between the docs and the code** (documentation debt, `docs/`):
+
+| Claim | Document | Reality in code |
+| :--- | :--- | :--- |
+| 60,000-token context budget, zones 4,096/16,384/31,520/8,000 | `docs/architecture/02_context_engine_and_ux_pipeline.md:14` | 32,000-token budget, zones 2,048/8,192/17,664/4,096 (`src/inference/context_assembler.py:87`) |
+| Chunks of "512 tokens, 64 overlap" | `docs/architecture/14_universal_workspace_indexer_architecture.md:71` | 1,400 **characters**, 4-line overlap (`src/workspace/indexer.py:35`) |
+| "four specialized, token-bounded MCP tools" | `docs/architecture/14_universal_workspace_indexer_architecture.md:146` | 15 registered tools (`src/mcp/registry.py:57`) |
+| "top-5 retrieval over 100k chunks in < 35 ms" | `docs/architecture/14_universal_workspace_indexer_architecture.md:172` | 11.3 ms **per chunk** → 100k chunks ≈ 19 minutes (measured) |
+
+`docs/architecture/13_multimodal_sensory_and_biometric_architecture.md` is
+honestly labelled "Specification & Design Blueprint"; no audio/TTS/STT code
+exists in `src/`, which is consistent with that label.
+
+---
+
+## 2. Test health
+
+| Check | Result |
+| :--- | :--- |
+| `pytest -q` | 187 passed, **1 failed** at `d597db8` (`tests/test_react_loop.py::test_endpoint_streams_the_tool_events`) — reproduced in a clean worktree at HEAD, i.e. inherited, not introduced by this audit. Now **188 passed** after the fix in §5. |
+| `mypy --strict` | 7 errors at HEAD (2 files) — also inherited; both now fixed in this audit |
+| Coverage (`--cov=src`) | **74.7 %** total (7,666 statements, 1,943 missing) |
+| Skipped tests | none in the default run (the 16 `test_exhaustive_battery.py` cases report `SKIPPED` only under `--cov`, where the gateway-reachability probe short-circuits; standalone they pass) |
+
+**Coverage holes where the risk is highest:**
+
+| Module | Coverage | Why it matters |
+| :--- | :--- | :--- |
+| `cli/main.py` | 39.9 % | The operator-facing surface (2,017 LOC) is barely exercised. |
+| `inference/llama_server_manager.py` | 41.3 % | Process supervision, health polling and GPU saturation handling are untested. |
+| `mcp/tools/deep_reasoning.py` | 31.6 % | A 90 s-timeout tool in the ReAct loop with no unit coverage. |
+| `inference/client.py` | 63.2 % | The SSE transport and error paths. |
+| `mcp/tools/web_search.py` | 63.1 % | IPv4 fallback, verification pool, and timeout branches. |
+
+**False confidence in the latency test.** `tests/test_reranker.py::test_latency_budget`
+asserts a 30 ms budget for **ten** candidates. Production passes *every* chunk
+of the workspace to the same reranker, so the budget does not scale with the
+call sites — the test passes while the real query takes 59 s.
+
+---
+
+## 3. UX and metrics (measured on the real stack)
+
+### 3.1 Healthy paths
+
+| Metric | Measured |
+| :--- | :--- |
+| `prepare_turn` fast path | p50 **2.7 ms**, p95 4.6 ms, max 10.9 ms (budget 50 ms, 0 violations) |
+| Retrieval inside `prepare_turn` | p50 0.016 ms |
+| Rendered prompt | 674 tokens (Zone 1 433 / Zone 2 169 / Zone 3 34 / Zone 4 38) vs 27,904-token input budget |
+| `llama-server` boot (3B) | 2.0 s |
+| Raw completion | TTFT **52 ms**, 106.9 tok/s |
+| Synap prompt completion | TTFT 71 ms, 90.2 tok/s, 781 ms total |
+| Prefix reuse (same prompt twice) | 19 ms → 21 ms TTFT, `prefix_cached=true` — the KV prefix strategy works |
+| Gateway turn, live model, end to end | 1.17 s total, TTFT 469 ms, 111 tok/s, `finish_reason=stop` |
+| `GET /api/tools` (idle gateway) | **0.49 ms** |
+| Tool error paths | `web_search` on a dead endpoint 30 ms; `host_cli` blocked command 0.6 ms; dead `llama-server` → `RuntimeError` in **35 ms** |
+
+### 3.2 Failure paths that are not handled
+
+| Failure | Measured impact |
+| :--- | :--- |
+| `workspace_query(mode="semantic")` on a 5,368-chunk corpus | **59.4 s** per call; 22.3 s even on a clean 1,974-chunk tree |
+| The same call **through the gateway** | A concurrent `GET /api/tools` went from 0.49 ms to **65,090 ms** — a 132,000× slowdown. The event loop is blocked for the whole query. |
+| ReAct loop budget | `MAX_TOOL_ITERATIONS` is now **10** (ceiling 20) and the loop has **no wall-clock deadline**: worst case ≈ 10 × 60 s of blocked event loop per turn. |
+| Tool catalogue prefill | 15 tool schemas = 11,904 chars ≈ **4,724 tokens** inlined into the prompt: TTFT 65 ms → 408 ms cold (warm/cached: 21 ms). |
+| `synap status` storage probe | Reported `KùzuDB: absent` for an existing 61 MB database (it used `isdir` on a file). **Fixed in this audit.** |
+
+---
+
+## 4. Verdict and risks
+
+### P0 — The gateway is a single-threaded denial of service
+
+`default_registry.execute(...)` is called **directly inside the async** ReAct
+generator (`src/gateway/server.py:556`). Every MCP tool is synchronous and
+CPU-bound. The ONNX cross-encoder costs **11.3 ms per candidate** with no
+pre-filter, so a semantic query over a few thousand chunks blocks the event
+loop for a minute. While it runs, *every* HTTP client of the gateway (SPA,
+API, other sessions) is frozen — proven at 65 s for a request that normally
+takes 0.49 ms.
+
+**Remediation (ordered by impact/effort):**
+
+1. **Lexical pre-filter before the cross-encoder.** Score candidates with the
+   existing lexical backend (`lexical_score`), keep the best 50-100, and rerank
+   only those. Expected: 59.4 s → ~1 s for the same recall.
+2. **Run tool execution off the event loop** — `await asyncio.to_thread(...)`
+   or `run_in_executor` around `default_registry.execute` in `src/gateway/server.py:556`.
+   This alone removes the global freeze (the request still takes a minute).
+3. **Cap the reranker input** (e.g. 512 candidates) inside
+   `WorkspaceIndexer._query_semantic` (`src/workspace/indexer.py:1594`) and
+   report truncation in the result payload so the model knows the search was
+   bounded.
+4. **Add a wall-clock deadline to `_react_stream`** (e.g. 120 s) alongside the
+   iteration budget, so a turn cannot hang the worker indefinitely.
+
+### P1 — Latency budgets are asserted on the wrong scale
+
+`tests/test_reranker.py::test_latency_budget` measures 10 candidates. The
+production call site is unbounded. Any budget must be expressed per 1,000
+candidates, with a regression test at that scale (e.g. "10k chunks ≤ 2 s").
+
+### P1 — Documentation drift on the two most load-bearing numbers
+
+The 60k vs 32k context budget and the 512-token vs 1,400-character chunk
+size are stated in "implemented" architecture documents and are both wrong.
+Anyone sizing VRAM or latency from the docs will be off by 2-4×.
+
+### P2 — Operator surface
+
+* `synap status` mis-reported storage (fixed here, with a regression test).
+* `llama_server_manager` (41 % covered) owns process supervision, health
+  polling and the CUDA-saturation fallback; it is the least-protected code in
+  the inference path.
+* The CLI (39.9 % covered) is the main user surface and the least-tested one.
+
+### P2 — Environment hazards found while auditing
+
+* A stray `/tmp/inspect.py` shadows the stdlib `inspect` module: any script
+  executed from `/tmp` fails at import time. Run audit scripts from the repo
+  (or with `python -P`).
+* `data/audit_targets/flask` and `lazydocker_repo/` are cloned audit targets
+  living inside the repository root. They are what push the workspace index
+  to 5,368 chunks and the semantic query to 59 s. Keep clones out of the
+  indexed tree (`norecursedirs`) or index them deliberately.
+
+---
+
+## 5. Changes applied by this audit
+
+| Change | Reason |
+| :--- | :--- |
+| `src/cli/main.py` — storage probe uses `os.path.exists` instead of `os.path.isdir` | The KùzuDB database is a *file*; `synap status` reported `KùzuDB: absent` for an existing 61 MB database |
+| `tests/test_cli.py` — new regression test for the storage probe | Locks the fix |
+| `tests/test_react_loop.py` — `FakeSession` gains `known_universes()` / `use_universe()` | The suite was red at HEAD: the gateway calls `session.known_universes()` on the test double |
+| `tests/test_react_loop.py` — dropped a stale `# type: ignore` | `httpx` is now declared in the mypy overrides |
+| `pyproject.toml` — `httpx` added to `ignore_missing_imports` | Keeps the strict gate environment-independent |
+| `tests/stress/compare_stacks_reasoning_battery.py` — `PROBLEMS: list[dict[str, Any]]` | Restores `mypy --strict` (the untyped dict made `target_check` an `object`) |
+
+Verification: `mypy --strict` → *Success: no issues found in 91 source files*;
+`pytest -q` → **188 passed** (the previously failing test now
+passes, and the suite is green again).
