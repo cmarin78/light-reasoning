@@ -37,6 +37,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from fastapi import UploadFile as FastAPIUploadFile
 
 from core.session import ChatSession
+from mcp.guardrails import OutputConstraintValidator, OutputConstraints
 from mcp.registry import default_registry
 
 from .react import (
@@ -72,6 +73,9 @@ TURN_DEADLINE_NOTICE: Final[str] = (
     "\n\n_[Turno detenido: se alcanzó el límite de tiempo de "
     f"{MAX_REACT_TURN_SECONDS:.0f} s._]\n\n"
 )
+
+#: Deterministic validator of the declared output rules (CPU only, no tokens).
+_OUTPUT_VALIDATOR: Final[OutputConstraintValidator] = OutputConstraintValidator()
 
 #: Directory holding the embedded single page application.
 STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
@@ -154,6 +158,23 @@ class ChatMessage(BaseModel):
         return str(v or "")
 
 
+class OutputConstraintsRequest(BaseModel):
+    """Declarative output rules enforced on the generated answer."""
+
+    forbidden_patterns: list[str] = Field(
+        default_factory=list,
+        description="Regular expressions the answer must not contain.",
+    )
+    forbidden_characters: list[str] = Field(
+        default_factory=list,
+        description="Characters the answer must not contain.",
+    )
+    schema_enforcement: str = Field(
+        default="",
+        description="Output format the answer must respect: 'json' or 'csv'.",
+    )
+
+
 class ChatCompletionRequest(BaseModel):
     """OpenAI chat completion request schema."""
 
@@ -165,6 +186,13 @@ class ChatCompletionRequest(BaseModel):
     user: str | None = None
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any | None = None
+    output_constraints: OutputConstraintsRequest | None = Field(
+        default=None,
+        description=(
+            "Deterministic output rules (forbidden patterns/characters and "
+            "schema enforcement) applied to the answer before it is delivered."
+        ),
+    )
     max_tool_iterations: int | None = Field(
         default=None,
         ge=1,
@@ -356,6 +384,7 @@ class SessionManager:
         self.offline_simulation = offline_simulation
         self._session: ChatSession | None = None
         self._lock = threading.Lock()
+        self._output_constraints: dict[str, OutputConstraints] = {}
 
     def session(self) -> ChatSession:
         """Return the shared session, creating it on first use."""
@@ -381,6 +410,21 @@ class SessionManager:
     def universes(self) -> list[str]:
         """Return the universes the gateway can serve."""
         return self.session().known_universes()
+
+    def set_output_constraints(
+        self, universe_id: str, constraints: OutputConstraints
+    ) -> None:
+        """Declare the output rules enforced on every turn of a universe."""
+        with self._lock:
+            if constraints.is_empty():
+                self._output_constraints.pop(universe_id, None)
+            else:
+                self._output_constraints[universe_id] = constraints
+
+    def get_output_constraints(self, universe_id: str) -> OutputConstraints:
+        """Return the output rules declared for a universe."""
+        with self._lock:
+            return self._output_constraints.get(universe_id, OutputConstraints())
 
     def close_all(self) -> None:
         """Close all active sessions and flush background pipelines."""
@@ -429,6 +473,24 @@ def _is_premature_conversational_stall(text: str) -> bool:
     return bool(_STALL_PATTERNS.search(tail))
 
 
+def _reset_frame(completion_id: str, created_time: int, model_name: str) -> str:
+    """Return the SSE frame that drops the text streamed so far in the bubble."""
+    reset_event = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created_time,
+        "model": model_name,
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"content": "", "reset": True},
+                "finish_reason": None,
+            }
+        ],
+    }
+    return f"data: {json.dumps(reset_event)}\n\n"
+
+
 async def _react_stream(
     session: Any,
     prepared: Any,
@@ -440,6 +502,7 @@ async def _react_stream(
     temperature: float,
     tools: list[dict[str, Any]] | None = None,
     max_iterations: int = MAX_TOOL_ITERATIONS,
+    output_constraints: OutputConstraints | None = None,
 ) -> AsyncGenerator[str, None]:
     """Run the autonomous ReAct loop and yield the SSE frames.
 
@@ -447,6 +510,11 @@ async def _react_stream(
     markup or the OpenAI ``tool_calls`` array), executes it through the MCP
     registry, injects the observation into the rolling buffer and resumes the
     generation. At most ``max_iterations`` tool rounds are performed.
+
+    When ``output_constraints`` are declared, the final answer is validated
+    on the CPU before it reaches the client: a minor format deviation is
+    sanitised, and a real violation is withheld while a correction directive
+    is reinjected into the loop.
     """
     user_text = str(prepared.user_text)
     # The question enters the rolling buffer once; the loop then appends the
@@ -495,6 +563,41 @@ async def _react_stream(
             clean_final = strip_tool_calls(
                 assistant_text, known_tools=default_registry.tool_names
             )
+            # Output guardrail: the answer is checked on the CPU against the
+            # declared rules. A minor format deviation is sanitised; a real
+            # violation is withheld and a correction directive is reinjected.
+            if output_constraints is not None and not output_constraints.is_empty():
+                verdict = _OUTPUT_VALIDATOR.validate(clean_final, output_constraints)
+                if verdict.violated:
+                    if verdict.sanitized is not None:
+                        # The answer was already streamed: the reset frame drops
+                        # it from the bubble and the repaired version is
+                        # streamed instead.
+                        yield _reset_frame(completion_id, created_time, model_name)
+                        clean_final = verdict.sanitized
+                        yield _content_frame(
+                            completion_id, created_time, model_name, clean_final
+                        )
+                    elif iteration < max_iterations:
+                        yield _reset_frame(completion_id, created_time, model_name)
+                        session.record_turn("ASSISTANT", verdict.redacted.strip(), universe_id)
+                        session.record_turn("USER", verdict.directive, universe_id)
+                        yield _content_frame(
+                            completion_id,
+                            created_time,
+                            model_name,
+                            "\n\n*[Ajustando la respuesta a las restricciones de salida...]*\n\n",
+                        )
+                        prepared = session.prepare_turn(user_text, universe_id)
+                        continue
+                    else:
+                        # The budget is exhausted: deliver the redacted answer
+                        # instead of the violating one.
+                        yield _reset_frame(completion_id, created_time, model_name)
+                        clean_final = verdict.redacted.strip() or SAFETY_VALVE_FALLBACK
+                        yield _content_frame(
+                            completion_id, created_time, model_name, clean_final
+                        )
             # Anti-Stall Guard: If the assistant yielded by asking the human if it should continue,
             # reject the premature surrender and inject an autonomous continuation directive.
             if iteration < max_iterations and _is_premature_conversational_stall(clean_final):
@@ -542,22 +645,9 @@ async def _react_stream(
 
         # A tool is about to be executed, so a reset frame is emitted to drop
         # the speculative or cut-off conversational text streamed before the
-        # call: it would otherwise duplicate or pollute the post-observation
+        # call: it would otherwise duplicate or pollate the post-observation
         # synthesis in the client view.
-        reset_event = {
-            "id": completion_id,
-            "object": "chat.completion.chunk",
-            "created": created_time,
-            "model": model_name,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"content": "", "reset": True},
-                    "finish_reason": None,
-                }
-            ],
-        }
-        yield f"data: {json.dumps(reset_event)}\n\n"
+        yield _reset_frame(completion_id, created_time, model_name)
 
         # Record explicit tool calls in Zone 3 so the model maintains coherent
         # reasoning lineage before observations, without contaminating the buffer
@@ -1048,6 +1138,22 @@ def create_app(
         )
         return result
 
+    @app.post("/api/universes/{universe_id}/output-constraints")
+    async def set_output_constraints(
+        universe_id: str,
+        payload: OutputConstraintsRequest,
+    ) -> dict[str, Any]:
+        """Declare the deterministic output rules enforced on a universe."""
+        constraints = OutputConstraints.from_mapping(payload.model_dump())
+        session_manager.set_output_constraints(universe_id, constraints)
+        return {
+            "status": "success",
+            "universe_id": universe_id,
+            "forbidden_patterns": list(constraints.forbidden_patterns),
+            "forbidden_characters": list(constraints.forbidden_characters),
+            "schema_enforcement": constraints.schema_enforcement,
+        }
+
     @app.get("/api/tools")
     async def list_tools() -> dict[str, Any]:
         """List registered MCP tools with OpenAI-compatible schemas."""
@@ -1173,6 +1279,13 @@ def create_app(
         # The ReAct budget is dynamic per request (repository audits need more
         # rounds) but always clamped by the hard safety ceiling.
         max_iterations = resolve_max_tool_iterations(request.max_tool_iterations)
+        # The output rules of the universe are merged with the ones declared
+        # in this request: the request adds to the session rules.
+        universe_constraints = session_manager.get_output_constraints(target_universe)
+        request_constraints = OutputConstraints.from_mapping(
+            request.output_constraints.model_dump() if request.output_constraints else None
+        )
+        output_constraints = universe_constraints.merged(request_constraints)
 
         if request.stream:
             async def sse_stream() -> AsyncGenerator[str, None]:
@@ -1208,6 +1321,7 @@ def create_app(
                     request.temperature,
                     tool_schemas,
                     max_iterations,
+                    output_constraints,
                 ):
                     yield frame
 
@@ -1259,6 +1373,7 @@ def create_app(
             request.temperature,
             tool_schemas,
             max_iterations,
+            output_constraints,
         ):
             payload = frame[len("data: ") :].strip()
             try:
@@ -1270,7 +1385,12 @@ def create_app(
                 continue
             choices = event.get("choices") or []
             if choices:
-                content = choices[0].get("delta", {}).get("content")
+                delta = choices[0].get("delta", {}) or {}
+                if delta.get("reset") is True:
+                    # A reset frame drops the text streamed so far.
+                    collected_chunks.clear()
+                    continue
+                content = delta.get("content")
                 if content:
                     collected_chunks.append(str(content))
 

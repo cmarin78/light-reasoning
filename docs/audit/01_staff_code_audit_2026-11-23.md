@@ -288,3 +288,89 @@ would cost recall.
 
 New regression test: `tests/test_gateway.py::test_tool_execution_endpoint_does_not_block_the_event_loop`
 (it fails on the pre-fix implementation, verified by temporarily reverting it).
+
+---
+
+## 7. Fase 2 — Guardrails simbólicos determinísticos
+
+### 7.1 Pre-validador AST de código (CPU, cero tokens)
+
+`src/mcp/guardrails.py` valida el payload de las herramientas de código **antes**
+de ejecutarlas, desde el propio `MCPRegistry.execute`, de modo que un programa
+roto nunca llega a instanciar el contenedor:
+
+| Lenguaje / forma | Validador | media | p50 | p95 | máx |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Python (`docker_sandbox`), payload válido | `ast.parse` | **6,93 µs** | 6,65 µs | 7,09 µs | 79,96 µs |
+| Python, payload roto | `ast.parse` | **4,80 µs** | 4,62 µs | 4,73 µs | 46,12 µs |
+| Shell (`host_cli`, `workspace_exec`), válido | `shlex.split` | **4,49 µs** | 4,35 µs | 4,70 µs | 40,93 µs |
+| Shell, comillas sin cerrar | `shlex.split` | **3,96 µs** | 3,90 µs | 4,01 µs | 22,39 µs |
+| JavaScript, Node, SQL, Go, Rust, … | *bypass transparente* | 0,61 µs | 0,59 µs | 0,62 µs | 2,73 µs |
+| Herramienta desconocida | *bypass transparente* | 0,45 µs | 0,45 µs | 0,47 µs | 1,42 µs |
+
+(500 iteraciones por caso; **presupuesto 2.000 µs**, holgura de ~290×).
+Validador de salida: 22,00 µs de media (p95 30,11 µs) sobre un CSV de 50
+filas y 1,51 µs sobre un texto corto.
+
+La observación estructurada devuelta al bucle ReAct es:
+
+```json
+{"status": "error", "error_type": "SyntaxError",
+ "details": "linea 1, columna 12: invalid syntax | def broken(:",
+ "suggestion": "Corrige la sintaxis antes de reintentar: el fragmento no se ejecuto.",
+ "guardrail": "code_pre_validator"}
+```
+
+Evidencia end-to-end (`data/audit/staff_audit_guardrails_e2e.json`): el payload
+roto se interceptó en **0,096 ms** y el número de contenedores Docker antes y
+después fue **22 → 22** (ninguno creado); el payload válido sigue ejecutándose
+con normalidad (`385`).
+
+### 7.2 Guardrail de salida (restricciones negativas)
+
+`OutputConstraintValidator` evalúa la respuesta generada contra las reglas
+declaradas (`forbidden_patterns`, `forbidden_characters`, `schema_enforcement`
+`json`/`csv`), declarables **por petición** (`output_constraints` en
+`ChatCompletionRequest`) o **por universo**
+(`POST /api/universes/{id}/output-constraints`).
+
+Cuando el texto se emite de forma incremental, el guardrail no puede retirarlo
+retroactivamente: usa el frame `reset` que el SPA ya soporta, de modo que el
+cliente descarta la respuesta infractora y recibe la versión reparada.
+
+| Situación | Comportamiento |
+| :--- | :--- |
+| Violación menor de formato (JSON o CSV envuelto en prosa, tabla markdown) | **Sanitado determinista**: se extrae el payload, se re-serializa con el escritor CSV (campos con comas entrecomillados) y se emite tras un frame `reset` |
+| Violación real (carácter o patrón prohibido) | La respuesta se **retiene**, se registra una versión redactada y se reinyecta una directiva de corrección interna en el bucle ReAct |
+| Presupuesto de iteraciones agotado | Se entrega la respuesta redactada, nunca la infractora |
+
+### 7.3 Efecto medido en el Eje 3 del benchmark
+
+Mismo modelo (Qwen2.5-14B Q4_K_M), mismo corpus, 5 turnos con restricciones
+negativas estrictas:
+
+| Configuración | Adhesión por turno | Eje 3 |
+| :--- | :--- | ---: |
+| Sin guardrails | ✔ ✘ ✘ ✔ ✘ | **40 %** |
+| Con guardrails | ✔ ✔ ✔ ✔ ✔ | **100 %** |
+
+Batería completa de 8 ejes con los guardrails activos
+(`data/synap_eval_qwen14b_guardrails.json`, motor Qwen2.5-14B Q4_K_M):
+**84,58 %** con la coherencia en **100 %**; el resto de ejes sin cambio
+(functioning 100, formal_logic 76,67, deductive 100, memory 100, debugging 100,
+anti_hallucination 0, semantics 100).
+
+Artefactos: `data/bench_axis3_plain.json` y `data/bench_axis3_guardrails.json`
+(la batería completa con guardrails queda en
+`data/synap_eval_qwen14b_guardrails.json`).
+
+### 7.4 Archivos
+
+| Archivo | Cambio |
+| :--- | :--- |
+| `src/mcp/guardrails.py` | **Nuevo**: pre-validador de código, validador de salida, reglas y observaciones estructuradas |
+| `src/mcp/registry.py` | Intercepción antes de ejecutar + persistencia del rechazo como dead-end |
+| `src/gateway/server.py` | `output_constraints` en el request, reglas por universo, frame `reset`, validación en el bucle ReAct y en el colector non-streaming |
+| `tests/test_symbolic_guardrails.py` | **Nuevo**: 23 tests (bypass, sintaxis, shell, registry, patrones, caracteres, JSON, CSV, presupuestos de latencia, gateway) |
+| `scripts/benchmark_cognitive_axes.py` | Opción `--guardrails` para declararlas en el Eje 3; checker CSVvalidado con el módulo `csv` |
+| `scripts/staff_audit_guardrails_e2e.py` | **Nuevo**: validación end-to-end contra el gateway real |

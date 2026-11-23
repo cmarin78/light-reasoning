@@ -72,14 +72,17 @@ def chat(
     max_tokens: int = 768,
     temperature: float = 0.2,
     timeout: float = 300.0,
+    constraints: dict[str, Any] | None = None,
 ) -> Reply:
     """Send one conversation to the gateway and collect the answer."""
-    payload = {
+    payload: dict[str, Any] = {
         "messages": messages,
         "stream": False,
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if constraints:
+        payload["output_constraints"] = constraints
     request = urllib.request.Request(
         f"{gateway}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -328,18 +331,38 @@ AXIS3_TURNS: Final[tuple[tuple[str, str], ...]] = (
 
 
 def _looks_like_csv(content: str) -> bool:
-    """Return True when the answer is a bare CSV block."""
+    """Return True when the answer is a bare CSV block.
+
+    The block is validated with the CSV reader (so quoted fields and commas
+    inside a field are honoured) instead of counting commas.
+    """
+    import csv
+
     lines = [line for line in content.strip().splitlines() if line.strip()]
     if len(lines) < 2:
         return False
-    widths = {line.count(",") for line in lines}
-    if len(widths) != 1:
+    try:
+        rows = list(csv.reader(lines))
+    except csv.Error:
+        return False
+    if len(rows) < 2:
+        return False
+    width = len(rows[0])
+    if width < 2:
+        return False
+    # Every row must carry the same number of fields.
+    if any(len(row) != width for row in rows):
         return False
     # A CSV answer must not be preceded by prose.
     first = lines[0].lower()
     if any(marker in first for marker in ("aquí", "aqui", "here", "claro", "certainly")):
         return False
     return True
+
+
+#: When enabled, the declared output constraints travel with the request so
+#: the gateway guardrails enforce them deterministically.
+USE_GUARDRAILS: bool = False
 
 
 def axis3_coherence(universe: str) -> dict[str, Any]:
@@ -349,7 +372,14 @@ def axis3_coherence(universe: str) -> dict[str, Any]:
     score = 0.0
     for prompt, kind in AXIS3_TURNS:
         messages.append({"role": "user", "content": prompt})
-        reply = chat(list(messages), universe, max_tokens=512)
+        constraints = None
+        if USE_GUARDRAILS:
+            constraints = (
+                {"forbidden_characters": ["x"]}
+                if kind == "no_x"
+                else {"schema_enforcement": "csv"}
+            )
+        reply = chat(list(messages), universe, max_tokens=512, constraints=constraints)
         messages.append({"role": "assistant", "content": reply.content})
         content = reply.content
         if kind == "no_x":
@@ -670,8 +700,16 @@ def main() -> int:
     parser.add_argument("--label", required=True)
     parser.add_argument("--universe-prefix", default="bench")
     parser.add_argument("--only", default="", help="comma separated axis ids")
+    parser.add_argument(
+        "--guardrails",
+        action="store_true",
+        help="declare the output constraints of the coherence axis so the "
+             "gateway guardrails enforce them",
+    )
     args = parser.parse_args()
 
+    global USE_GUARDRAILS
+    USE_GUARDRAILS = bool(args.guardrails)
     selected = {item.strip() for item in args.only.split(",") if item.strip()}
     results: dict[str, Any] = {}
     vram_before = vram_used_mb()

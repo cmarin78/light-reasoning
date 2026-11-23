@@ -9,6 +9,9 @@ import uuid
 from typing import Any, Callable, Final
 
 from .tools.deep_reasoning import DEEP_REASONING_SCHEMA, deep_reasoning
+from storage.kuzu_graph import STATE_FAILED_DEAD_END
+
+from .guardrails import validate_code_arguments
 from .tools.docker_sandbox import DOCKER_SANDBOX_SCHEMA, docker_sandbox
 from .tools.git_tool import GIT_CLONE_SCHEMA, GIT_INSPECT_SCHEMA, git_clone, git_inspect
 from .tools.host_cli import HOST_CLI_SCHEMA, host_cli
@@ -113,6 +116,22 @@ class MCPRegistry:
             }
 
         started = time.perf_counter()
+        # Deterministic pre-execution guardrail: a payload that does not parse
+        # is rejected on the CPU, before a container is instantiated.
+        verdict = validate_code_arguments(name, arguments)
+        if not verdict.ok:
+            result = {
+                "tool": name,
+                "status": "error",
+                "error": verdict.details,
+                **verdict.to_observation(),
+            }
+            result["guardrail_us"] = round(verdict.elapsed_us, 2)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            result["elapsed_ms"] = round(elapsed_ms, 2)
+            self._record_guardrail_rejection(name, arguments, result, universe_id, session)
+            return result
+
         try:
             if name == "record_dead_end":
                 result = handler(**arguments, session=session, universe_id=universe_id)
@@ -131,6 +150,38 @@ class MCPRegistry:
             self._record_cognitive_memory(session, universe_id, name, arguments, result)
 
         return result
+
+    def _record_guardrail_rejection(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        result: dict[str, Any],
+        universe_id: str,
+        session: Any | None,
+    ) -> None:
+        """Persist a guardrail rejection as a dead end of the tool family."""
+        if session is None or not hasattr(session, "multiverse"):
+            return
+        try:
+            concept_slug = f"tool_guardrail_{_slugify(name)}"
+            session.graph.upsert_concept(
+                concept_id=concept_slug,
+                name=f"{name} guardrail rejection",
+                domain="tool_failure",
+                state=STATE_FAILED_DEAD_END,
+                penalty_weight=1.0,
+            )
+            session.multiverse.record_failure(
+                origin_universe_id=universe_id,
+                concept_id=concept_slug,
+                failed_decision_summary=(
+                    f"Guardrail rejected a {name} payload before execution"
+                ),
+                rationale=str(result.get("details", ""))[:240],
+                penalty_weight=1.0,
+            )
+        except Exception as exc:
+            logger.debug("could not persist guardrail rejection: %s", exc)
 
     def _record_cognitive_memory(
         self,
