@@ -203,5 +203,6 @@ Explore the complete foundational architecture and development guides:
 - [15. Repository Audit Tooling](docs/architecture/15_repository_audit_tooling.md) - GitHub ingestion tools (`git_clone`, `git_inspect`), a configurable ReAct iteration budget, and PDF documentation parsing.
 - [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - Phased rollout and KPI metrics.
 - [Staff Code Audit (2026-11-23)](docs/audit/01_staff_code_audit_2026-11-23.md) - Measured architecture, test-health, latency and risk review of the whole engine, with reproducible evidence scripts.
+- [Cognitive Axes Benchmark](docs/benchmark/cognitive_axes_comparison.md) - Comparative 8-axis battery (tool-calling, logic, stability, Bayes, memory, debugging, anti-hallucination, semantics) between two local GGUF engines.
 - [QA & Stress Testing Framework](docs/testing/01_stress_and_quality_framework.md) - Cognitive NIAH, VRAM saturation, latency benchmarks.
 - [Grounding Battery](docs/testing/02_grounding_battery.md) - Tool-calling precision benchmark: theoretical prompts must not trigger a tool, live software prompts must be grounded.
