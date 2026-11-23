@@ -14,6 +14,15 @@ from .display import (
     render_metrics,
     render_warning_banner,
 )
+from .prompt import (
+    SLASH_COMMANDS,
+    SLASH_COMMAND_EXAMPLES,
+    SlashCommandCompleter,
+    SlashCommandLexer,
+    create_interactive_prompt_session,
+    print_command_help,
+    read_user_input,
+)
 
 __all__ = [
     "ChatSession",
@@ -26,4 +35,11 @@ __all__ = [
     "render_markdown_stream",
     "render_metrics",
     "render_warning_banner",
+    "SLASH_COMMANDS",
+    "SLASH_COMMAND_EXAMPLES",
+    "SlashCommandCompleter",
+    "SlashCommandLexer",
+    "create_interactive_prompt_session",
+    "print_command_help",
+    "read_user_input",
 ]

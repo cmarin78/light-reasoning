@@ -47,6 +47,11 @@ from cli.display import (
     render_markdown_stream,
     render_warning_banner,
 )
+from cli.prompt import (
+    create_interactive_prompt_session,
+    print_command_help,
+    read_user_input,
+)
 from inference.llama_server_manager import LlamaServerError, LlamaServerManager
 from reasoning.goal_orchestrator import (
     GoalExecutionResult,
@@ -859,14 +864,15 @@ def _run_gateway_repl(
     """Run the interactive loop against the running Synap gateway."""
     console.print(
         Text(
-            "Type a message and press enter. Commands: /fork <new-id>, /stats, /goal <objective>, /exit",
+            "Type a message and press enter. Commands: /goal, /fork, /stats, /help, /exit (type '/' for menu)",
             style="dim",
         )
     )
     current_universe = universe_id
+    prompt_session = create_interactive_prompt_session()
     while True:
         try:
-            user_input = console.input("[bold cyan]you ›[/bold cyan] ").strip()
+            user_input = read_user_input(prompt_session, console)
         except (EOFError, KeyboardInterrupt):
             console.print()
             return
@@ -874,6 +880,12 @@ def _run_gateway_repl(
             continue
         if user_input in {"/exit", "/quit"}:
             return
+        if user_input in {"/help", "/?"}:
+            print_command_help(console)
+            continue
+        if user_input == "/clear":
+            console.clear()
+            continue
         if user_input.startswith("/fork"):
             parts = user_input.split()
             if len(parts) < 2:
@@ -1025,14 +1037,14 @@ def _run_repl(session: ChatSession, console: Console) -> None:
     """Run the interactive loop until the user leaves."""
     console.print(
         Text(
-            "Type a message and press enter. Commands: /fork <new-id> [name], "
-            "/stats, /warnings, /goal <objective>, /exit",
+            "Type a message and press enter. Commands: /goal, /fork, /stats, /warnings, /help, /exit (type '/' for menu)",
             style="dim",
         )
     )
+    prompt_session = create_interactive_prompt_session()
     while True:
         try:
-            user_input = console.input("[bold cyan]you ›[/bold cyan] ").strip()
+            user_input = read_user_input(prompt_session, console)
         except (EOFError, KeyboardInterrupt):
             console.print()
             return
@@ -1040,6 +1052,12 @@ def _run_repl(session: ChatSession, console: Console) -> None:
             continue
         if user_input in {"/exit", "/quit"}:
             return
+        if user_input in {"/help", "/?"}:
+            print_command_help(console)
+            continue
+        if user_input == "/clear":
+            console.clear()
+            continue
         if user_input.startswith("/fork"):
             parts = user_input.split()
             if len(parts) < 2:
