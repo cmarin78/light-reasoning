@@ -162,6 +162,18 @@ def wire_profile(hermes_home: Path, profile: str, gateway: str, dry_run: bool) -
     )
     config["model"] = model_block
 
+    auxiliary_block = config.get("auxiliary")
+    auxiliary_block = dict(auxiliary_block) if isinstance(auxiliary_block, dict) else {}
+    goal_judge = auxiliary_block.get("goal_judge")
+    goal_judge = dict(goal_judge) if isinstance(goal_judge, dict) else {}
+    goal_judge.setdefault("timeout", 180)
+    auxiliary_block["goal_judge"] = goal_judge
+    title_gen = auxiliary_block.get("title_generation")
+    title_gen = dict(title_gen) if isinstance(title_gen, dict) else {}
+    title_gen.setdefault("timeout", 90)
+    auxiliary_block["title_generation"] = title_gen
+    config["auxiliary"] = auxiliary_block
+
     providers = config.get("custom_providers")
     providers = [p for p in providers if isinstance(p, dict)] if isinstance(providers, list) else []
     entry = _provider_entry(gateway)
