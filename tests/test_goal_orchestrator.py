@@ -15,6 +15,7 @@ from reasoning.goal_orchestrator import (
     GoalExecutionResult,
     GoalOrchestrator,
     GoalPlan,
+    GoalProgressSnapshot,
     GoalTask,
     GoalVerificationReport,
 )
@@ -233,3 +234,44 @@ def test_cli_goal_command_runner(tmp_path: Path) -> None:
         assert result.exit_code == 0
         assert "SYNAP AUTONOMOUS GOAL ORCHESTRATOR" in result.output
         assert "GOAL ACCOMPLISHED" in result.output
+
+
+def test_execute_plan_emits_snapshots_and_telemetry(tmp_path: Path) -> None:
+    """Orchestrator must emit progress snapshots with worker slot states and token telemetry."""
+    orchestrator = GoalOrchestrator(max_workers=2)
+    target_dir = str(tmp_path / "test_telemetry")
+    task1 = GoalTask("t1", "Capítulo 1", "capitulo_01.md", "prompt", f"{target_dir}/capitulo_01.md", min_words=10)
+    task2 = GoalTask("t2", "Capítulo 2", "capitulo_02.md", "prompt", f"{target_dir}/capitulo_02.md", min_words=10)
+    plan = GoalPlan(
+        objective="test",
+        topic="Test Topic",
+        target_dir=target_dir,
+        tasks=[task1, task2],
+        min_total_files=2,
+        min_total_words=20,
+        estimated_pages=1,
+    )
+
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = json.dumps({
+        "choices": [{"message": {"content": "Contenido generado con formulas y teoremas completos"}}],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 150, "total_tokens": 200},
+    }).encode("utf-8")
+    mock_resp.__enter__.return_value = mock_resp
+
+    snapshots: list[GoalProgressSnapshot] = []
+
+    def on_snapshot(snap: Any, *args: Any) -> None:
+        if isinstance(snap, GoalProgressSnapshot):
+            snapshots.append(snap)
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        res = orchestrator.execute(plan, progress_callback=on_snapshot)
+
+    assert res.success
+    assert res.total_tokens == 400
+    assert res.total_completion_tokens == 300
+    assert len(snapshots) > 0
+    last_snap = snapshots[-1]
+    assert last_snap.completed_tasks == 2
+    assert len(last_snap.worker_slots) >= 3

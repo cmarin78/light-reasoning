@@ -14,7 +14,9 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import re
+import threading
 import time
 from typing import Any, Callable, Final
 import urllib.error
@@ -26,6 +28,18 @@ DEFAULT_MASTER_URL: Final[str] = "http://127.0.0.1:8081"
 DEFAULT_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
 DEFAULT_GATEWAY_URL: Final[str] = "http://127.0.0.1:8000"
 WORDS_PER_PAGE: Final[int] = 250
+
+
+@dataclass
+class WorkerSlotState:
+    """Real-time telemetry and state of a worker in the execution pool."""
+
+    slot_id: int
+    name: str  # e.g. 'CPU Slot 1 (:8082)' or 'GPU Master (:8081)'
+    state: str = "idle"  # idle, working, completed, error, standby, supervising
+    current_task: str = "[Waiting]"
+    tokens_processed: int = 0
+    speed_tok_s: float = 0.0
 
 
 @dataclass
@@ -43,6 +57,12 @@ class GoalTask:
     bytes_written: int = 0
     error: str | None = None
     latency_ms: float = 0.0
+    assigned_worker: str = ""
+    activity: str = "pending"
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    tokens_per_sec: float = 0.0
 
 
 @dataclass
@@ -57,6 +77,20 @@ class GoalPlan:
     min_total_words: int
     estimated_pages: int
     created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class GoalProgressSnapshot:
+    """Snapshot of overall goal execution and pool telemetry for live UI monitoring."""
+
+    plan: GoalPlan
+    completed_tasks: int
+    total_tasks: int
+    total_words_written: int
+    total_tokens_consumed: int
+    current_speed_tok_s: float
+    worker_slots: list[WorkerSlotState]
+    latest_event: str
 
 
 @dataclass
@@ -84,6 +118,10 @@ class GoalExecutionResult:
     elapsed_sec: float
     tasks_completed: int
     tasks_failed: int
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    total_tokens: int = 0
+    avg_speed_tok_s: float = 0.0
 
 
 class GoalOrchestrator:
@@ -217,6 +255,13 @@ class GoalOrchestrator:
                     if choices:
                         msg = choices[0].get("message") or {}
                         content = str(msg.get("content") or "").strip()
+                        usage = resp_data.get("usage") or {}
+                        task.prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                        task.completion_tokens = int(usage.get("completion_tokens") or 0)
+                        task.total_tokens = int(
+                            usage.get("total_tokens")
+                            or (task.prompt_tokens + task.completion_tokens)
+                        )
                         if content:
                             break
             except Exception as exc:  # noqa: BLE001
@@ -228,6 +273,15 @@ class GoalOrchestrator:
             task.error = f"Inference failed on all endpoints. Last error: {last_error}"
             task.latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
             return False
+
+        if task.completion_tokens == 0 and content:
+            task.completion_tokens = max(1, int(len(content.split()) * 1.33))
+            task.total_tokens = task.prompt_tokens + task.completion_tokens
+
+        latency_sec = time.perf_counter() - start_time
+        task.latency_ms = round(latency_sec * 1000.0, 2)
+        if latency_sec > 0 and task.completion_tokens > 0:
+            task.tokens_per_sec = round(task.completion_tokens / latency_sec, 1)
 
         # Write directly to disk (never pre-touch empty files)
         try:
@@ -243,30 +297,102 @@ class GoalOrchestrator:
             task.words_written = words
             task.bytes_written = bytes_len
             task.error = None
-            task.latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
             return True
         except Exception as exc:  # noqa: BLE001
             task.status = "failed"
             task.error = f"File write error: {exc}"
-            task.latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
             return False
 
     def execute(
         self,
         plan: GoalPlan,
-        progress_callback: Callable[[GoalTask, GoalPlan], None] | None = None,
+        progress_callback: Callable[..., None] | None = None,
     ) -> GoalExecutionResult:
         """Execute the plan using the worker pool and verify deterministic evidence."""
         start_time = time.perf_counter()
-
-        # Ensure directory exists before parallel execution
         Path(plan.target_dir).mkdir(parents=True, exist_ok=True)
+
+        lock = threading.Lock()
+        slot_queue: queue.Queue[int] = queue.Queue()
+        for i in range(1, self.max_workers + 1):
+            slot_queue.put(i)
+
+        slots_state: dict[int, WorkerSlotState] = {
+            i: WorkerSlotState(
+                slot_id=i,
+                name=f"CPU Slot {i} (:8082)",
+                state="idle",
+                current_task="[Waiting]",
+            )
+            for i in range(1, self.max_workers + 1)
+        }
+        master_slot = WorkerSlotState(
+            slot_id=0,
+            name="GPU Master (:8081)",
+            state="standby",
+            current_task="[Supervising & Invariants]",
+        )
+
+        def emit_snapshot(event: str) -> None:
+            if not progress_callback:
+                return
+            completed = sum(1 for t in plan.tasks if t.status == "completed")
+            completed_tasks_list = [t for t in plan.tasks if t.status == "completed"]
+            avg_speed = (
+                round(
+                    sum(t.tokens_per_sec for t in completed_tasks_list)
+                    / len(completed_tasks_list),
+                    1,
+                )
+                if completed_tasks_list
+                else 0.0
+            )
+            snapshot = GoalProgressSnapshot(
+                plan=plan,
+                completed_tasks=completed,
+                total_tasks=len(plan.tasks),
+                total_words_written=sum(t.words_written for t in plan.tasks),
+                total_tokens_consumed=sum(t.total_tokens for t in plan.tasks),
+                current_speed_tok_s=avg_speed,
+                worker_slots=[master_slot]
+                + [slots_state[i] for i in range(1, self.max_workers + 1)],
+                latest_event=event,
+            )
+            try:
+                progress_callback(snapshot)
+            except TypeError:
+                pass
+
+        def run_worker_task(task: GoalTask) -> bool:
+            slot_id = slot_queue.get()
+            try:
+                task.assigned_worker = f"CPU Slot {slot_id} (:8082)"
+                task.activity = "Generating markdown content"
+                with lock:
+                    slots_state[slot_id].state = "working"
+                    slots_state[slot_id].current_task = f"{task.title[:32]}..."
+                    emit_snapshot(f"Delegated {task.filename} to Slot {slot_id}")
+
+                res = self.execute_task(task, plan)
+
+                with lock:
+                    slots_state[slot_id].tokens_processed += task.total_tokens
+                    slots_state[slot_id].speed_tok_s = task.tokens_per_sec
+                    slots_state[slot_id].state = "completed" if res else "error"
+                    slots_state[slot_id].current_task = (
+                        f"{task.filename} ({task.words_written}w)"
+                    )
+                    emit_snapshot(f"Slot {slot_id} finished {task.filename}")
+                return res
+            finally:
+                slot_queue.put(slot_id)
+
+        emit_snapshot("Initialized worker pool (4 CPU slots, 0 MB VRAM)")
 
         # Dispatch tasks across CPU Worker Pool (4 slots)
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             future_to_task = {
-                executor.submit(self.execute_task, task, plan): task
-                for task in plan.tasks
+                executor.submit(run_worker_task, task): task for task in plan.tasks
             }
             for future in concurrent.futures.as_completed(future_to_task):
                 task = future_to_task[future]
@@ -276,23 +402,46 @@ class GoalOrchestrator:
                     task.status = "failed"
                     task.error = str(exc)
                 if progress_callback:
-                    progress_callback(task, plan)
+                    try:
+                        progress_callback(task, plan)
+                    except TypeError:
+                        pass
 
         # Deterministic Verification Gate
         verification = self.verify(plan)
 
         # Retry once for any failed or empty files if needed
-        failed_tasks = [t for t in plan.tasks if t.status == "failed" or t.words_written == 0]
+        failed_tasks = [
+            t for t in plan.tasks if t.status == "failed" or t.words_written == 0
+        ]
         if failed_tasks:
+            emit_snapshot(f"Retrying {len(failed_tasks)} incomplete tasks via GPU Master")
             for task in failed_tasks:
+                master_slot.state = "working"
+                master_slot.current_task = f"Retrying {task.filename}"
+                emit_snapshot(f"GPU Master retrying {task.filename}")
                 self.execute_task(task, plan, endpoint_url=self.master_url)
-                if progress_callback:
-                    progress_callback(task, plan)
+                master_slot.state = "standby"
+                master_slot.current_task = "[Supervising & Invariants]"
+                emit_snapshot(f"Master finished retry for {task.filename}")
             verification = self.verify(plan)
 
         elapsed = time.perf_counter() - start_time
         completed_count = sum(1 for t in plan.tasks if t.status == "completed")
         failed_count = sum(1 for t in plan.tasks if t.status == "failed")
+        total_p_tokens = sum(t.prompt_tokens for t in plan.tasks)
+        total_c_tokens = sum(t.completion_tokens for t in plan.tasks)
+        total_tok = sum(t.total_tokens for t in plan.tasks)
+        completed_tasks_list = [t for t in plan.tasks if t.status == "completed"]
+        avg_speed = (
+            round(
+                sum(t.tokens_per_sec for t in completed_tasks_list)
+                / len(completed_tasks_list),
+                1,
+            )
+            if completed_tasks_list
+            else 0.0
+        )
 
         return GoalExecutionResult(
             plan=plan,
@@ -301,6 +450,10 @@ class GoalOrchestrator:
             elapsed_sec=elapsed,
             tasks_completed=completed_count,
             tasks_failed=failed_count,
+            total_prompt_tokens=total_p_tokens,
+            total_completion_tokens=total_c_tokens,
+            total_tokens=total_tok,
+            avg_speed_tok_s=avg_speed,
         )
 
     def verify(self, plan: GoalPlan) -> GoalVerificationReport:

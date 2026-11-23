@@ -11,8 +11,10 @@ from reasoning.goal_orchestrator import (
     GoalExecutionResult,
     GoalOrchestrator,
     GoalPlan,
+    GoalProgressSnapshot,
     GoalTask,
     GoalVerificationReport,
+    WorkerSlotState,
 )
 from reasoning.rules import (
     Fact,
@@ -35,6 +37,8 @@ __all__ = [
     "GoalOrchestrator",
     "GoalPlan",
     "GoalTask",
+    "GoalProgressSnapshot",
     "GoalVerificationReport",
     "GoalExecutionResult",
+    "WorkerSlotState",
 ]
