@@ -435,3 +435,47 @@ Respuesta entregada por el modelo tras el grounding:
 | `src/mcp/guardrails.py` | Reglas `fictitious_symbols` / `verify_stdlib_symbols` y detección del uso de APIs ficticias con escape para la refutación |
 | `src/gateway/server.py` | Escaneo de la pregunta, inyección de la directiva en el bucle ReAct y fusión de las reglas de no-fabricación |
 | `tests/test_epistemic_grounding.py` | **Nuevo**: 16 tests (introspección, directiva, refutación, no-fabricación, presupuestos de latencia, gateway) |
+
+---
+
+## 9. Fase 4 — Adaptador de integración Hermes ↔ Synap
+
+### 9.1 Aislamiento dinámico de universos
+
+`derive_universe()` (`src/gateway/server.py:490`) resuelve el universo de cada
+turno a partir del identificador del cliente externo:
+
+| Identificador recibido | Universo resuelto |
+| :--- | :--- |
+| `X-Synap-Universe: hermes-chat-9f2c1d` (cabecera de afinidad de Hermes) | `univ-hermes-hermes-chat-9f2c1d` |
+| `user: "hermes:chat:123"` (campo OpenAI estándar) | `univ-hermes-hermes-chat-123` |
+| `univ-default` (universo explícito) | `univ-default` (verbatim) |
+| Sin identificador | `univ-default` |
+
+El identificador se sanean (solo `[a-z0-9-]`), se acota a 48 caracteres y, si
+es largo, se resume con un hash Blake2b de 6 bytes: la resolución es estable,
+determinista y válida como identificador de KùzuDB. Cada hilo de Hermes
+obtiene así su propio subgrafo y su propio WAL, sin contaminar
+`univ-default`.
+
+### 9.2 Configuración del proveedor en Hermes
+
+`scripts/setup_hermes_synap_provider.py` es **idempotente**: valida que el
+gateway sirva `synap-reasoning-engine`, registra el modelo en
+`~/.hermes/models.json` y cablea el perfil `synap` con la entrada de proveedor
+personalizado que declara `session_affinity_header: X-Synap-Universe` (el
+mecanismo de Hermes que envía la clave de afinidad de la conversación). Cada
+escritura va precedida de una copia de seguridad (`*.bak-setup`) y una segunda
+ejecución no modifica nada.
+
+### 9.3 Verificación E2E (`scripts/test_hermes_synap_integration.py`)
+
+| Comprobación | Resultado |
+| :--- | --- |
+| Turno en streaming con cabecera de sesión | **TTFT 16,06 ms** (presupuesto 350 ms) |
+| Bloques internos filtrados al cliente | ninguno (`<think>`, `<tool_call>`, `[GROUNDING…]`, `[DIRECTIVA…]`) |
+| Premisa falsa (`asyncio.parallel_sync_all`) | **refutada**, sin uso de la API ficticia |
+| Aislamiento de dos sesiones | dos universos distintos, `univ-default` no contaminado |
+| Nodos en KùzuDB | el universo derivado registra **11 eventos episódicos** tras la consolidación del buffer Zone 3 |
+
+Artefacto: `data/audit/hermes_synap_integration.json`.

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import builtins
+import hashlib
 import json
 import logging
 import os
@@ -74,6 +75,15 @@ TURN_DEADLINE_NOTICE: Final[str] = (
     "\n\n_[Turno detenido: se alcanzó el límite de tiempo de "
     f"{MAX_REACT_TURN_SECONDS:.0f} s._]\n\n"
 )
+
+#: Universe used when a request carries no client identifier.
+DEFAULT_UNIVERSE: Final[str] = "univ-default"
+
+#: Prefix of the universes derived for external OpenAI-compatible clients.
+EXTERNAL_UNIVERSE_PREFIX: Final[str] = "univ-hermes-"
+
+#: Maximum length of the slug derived from an external client identifier.
+MAX_UNIVERSE_SLUG_CHARS: Final[int] = 48
 
 #: Deterministic validator of the declared output rules (CPU only, no tokens).
 _OUTPUT_VALIDATOR: Final[OutputConstraintValidator] = OutputConstraintValidator()
@@ -475,6 +485,33 @@ def _is_premature_conversational_stall(text: str) -> bool:
         return False
     tail = clean[-350:] if len(clean) > 350 else clean
     return bool(_STALL_PATTERNS.search(tail))
+
+
+def derive_universe(identifier: str | None) -> str:
+    """Derive the universe of a turn from an external client identifier.
+
+    External OpenAI-compatible clients (Hermes, or any other) identify their
+    conversation with a session key: the ``X-Synap-Universe`` header (the
+    session-affinity header Hermes sends) or the ``user`` field of the request.
+    Each key gets its own sanitized, isolated universe so its subgraph in
+    KùzuDB and its WAL in DuckDB never contaminate another conversation.
+
+    An identifier that already names a universe (``univ-...``) is honoured
+    verbatim; anything else is slugified and prefixed.
+    """
+    raw = (identifier or "").strip()
+    if not raw:
+        return DEFAULT_UNIVERSE
+    if raw.startswith("univ-"):
+        return raw
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", raw).strip("-").lower()
+    slug = "-".join(part for part in slug.split("-") if part)
+    if not slug:
+        slug = "session"
+    if len(slug) > MAX_UNIVERSE_SLUG_CHARS:
+        digest = hashlib.blake2b(raw.encode("utf-8"), digest_size=6).hexdigest()
+        slug = f"{slug[: MAX_UNIVERSE_SLUG_CHARS - 13]}-{digest}"
+    return f"{EXTERNAL_UNIVERSE_PREFIX}{slug}"
 
 
 def _reset_frame(completion_id: str, created_time: int, model_name: str) -> str:
@@ -1181,7 +1218,9 @@ def create_app(
         """Execute a registered tool and record cognitive outcome in KùzuDB."""
         from mcp import default_registry
 
-        target_universe = request.universe_id or x_universe_id or "univ-default"
+        target_universe = derive_universe(
+            request.universe_id or x_universe_id or DEFAULT_UNIVERSE
+        )
         session = session_manager.session()
         # The tools are synchronous and CPU-bound, so they run on a worker
         # thread: the event loop must stay free for every other request.
@@ -1255,11 +1294,11 @@ def create_app(
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages list cannot be empty")
 
-        # Resolve the target universe.
-        target_universe = (
-            x_synap_universe
-            or (request.user if request.user and request.user.startswith("univ-") else None)
-            or "univ-default"
+        # Resolve the target universe. An external client that identifies its
+        # conversation (session-affinity header or ``user`` field) gets its own
+        # isolated universe; a bare identifier is sanitised into a slug.
+        target_universe = derive_universe(
+            x_synap_universe or request.user or DEFAULT_UNIVERSE
         )
         session = session_manager.get_or_create(target_universe)
 

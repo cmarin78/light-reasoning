@@ -183,6 +183,40 @@ def test_tool_execution_endpoint_does_not_block_the_event_loop() -> None:
     )
 
 
+def test_derive_universe_isolates_external_clients() -> None:
+    """An external session key must map to its own sanitized universe."""
+    from gateway.server import derive_universe
+
+    assert derive_universe("hermes:chat:123") == "univ-hermes-hermes-chat-123"
+    assert derive_universe("hermes-chat-9f2c1d") == "univ-hermes-hermes-chat-9f2c1d"
+    assert derive_universe("session A/B") == "univ-hermes-session-a-b"
+    # Two different keys never share a universe.
+    assert derive_universe("hermes:chat:1") != derive_universe("hermes:chat:2")
+
+
+def test_derive_universe_honours_explicit_universes() -> None:
+    """An identifier that already names a universe is honoured verbatim."""
+    from gateway.server import derive_universe
+
+    assert derive_universe("univ-default") == "univ-default"
+    assert derive_universe("univ-hermes-explicit") == "univ-hermes-explicit"
+    assert derive_universe(None) == "univ-default"
+    assert derive_universe("") == "univ-default"
+    assert derive_universe("   ") == "univ-default"
+
+
+def test_derive_universe_bounds_the_slug_length() -> None:
+    """A very long session key is hashed into a bounded, stable slug."""
+    from gateway.server import derive_universe
+
+    long_key = "x" * 500
+    first = derive_universe(long_key)
+    second = derive_universe(long_key)
+    assert first == second
+    assert first.startswith("univ-hermes-")
+    assert len(first) <= 64
+
+
 def test_index_serves_the_spa() -> None:
     """GET / must return the single page application."""
     status, headers, body = _request("GET", "/")
