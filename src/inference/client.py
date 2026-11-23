@@ -92,7 +92,7 @@ class LlamaServerTransport:
         base_url: str = "http://127.0.0.1:8080",
         *,
         endpoint: str = "/v1/completions",
-        timeout_sec: float = 120.0,
+        timeout_sec: float = 300.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.endpoint = endpoint
@@ -235,6 +235,59 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
         )
     if not lines:
         return prompt
+
+    tool_names = set()
+    for tool in tools:
+        fn = tool.get("function") if isinstance(tool, Mapping) else None
+        if isinstance(fn, Mapping) and fn.get("name"):
+            tool_names.add(str(fn["name"]).strip())
+
+    write_tool = next(
+        (n for n in ("write_file", "workspace_write", "file_write") if n in tool_names),
+        None,
+    )
+    exec_tool = next(
+        (n for n in ("terminal", "workspace_exec", "bash", "execute_code") if n in tool_names),
+        None,
+    )
+    search_tool = next(
+        (n for n in ("web_search", "search", "google_search") if n in tool_names),
+        None,
+    )
+
+    guidelines: list[str] = []
+    if search_tool:
+        guidelines.append(
+            f"MANDATORY GROUNDING RULE: Whenever the user asks about a software project, open-source alternative, "
+            f"documentation, repository, or installation/deployment steps (including follow-up questions like "
+            f"'y acerca de X?', 'que alternativas hay?', or 'como puedo hacer una prueba de concepto de X?') "
+            f"and its verified URLs or commands are NOT already present in an [OBSERVATION] in this conversation, "
+            f"you MUST call `{search_tool}` FIRST before answering. NEVER guess URLs, GitHub orgs/repos, Docker images, "
+            f"or CLI commands from memory, and NEVER list plain-text bullet items under 'enlaces' without a verified URL."
+        )
+
+    action_rules: list[str] = []
+    if write_tool:
+        action_rules.append(
+            f"1. You MUST invoke `{write_tool}` to write the files to disk. NEVER print code in text and pretend you saved it."
+        )
+    if exec_tool:
+        action_rules.append(
+            f"2. You MUST invoke `{exec_tool}` (or sandbox) to execute and verify the code/tests. NEVER claim you tested in sandbox without a real tool [OBSERVATION]."
+        )
+    if action_rules:
+        guidelines.append(
+            "WORKSPACE ACTION RULE: Whenever the user asks to create, modify, write, test, or execute code or "
+            "files in a local directory or workspace (e.g. 'escribi aca', 'guarda en el directorio', 'testea tu codigo'):\n"
+            + "\n".join(action_rules)
+        )
+
+    guidelines.append(
+        "For general knowledge, mathematics, physical laws, or encyclopedic definitions "
+        "(such as algebra, Maxwell equations, gradient vector, biological terms), answer directly "
+        "from internal knowledge without calling tools, unless the user explicitly requests live data, URLs, or web searching."
+    )
+
     block = (
         "\n[AVAILABLE TOOLS]\n"
         + "\n".join(lines)
@@ -243,20 +296,8 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
         "CRITICAL: Always wrap tool calls inside <tool_call>...</tool_call> tags. "
         "Do NOT emit raw tool names like web_search{...}. "
         "Do not describe or talk about calling the tool. Directly emit the <tool_call> block.\n"
-        "MANDATORY GROUNDING RULE: Whenever the user asks about a software project, open-source alternative, "
-        "documentation, repository, or installation/deployment steps (including follow-up questions like "
-        "'y acerca de X?', 'que alternativas hay?', or 'como puedo hacer una prueba de concepto de X?') "
-        "and its verified URLs or commands are NOT already present in an [OBSERVATION] in this conversation, "
-        "you MUST call `web_search` FIRST before answering. NEVER guess URLs, GitHub orgs/repos, Docker images, "
-        "or CLI commands from memory, and NEVER list plain-text bullet items under 'enlaces' without a verified URL.\n"
-        "WORKSPACE ACTION RULE: Whenever the user asks to create, modify, write, test, or execute code or "
-        "files in a local directory or workspace (e.g. 'escribi aca', 'guarda en el directorio', 'testea tu codigo'): "
-        "1. You MUST invoke `workspace_write` to write the files to disk. NEVER print code in text and pretend you saved it. "
-        "2. You MUST invoke `workspace_exec` (or `docker_sandbox`) to execute and verify the code/tests. "
-        "NEVER claim you tested in sandbox without a real tool [OBSERVATION].\n"
-        "For general knowledge, mathematics, physical laws, or encyclopedic definitions "
-        "(such as algebra, Maxwell equations, gradient vector, biological terms), answer directly "
-        "from internal knowledge without calling tools, unless the user explicitly requests live data, URLs, or web searching.\n"
+        + "\n".join(guidelines)
+        + "\n"
     )
     system_marker = "<|im_start|>system\n"
     if system_marker in prompt:
@@ -274,12 +315,23 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
                 "unverified package/CLI registries.]"
             )
         else:
+            recency_parts: list[str] = []
+            if write_tool or exec_tool:
+                target_name = write_tool or exec_tool
+                recency_parts.append(
+                    f"If this turn asks to write, save, or test code in a workspace, you MUST emit `<tool_call>{{\"name\": \"{target_name}\", ...}}</tool_call>` FIRST."
+                )
+            if search_tool:
+                recency_parts.append(
+                    f"If it asks for online software/docs/links, emit `<tool_call>{{\"name\": \"{search_tool}\", ...}}</tool_call>`."
+                )
+            recency_parts.append(
+                "For general science, mathematics, or conceptual definitions, answer directly without tools."
+            )
             recency_reminder = (
                 "\n\n[TOOL GROUNDING REMINDER: Active tools are available. "
-                "If this turn asks to write, save, or test code in a workspace, you MUST emit "
-                '`<tool_call>{"name": "workspace_write", ...}</tool_call>` or `workspace_exec` FIRST. '
-                "If it asks for online software/docs/links, emit `<tool_call>{\"name\": \"web_search\", ...}</tool_call>`. "
-                "For general science, mathematics, or conceptual definitions, answer directly without tools.]"
+                + " ".join(recency_parts)
+                + "]"
             )
         idx = injected.rfind(assistant_tail)
         injected = injected[:idx] + recency_reminder + injected[idx:]
@@ -468,7 +520,7 @@ class InferenceClient:
         self,
         base_url: str = "http://127.0.0.1:8081",
         *,
-        timeout_sec: float = 120.0,
+        timeout_sec: float = 300.0,
         model: str | None = None,
         transport: CompletionTransport | None = None,
         token_counter: TokenCounter | None = None,

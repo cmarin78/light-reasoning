@@ -170,6 +170,7 @@ def wire_profile(hermes_home: Path, profile: str, gateway: str, dry_run: bool) -
     auxiliary_block["goal_judge"] = goal_judge
     title_gen = auxiliary_block.get("title_generation")
     title_gen = dict(title_gen) if isinstance(title_gen, dict) else {}
+    title_gen.setdefault("model_upgrade_enabled", False)
     title_gen.setdefault("timeout", 90)
     auxiliary_block["title_generation"] = title_gen
     config["auxiliary"] = auxiliary_block

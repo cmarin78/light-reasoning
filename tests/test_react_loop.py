@@ -887,6 +887,24 @@ def test_inject_tool_catalog_recency_reminder() -> None:
     )
 
 
+def test_inject_tool_catalog_adapts_to_external_tools() -> None:
+    """_inject_tool_catalog must adapt rules to active tools and not hallucinate workspace_write."""
+    from inference.client import _inject_tool_catalog, format_chatml_prompt
+
+    hermes_tools = [
+        {"function": {"name": "write_file", "description": "Write contents to a file"}},
+        {"function": {"name": "terminal", "description": "Execute a terminal command"}},
+    ]
+    raw = (
+        "#<<<ZONE1_IMMUTABLE_PREFIX>>>\nsys\n#<<<END_ZONE1>>>\n"
+        "#<<<ZONE4_USER_PROMPT>>>\nescribe capitulo1.md\n#<<<END_ZONE4>>>"
+    )
+    injected = _inject_tool_catalog(format_chatml_prompt(raw), hermes_tools)
+    check("write_file" in injected, "must advertise write_file for external clients")
+    check("workspace_write" not in injected, "must NOT force workspace_write when absent from tools")
+    check("terminal" in injected, "must advertise terminal for external clients")
+
+
 def test_parses_corrupted_tool_prefixes() -> None:
     """Qwen/Llama tokenization artifacts like ICFc{ or IxCFc{ must be parsed and stripped."""
     s1 = 'ICFc{"name": "web_search", "arguments": {"query": "redes neuronales convolucionales"}}</tool_call>'
