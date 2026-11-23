@@ -64,11 +64,16 @@ flowchart TD
 
 ### 2.1 Modality Routing Matrix
 
+The traversal skips build/packaging directories, transient audit clones (`data/audit_targets`,
+`lazydocker_repo`), any nested git checkout and the runtime artifact subtrees
+(`data/threads`, `data/uploads`, `data/benchmarks`, `data/audit`, `data/workspaces`),
+so the indexed corpus never contains the workspace's own state.
+
 | File Category | Extensions | Ingestion Strategy | Primary Engine | What Enters the Graph / Index |
 | :--- | :--- | :--- | :--- | :--- |
 | **Source Code** | `.py`, `.js`, `.ts`, `.go`, `.rs`, `.c`, `.java`, `.sh` | AST / Tree-sitter skeletonization | **KùzuDB** + **USearch** | File path, classes, function signatures, docstrings, `IMPORTS` and `CALLS` edges, byte offsets. |
 | **Tabular & Structured** | `.csv`, `.tsv`, `.parquet`, `.json`, `.jsonl`, `.xml`, `.yaml` | Zero-copy schema & statistical profiling | **DuckDB** + **KùzuDB** | Column names, data types, row counts, null ratios, min/max/quantiles, and 3 sample rows. |
-| **Documents & Text** | `.txt`, `.md`, `.rst`, `.adoc`, `.log`, `.cfg`, `.ini` | Heading-aware sliding window chunking (512 tokens, 64 overlap) | **USearch** + **KùzuDB** | Document outline, section headers, 384-d vector embeddings, and `(file_path, start_byte, end_byte)` pointers. |
+| **Documents & Text** | `.txt`, `.md`, `.rst`, `.adoc`, `.log`, `.cfg`, `.ini` | Heading-aware sliding window chunking (1,400 characters per chunk, 4-line overlap) | **USearch** + **KùzuDB** | Document outline, section headers, 384-d vector embeddings, and `(file_path, start_line, end_line)` pointers. |
 | **PDF Documentation** | `.pdf` | `pypdf` page-text extraction, page-bounded semantic chunks | **USearch** + **KùzuDB** | Page-level chunks with `(file_path, page_number)` pointers; degrades to a clear `pdf_error` when `pypdf` is absent. |
 
 ---
@@ -136,14 +141,16 @@ Why LLMs choke on data files: A single 200 MB `.csv` or `.json` file contains ~5
 Why LLMs choke on text folders: Hundreds of `.txt` notes or multi-megabyte `.log` files bury relevant paragraphs under megabytes of noise.
 
 **Synap Solution — Offset-Indexed Semantic Windows:**
-1. **At Indexing Time:** Files are segmented along structural boundaries (Markdown headings, blank lines, or timestamped log blocks) into 512-token chunks. Each chunk is embedded on CPU into USearch HNSW with metadata `(file_id, byte_offset, byte_length, line_start, line_end)`.
-2. **At Query Time:** The query is embedded, top-30 HNSW candidates are retrieved in $< 5$ ms, the **CPU Cross-Encoder Reranker** scores and filters them down to the top-5 chunks, and Synap performs a `seek(byte_offset)` + `read(byte_length)` to return only the exact paragraphs with file and line citations.
+1. **At Indexing Time:** Files are segmented along structural boundaries (Markdown headings, blank lines, or timestamped log blocks) into chunks of at most **1,400 characters** with a **4-line overlap**. Each chunk carries `(file_id, start_line, end_line)` and is embedded on CPU into USearch HNSW.
+2. **At Query Time (bounded, two-stage):** the CPU Cross-Encoder costs $\approx 11$ ms per candidate, so an unbounded pool froze the gateway for minutes. Synap therefore scores the whole pool with a cheap BM25-lite rare-term pre-filter, keeps at most **256** candidates, shortlists the best **64** with the hybrid lexical model, and reranks only those with the **CPU Cross-Encoder Reranker**. The response reports `candidates_scored`, `candidates_reranked` and `candidates_truncated` so the model knows the search was bounded.
 
 ---
 
 ## 5. The 3-Tier Progressive Zoom Protocol (MCP Toolset)
 
-Instead of iterating `ls` and `cat` blindly, the ReAct loop is equipped with four specialized, token-bounded MCP tools:
+Instead of iterating `ls` and `cat` blindly, the ReAct loop is equipped with the four
+specialized, token-bounded progressive-zoom tools below (15 MCP tools are
+registered in total, including the repository-ingestion and utility tools):
 
 | Tier | MCP Tool | Purpose | Max Output Budget |
 | :--- | :--- | :--- | :--- |
@@ -154,9 +161,9 @@ Instead of iterating `ls` and `cat` blindly, the ReAct loop is equipped with fou
 
 ### Token Budget Guarantee
 
-In a 5-iteration ReAct loop, even if the model invokes `workspace_map` $\rightarrow$ `workspace_query` $\rightarrow$ `workspace_inspect`, the total injected observation payload is strictly bounded:
+In a 10-iteration ReAct loop, even if the model invokes `workspace_map` $\rightarrow$ `workspace_query` $\rightarrow$ `workspace_inspect`, the total injected observation payload is strictly bounded:
 
-$$T_{\text{total}} \le 800 + 1200 + 1000 = 3,000 \text{ tokens} \ll B_{\text{zone3}} \text{ (31,520 tokens)}$$
+$$T_{\text{total}} \le 800 + 1200 + 1000 = 3,000 \text{ tokens} \ll B_{\text{zone3}} \text{ (17,664 tokens)}$$
 
 This guarantees **zero context saturation** whether the project contains 10 files or 50,000 files.
 
@@ -170,7 +177,7 @@ This guarantees **zero context saturation** whether the project contains 10 file
 | **Cold Indexing Throughput** | **$\ge 500$ files / sec** | 16 CPU Threads | Benchmark over mixed `.py`/`.txt`/`.json`/`.csv` tree |
 | **Warm Delta Sync (10k files)** | **$< 100$ ms** | Blake2b + `stat()` cache | Incremental re-index test with 1 modified file |
 | **DuckDB Tabular Query (1M rows)** | **$< 80$ ms** | DuckDB vectorized engine | Analytical `GROUP BY` query over 1M-row CSV/JSON |
-| **Hybrid Chunk Retrieval + Rerank** | **$< 35$ ms** | USearch HNSW + CPU Reranker | Top-5 retrieval over 100k indexed text/code chunks |
+| **Hybrid Chunk Retrieval + Rerank** | **$< 1$ s per query** | BM25-lite pre-filter (≤256 candidates) + CPU Cross-Encoder (≤64 candidates) | Top-5 retrieval over a 2,237-chunk workspace; measured 776 ms end to end |
 | **Max Observation Footprint** | **$\le 1,200$ tokens / call** | MCP Tool Formatter | Hard token ceiling enforcement per tool response |
 
 ---
