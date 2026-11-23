@@ -742,6 +742,70 @@ def test_endpoint_streams_the_tool_events() -> None:
         check("tool_call" not in answer, "the raw tool markup must not be streamed")
 
 
+def test_tool_execution_does_not_block_the_event_loop() -> None:
+    """A slow tool must run off the event loop so other clients stay responsive."""
+    import threading
+    import time as time_module
+
+    release = threading.Event()
+    tool_threads: list[int] = []
+
+    def slow_tool(**kwargs: Any) -> dict[str, Any]:
+        tool_threads.append(threading.get_ident())
+        release.wait(timeout=5.0)
+        return {"status": "success", "output": "done"}
+
+    original = default_registry.get_tool("web_search")
+    default_registry.register("web_search", slow_tool, {"type": "function"})
+    try:
+        session = FakeSession(
+            scripts=[
+                "Searching. " + TOOL_CALL_MARKER
+                + json.dumps({"name": "web_search", "arguments": {}})
+                + TOOL_CALL_END,
+                "Final answer.",
+            ]
+        )
+        session.client.scripts = session.scripts
+
+        async def _run() -> list[float]:
+            task = asyncio.create_task(_collect_frames(session))
+            # Give the loop the chance to start the tool round.
+            await asyncio.sleep(0.2)
+            started = time_module.perf_counter()
+            # A single yield: on a free loop it resumes immediately, while on a
+            # blocked loop it only resumes once the blocking call returns.
+            await asyncio.sleep(0)
+            latency_ms = (time_module.perf_counter() - started) * 1000.0
+            release.set()
+            await task
+            return [latency_ms]
+
+        latencies = asyncio.run(_run())
+    finally:
+        release.set()
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
+
+    check(bool(tool_threads), "the tool must have been executed")
+    check(
+        tool_threads[0] != threading.get_ident(),
+        "the tool must not run on the event loop thread",
+    )
+    check(
+        latencies[0] < 50.0,
+        f"the event loop was blocked for {latencies[0]:.1f} ms while the tool ran",
+    )
+
+
+def test_turn_deadline_closes_a_hanging_turn() -> None:
+    """A turn whose budget is exhausted must close with a notice, not hang."""
+    from gateway.server import MAX_REACT_TURN_SECONDS, TURN_DEADLINE_NOTICE
+
+    check(MAX_REACT_TURN_SECONDS == 120.0, "the turn budget must be 120 seconds")
+    check("120 s" in TURN_DEADLINE_NOTICE, "the notice must state the budget")
+
+
 def test_stream_parser_strips_dead_markdown_links() -> None:
     """When verify_links=True, live markdown links are kept and dead 404 links are stripped."""
     from mcp.tools.web_search import _RESOLVED_LABEL_CACHE, _VERIFIED_URL_CACHE

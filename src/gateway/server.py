@@ -14,6 +14,7 @@ resolved universe).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import builtins
 import json
@@ -60,6 +61,16 @@ DEFAULT_MODEL_NAME: Final[str] = "synap-reasoning-engine"
 SAFETY_VALVE_FALLBACK: Final[str] = (
     "No fue posible completar la verificación externa en el límite de iteraciones. "
     "He sintetizado la mejor respuesta disponible."
+)
+
+#: Wall-clock budget of a single ReAct turn (model streaming + tool calls).
+#: A turn that exceeds it is closed with a notice instead of hanging a worker.
+MAX_REACT_TURN_SECONDS: Final[float] = 120.0
+
+#: Message streamed when the turn budget is exhausted.
+TURN_DEADLINE_NOTICE: Final[str] = (
+    "\n\n_[Turno detenido: se alcanzó el límite de tiempo de "
+    f"{MAX_REACT_TURN_SECONDS:.0f} s._]\n\n"
 )
 
 #: Directory holding the embedded single page application.
@@ -441,7 +452,14 @@ async def _react_stream(
     # The question enters the rolling buffer once; the loop then appends the
     # assistant turns and the tool observations.
     session.record_turn("USER", user_text, universe_id)
+    # Wall-clock budget of the whole turn: the model streaming and every tool
+    # call share it, so a slow tool can never hang the worker forever.
+    deadline = time.monotonic() + MAX_REACT_TURN_SECONDS
     for iteration in range(max_iterations + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            yield _content_frame(completion_id, created_time, model_name, TURN_DEADLINE_NOTICE)
+            break
         parser = ToolCallStreamParser(
             known_tools=default_registry.tool_names,
             verify_links=not bool(getattr(session, "offline_simulation", False)),
@@ -452,16 +470,21 @@ async def _react_stream(
         # to guarantee the model synthesises a response instead of looping.
         current_tools = tools if iteration < max_iterations else None
 
-        async for chunk in session.stream_raw(
-            prepared.prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            tools=current_tools,
-        ):
-            safe = parser.feed(chunk)
-            assistant_text += chunk
-            if safe:
-                yield _content_frame(completion_id, created_time, model_name, safe)
+        try:
+            async with asyncio.timeout(remaining):
+                async for chunk in session.stream_raw(
+                    prepared.prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    tools=current_tools,
+                ):
+                    safe = parser.feed(chunk)
+                    assistant_text += chunk
+                    if safe:
+                        yield _content_frame(completion_id, created_time, model_name, safe)
+        except TimeoutError:
+            yield _content_frame(completion_id, created_time, model_name, TURN_DEADLINE_NOTICE)
+            break
         tail = parser.flush()
         if tail:
             yield _content_frame(completion_id, created_time, model_name, tail)
@@ -553,9 +576,29 @@ async def _react_stream(
                 completion_id, created_time, model_name, tool_event_start(call)
             )
             started = time.perf_counter()
-            result = default_registry.execute(
-                call.name, call.arguments, universe_id, session
-            )
+            # The tools are synchronous and CPU-bound (a semantic workspace
+            # query can take seconds), so they run on a worker thread: the
+            # event loop stays free for every other client of the gateway.
+            tool_budget = max(1.0, deadline - time.monotonic())
+            try:
+                async with asyncio.timeout(tool_budget):
+                    result = await asyncio.to_thread(
+                        default_registry.execute,
+                        call.name,
+                        call.arguments,
+                        universe_id,
+                        session,
+                    )
+            except TimeoutError:
+                result = {
+                    "status": "error",
+                    "error": (
+                        f"tool '{call.name}' exceeded the turn budget of "
+                        f"{MAX_REACT_TURN_SECONDS:.0f}s"
+                    ),
+                }
+            except Exception as exc:  # noqa: BLE001 - the tool must never kill the turn
+                result = {"status": "error", "error": f"tool execution failed: {exc}"}
             duration_ms = (time.perf_counter() - started) * 1000.0
             yield _tool_frame(
                 completion_id,
