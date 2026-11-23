@@ -60,6 +60,26 @@ def test_decompose_quimica_objective() -> None:
     assert "Atómica" in plan.tasks[0].title
 
 
+def test_decompose_calculo_guia_objective() -> None:
+    """Verify parsing and task decomposition for calculus study guide objective."""
+    orchestrator = GoalOrchestrator()
+    objective = (
+        "escribir en el directorio ~/Documents/Calculo1 una guia de estudio de calculo "
+        "en formato markdown dividida en capitulos por temas varios que sean al menos 10 capitulos "
+        "y al menos 150 paginas."
+    )
+    plan = orchestrator.decompose(objective)
+
+    assert any(w in plan.topic.lower() for w in ("cálculo", "calculo"))
+    assert len(plan.tasks) == 10
+    assert plan.min_total_files == 10
+    assert plan.estimated_pages == 150
+    assert plan.min_total_words == 37500
+    assert plan.target_dir.endswith("Documents/Calculo1")
+    assert "Límites" in plan.tasks[0].title
+    assert "Derivada" in plan.tasks[1].title
+
+
 def test_decompose_generic_objective(tmp_path: Path) -> None:
     """Verify generic objective fallback."""
     orchestrator = GoalOrchestrator()

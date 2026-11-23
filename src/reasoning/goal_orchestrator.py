@@ -590,6 +590,8 @@ class GoalOrchestrator:
     def _extract_topic(self, text: str) -> str:
         """Extract the main technical subject matter."""
         text_lower = text.lower()
+        if "calculo" in text_lower or "cálculo" in text_lower:
+            return "Cálculo Diferencial e Integral"
         if "algebra" in text_lower or "álgebra" in text_lower:
             return "Álgebra Lineal"
         if "quimica" in text_lower or "química" in text_lower:
@@ -598,13 +600,13 @@ class GoalOrchestrator:
             return "Física General y Mecánica Cuántica"
 
         match = re.search(
-            r"libro\s+(?:de\s+)+(?:de\s+)?([a-záéíóúñA-ZÁÉÍÓÚÑ\s]+?)(?=\s+de\s+\d+|\s+de\s+no\s+menos|\s+en\s+formato|\s+con\s+formulas|$)",
+            r"(?:libro|gu[íi]a(?:\s+de\s+estudio)?|manual|curso|tratado)\s+(?:de\s+)+(?:de\s+)?([a-záéíóúñA-ZÁÉÍÓÚÑ\s]+?)(?=\s+de\s+\d+|\s+de\s+no\s+menos|\s+en\s+formato|\s+con\s+formulas|$)",
             text,
             re.IGNORECASE,
         )
         if match:
             raw_topic = match.group(1).strip()
-            raw_topic = re.sub(r"^(?:un\s+|el\s+)", "", raw_topic, flags=re.IGNORECASE)
+            raw_topic = re.sub(r"^(?:un\s+|el\s+|una\s+|la\s+)", "", raw_topic, flags=re.IGNORECASE)
             if raw_topic:
                 return raw_topic
         return "Fundamentos Técnicos y Computacionales"
@@ -613,7 +615,20 @@ class GoalOrchestrator:
         """Generate structured subtopics for the requested domain."""
         clean_topic_lower = topic.lower()
 
-        if "algebra" in clean_topic_lower or "álgebra" in clean_topic_lower:
+        if "calculo" in clean_topic_lower or "cálculo" in clean_topic_lower:
+            curriculum = [
+                ("Capítulo 1: Funciones Reales, Límites y Continuidad", "Definición épsilon-delta, límites laterales, infinitos, asíntotas y teoremas de continuidad."),
+                ("Capítulo 2: La Derivada y la Razón de Cambio", "Definición formal como límite del cociente incremental, interpretación geométrica y diferenciabilidad."),
+                ("Capítulo 3: Reglas de Derivación y Regla de la Cadena", "Derivadas algebraicas, trigonométricas, exponenciales, logarítmicas, derivación implícita y regla de la cadena."),
+                ("Capítulo 4: Teoremas Fundamentales del Cálculo Diferencial", "Teorema de Rolle, Teorema del Valor Medio de Lagrange, Teorema de Cauchy y Regla de L'Hôpital."),
+                ("Capítulo 5: Análisis de Funciones y Optimización", "Monotonía, puntos críticos, concavidad, puntos de inflexión y resolución de problemas de optimización."),
+                ("Capítulo 6: La Integral Indefinida y Métodos de Integración", "Primitivas, sustitución u, integración por partes, fracciones simples y sustituciones trigonométricas."),
+                ("Capítulo 7: La Integral Definida y Sumas de Riemann", "Construcción formal de Riemann, integrabilidad, propiedades de la integral y Teorema del Valor Medio para integrales."),
+                ("Capítulo 8: Teorema Fundamental del Cálculo y Aplicaciones Geométricas", "Primera y segunda parte del TFC, cálculo de áreas planas, longitud de arco y volúmenes de revolución."),
+                ("Capítulo 9: Integrales Impropias y Ecuaciones Diferenciales Ordinarias", "Límites infinitos de integración, discontinuidades, ecuaciones diferenciales separables y modelos de crecimiento."),
+                ("Capítulo 10: Sucesiones, Series Numéricas y Series de Taylor", "Criterios de convergencia, series de potencias, radio de convergencia y desarrollo en series de Taylor y Maclaurin."),
+            ]
+        elif "algebra" in clean_topic_lower or "álgebra" in clean_topic_lower:
             curriculum = [
                 ("Capítulo 1: Vectores y Espacios Euclidianos", "Vectores en R^n, producto escalar, normas, proyecciones ortogonales e hiperplanos."),
                 ("Capítulo 2: Espacios Vectoriales Generales y Subespacios", "Axiomas de espacios vectoriales, combinaciones lineales, generadores, dependencia e independencia lineal."),
