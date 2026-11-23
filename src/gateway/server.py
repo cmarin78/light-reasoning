@@ -70,6 +70,11 @@ SAFETY_VALVE_FALLBACK: Final[str] = (
 #: A turn that exceeds it is closed with a notice instead of hanging a worker.
 MAX_REACT_TURN_SECONDS: Final[float] = 300.0
 
+#: Consecutive anti-stall corrections allowed inside one turn. The guard must
+#: unblock a stalling model, but it must never become a spin that burns the
+#: whole turn budget (the external orchestrator judges and continues instead).
+MAX_STALL_GUARDS: Final[int] = 2
+
 #: Ceiling of the per-request turn timeout override (header or config).
 MAX_TURN_TIMEOUT_SECONDS: Final[float] = 900.0
 
@@ -597,6 +602,7 @@ async def _react_stream(
     # Wall-clock budget of the whole turn: the model streaming and every tool
     # call share it, so a slow tool can never hang the worker forever.
     deadline = time.monotonic() + max(MIN_TURN_TIMEOUT_SECONDS, turn_timeout)
+    stall_guards = 0
     for iteration in range(max_iterations + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -680,12 +686,17 @@ async def _react_stream(
                         )
             # Anti-Stall Guard: If the assistant yielded by asking the human if it should continue,
             # reject the premature surrender and inject an autonomous continuation directive.
-            # External orchestrators own their own budget, so the guard is off.
+            # The guard is active for external orchestrators too: a turn that ends
+            # with a question is a turn that never reaches the goal judge, so the
+            # episode stops (observed: a 20-turn goal stuck at 0 turns). The guard
+            # never executes tools itself, so the external ownership of the tool
+            # loop is preserved.
             if (
-                not external_orchestration
-                and iteration < max_iterations
+                iteration < max_iterations
+                and stall_guards < MAX_STALL_GUARDS
                 and _is_premature_conversational_stall(clean_final)
             ):
+                stall_guards += 1
                 session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
                 session.record_turn(
                     "USER",
@@ -701,6 +712,13 @@ async def _react_stream(
                 prepared = session.prepare_turn(user_text, universe_id)
                 continue
 
+            if stall_guards >= MAX_STALL_GUARDS and _is_premature_conversational_stall(clean_final):
+                # The guard budget is spent: hand the turn back with an
+                # actionable instruction instead of spinning until the deadline.
+                clean_final = (
+                    "La tarea continua: ejecuta la siguiente accion o herramienta "
+                    "sin pedir confirmacion al usuario."
+                )
             session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
             break
 

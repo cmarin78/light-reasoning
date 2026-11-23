@@ -120,7 +120,11 @@ class FakeSession:
         )
 
 
-async def _collect_frames(session: FakeSession, max_iterations: int = MAX_TOOL_ITERATIONS) -> list[dict[str, Any]]:
+async def _collect_frames(
+    session: FakeSession,
+    max_iterations: int = MAX_TOOL_ITERATIONS,
+    external_orchestration: bool = False,
+) -> list[dict[str, Any]]:
     """Run the ReAct loop and return the decoded SSE frames."""
     prepared = session.prepare_turn("please search")
     frames: list[dict[str, Any]] = []
@@ -135,6 +139,9 @@ async def _collect_frames(session: FakeSession, max_iterations: int = MAX_TOOL_I
         0.2,
         None,
         max_iterations,
+        None,
+        "",
+        external_orchestration,
     ):
         payload = raw[len("data: ") :].strip()
         if payload == "[DONE]":
@@ -804,6 +811,59 @@ def test_turn_deadline_closes_a_hanging_turn() -> None:
 
     check(MAX_REACT_TURN_SECONDS == 300.0, "the turn budget must be 300 seconds")
     check("300 s" in TURN_DEADLINE_NOTICE, "the notice must state the budget")
+
+
+def test_anti_stall_guard_continues_an_external_orchestrator() -> None:
+    """A stalling answer must not end an externally orchestrated turn."""
+    from gateway.server import MAX_STALL_GUARDS
+
+    executions: list[str] = []
+
+    def looping_tool(**kwargs: Any) -> dict[str, Any]:
+        executions.append("call")
+        return {"status": "success", "output": "written"}
+
+    original = default_registry.get_tool("web_search")
+    default_registry.register("web_search", looping_tool, {"type": "function"})
+    try:
+        session = FakeSession(
+            scripts=[
+                "¿Deseas que continue generando los capitulos uno por uno?",
+                "<tool_call>"
+                + json.dumps({"name": "web_search", "arguments": {"query": "kuzu"}})
+                + "</tool_call>",
+            ]
+        )
+        session.client.scripts = session.scripts
+        frames = asyncio.run(_collect_frames(session, external_orchestration=True))
+    finally:
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
+
+    check(
+        executions == [],
+        "an externally orchestrated tool must not run in the local registry",
+    )
+    forwarded = [
+        call
+        for frame in frames
+        for choice in (frame.get("choices") or [])
+        for call in ((choice.get("delta") or {}).get("tool_calls") or [])
+    ]
+    check(
+        bool(forwarded),
+        "the stalled turn must continue and forward the tool call to the client",
+    )
+    answers = "".join(
+        str((frame.get("choices") or [{}])[0].get("delta", {}).get("content") or "")
+        for frame in frames
+        if not frame.get("type")
+    )
+    check(
+        "Avanzando automáticamente" in answers,
+        "the guard must announce the autonomous continuation",
+    )
+    check(MAX_STALL_GUARDS >= 1, "the guard budget must allow at least one correction")
 
 
 def test_stream_parser_strips_dead_markdown_links() -> None:

@@ -43,6 +43,12 @@ SESSION_AFFINITY_HEADER = "X-Synap-Universe"
 #: API key expected by the local gateway (it does not authenticate).
 SYNAP_API_KEY = "synap-local"
 
+#: Model served by the CPU worker pool (the judge runs there).
+WORKER_MODEL = "qwen2.5-3b-instruct-q8_0"
+
+#: Base URL of the CPU worker pool.
+WORKER_URL = "http://127.0.0.1:8082"
+
 
 def _fetch_models(gateway: str, timeout: float = 10.0) -> dict[str, Any]:
     """Return the payload of ``GET {gateway}/v1/models``."""
@@ -200,11 +206,71 @@ def wire_profile(hermes_home: Path, profile: str, gateway: str, dry_run: bool) -
     return True, f"profile {profile!r} written"
 
 
+def wire_goal_judge(
+    hermes_home: Path,
+    profile: str,
+    gateway: str,
+    dry_run: bool,
+    judge_url: str = "http://127.0.0.1:8082",
+) -> tuple[bool, str]:
+    """Route the /goal judge to the local CPU worker pool.
+
+    The judge decides whether a goal is satisfied. With no external provider
+    credential reachable, the goal loop would auto-pause after a few
+    consecutive judge failures. The judge runs on the CPU worker (four slots,
+    zero VRAM) so it never queues behind a long turn on the GPU master, which
+    serves a single slot at a time.
+    """
+    profile_dir = hermes_home / "profiles" / profile
+    config_path = profile_dir / "config.yaml"
+    config: dict[str, Any] = {}
+    if config_path.is_file():
+        try:
+            loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            return False, f"{config_path} is not valid YAML: {exc}"
+        if isinstance(loaded, dict):
+            config = loaded
+
+    auxiliary = config.get("auxiliary")
+    auxiliary = dict(auxiliary) if isinstance(auxiliary, dict) else {}
+    judge = auxiliary.get("goal_judge")
+    judge = dict(judge) if isinstance(judge, dict) else {}
+    judge.update(
+        {
+            "provider": "custom",
+            "model": WORKER_MODEL,
+            "base_url": judge_url.rstrip("/") + "/v1",
+            "api_key": SYNAP_API_KEY,
+            "timeout": int(judge.get("timeout", 180) or 180),
+            "max_tokens": int(judge.get("max_tokens", 800) or 800),
+        }
+    )
+    auxiliary["goal_judge"] = judge
+    config["auxiliary"] = auxiliary
+
+    payload = yaml.safe_dump(config, sort_keys=False, allow_unicode=True, default_flow_style=False)
+    if config_path.is_file() and config_path.read_text(encoding="utf-8") == payload:
+        return True, "goal judge already routed to Synap"
+    if dry_run:
+        return True, "goal judge would be routed to Synap"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    if config_path.is_file():
+        shutil.copy2(config_path, config_path.with_suffix(".yaml.bak-setup"))
+    config_path.write_text(payload, encoding="utf-8")
+    return True, "goal judge routed to Synap"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Wire Synap as the Hermes provider")
     parser.add_argument("--gateway", default="http://127.0.0.1:8000")
     parser.add_argument("--hermes-home", default=str(Path.home() / ".hermes"))
     parser.add_argument("--profile", default="synap")
+    parser.add_argument(
+        "--worker-url",
+        default=WORKER_URL,
+        help="CPU worker pool that hosts the /goal judge (zero VRAM).",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
@@ -227,6 +293,13 @@ def main() -> int:
 
     ok, message = wire_profile(hermes_home, args.profile, args.gateway, args.dry_run)
     print(f"[{'ok' if ok else 'ERROR'}] profile: {message}")
+    if not ok:
+        return 1
+
+    ok, message = wire_goal_judge(
+        hermes_home, args.profile, args.gateway, args.dry_run, args.worker_url
+    )
+    print(f"[{'ok' if ok else 'ERROR'}] goal judge: {message}")
     if not ok:
         return 1
 
