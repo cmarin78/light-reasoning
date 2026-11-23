@@ -25,7 +25,13 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from mcp import default_registry  # noqa: E402
-from workspace.indexer import MAX_INSPECT_LINES, WorkspaceIndexer  # noqa: E402
+from workspace.indexer import (  # noqa: E402
+    MAX_INSPECT_LINES,
+    MAX_SEMANTIC_CANDIDATES,
+    SEMANTIC_RERANK_TOP_K,
+    WorkspaceIndexer,
+    _prefilter_candidates,
+)
 
 
 def _build_synthetic_multi_format_project(root: Path, bulk_txt_count: int = 110) -> None:
@@ -384,6 +390,75 @@ def test_workspace_tier1_graph_and_semantic_queries(tmp_path: Path) -> None:
     assert sem_res["status"] == "success"
     assert sem_res["mode"] == "semantic"
     assert any("architecture_notes.md" in r["file"] for r in sem_res["results"])
+
+
+def test_semantic_query_bounds_the_cross_encoder_pool(tmp_path: Path) -> None:
+    """The semantic query must cap the candidates that reach the cross-encoder."""
+    ws_dir = tmp_path / "project"
+    _build_synthetic_multi_format_project(ws_dir, bulk_txt_count=60)
+    indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
+
+    result = indexer.query(
+        "lidar heartbeat latency actuator hardware brake",
+        path=ws_dir,
+        mode="semantic",
+        top_k=5,
+    )
+    assert result["status"] == "success"
+    assert result["candidates_scored"] > 0
+    assert result["candidates_reranked"] <= SEMANTIC_RERANK_TOP_K
+    assert result["candidates_reranked"] <= MAX_SEMANTIC_CANDIDATES
+    assert result["candidates_truncated"] == (
+        result["candidates_scored"] > result["candidates_reranked"]
+    )
+    # The bounded retrieval must still surface the relevant document.
+    assert any("architecture_notes.md" in r["file"] for r in result["results"])
+
+
+def test_semantic_prefilter_keeps_the_relevant_candidates(tmp_path: Path) -> None:
+    """The cheap pre-filter must rank the relevant chunk inside the shortlist."""
+    snippets = [
+        "unrelated boilerplate about configuration files",
+        "the workspace indexer extracts PDF pages into page-bounded chunks",
+        "more unrelated text about database schemas",
+        "PDF documents are chunked with pypdf page extraction",
+    ]
+    shortlist = _prefilter_candidates("how are PDF documents chunked?", snippets, 64)
+    assert len(shortlist) == 4
+    assert shortlist[0] in (1, 3)
+    assert shortlist[1] in (1, 3)
+
+
+def test_index_excludes_transient_clones_and_runtime_subtrees(tmp_path: Path) -> None:
+    """Cloned audit targets and runtime state must never enter the index."""
+    ws_dir = tmp_path / "project"
+    (ws_dir / "src").mkdir(parents=True, exist_ok=True)
+    (ws_dir / "src" / "app.py").write_text("print('app')\n", encoding="utf-8")
+
+    clone = ws_dir / "lazydocker_repo"
+    clone.mkdir()
+    (clone / ".git").mkdir()
+    (clone / "main.go").write_text("package main\n", encoding="utf-8")
+
+    targets = ws_dir / "data" / "audit_targets" / "flask"
+    targets.mkdir(parents=True)
+    (targets / "flask.py").write_text("print('flask')\n", encoding="utf-8")
+
+    runtime = ws_dir / "data" / "threads"
+    runtime.mkdir(parents=True)
+    (runtime / "thread.json").write_text('{"id": "t1"}\n', encoding="utf-8")
+
+    indexer = WorkspaceIndexer(cache_dir=tmp_path / "cache")
+    result = indexer.index_workspace(ws_dir)
+    assert result["status"] == "success"
+
+    cached = indexer._load_cached(ws_dir)
+    assert cached is not None
+    indexed = set(cached["files"])
+    assert "src/app.py" in indexed
+    assert not any("lazydocker_repo" in path for path in indexed)
+    assert not any("audit_targets" in path for path in indexed)
+    assert not any(path.startswith("data/threads") for path in indexed)
 
 
 def test_workspace_tier2_inspect_line_cap_and_symbol_jump(tmp_path: Path) -> None:

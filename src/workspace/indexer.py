@@ -13,6 +13,7 @@ import ast
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -21,7 +22,7 @@ from typing import Any, Final
 
 import duckdb
 
-from retrieval.reranker import CognitiveReranker
+from retrieval.reranker import CognitiveReranker, lexical_score
 
 logger = logging.getLogger("synap.workspace.indexer")
 
@@ -34,6 +35,35 @@ MAX_SQL_ROWS: Final[int] = 50
 #: Maximum characters per semantic text/code chunk.
 CHUNK_MAX_CHARS: Final[int] = 1_400
 CHUNK_OVERLAP_LINES: Final[int] = 4
+
+#: Hard ceiling on the candidates handed to the cross-encoder in Tier-1
+#: semantic search. The cross-encoder costs ~11 ms per candidate on CPU, so
+#: the pool must be bounded before the neural pass.
+MAX_SEMANTIC_CANDIDATES: Final[int] = 256
+
+#: Number of candidates that reach the cross-encoder after the lexical
+#: pre-filter (BM25-lite shortlist).
+SEMANTIC_RERANK_TOP_K: Final[int] = 64
+
+#: Transient directories holding cloned audit targets. They are throwaway
+#: clones, not part of the audited project, so they never enter the index.
+TRANSIENT_INDEX_DIRS: Final[frozenset[str]] = frozenset({
+    "audit_targets",
+    "lazydocker_repo",
+})
+
+#: Runtime artifact subtrees of a Synap workspace (chat threads, uploads,
+#: benchmarks, audit evidence and the index cache). They are state, not
+#: project content, and are matched against the workspace-relative path so a
+#: project's own ``data/datasets`` tree is still indexed.
+RUNTIME_INDEX_PREFIXES: Final[tuple[str, ...]] = (
+    "data/audit",
+    "data/benchmarks",
+    "data/telemetry",
+    "data/threads",
+    "data/uploads",
+    "data/workspaces",
+)
 
 #: Directories always skipped during workspace traversal.
 IGNORED_DIRS: Final[frozenset[str]] = frozenset({
@@ -198,6 +228,51 @@ def _is_test_path(rel_path: str) -> bool:
         fname.startswith("test_")
         or fname.endswith(("_test.py", "_test.go", ".test.ts", ".spec.ts", ".test.js", ".spec.js"))
     )
+
+
+def _is_nested_clone(directory: Path) -> bool:
+    """Return True when a directory is itself a git checkout (a nested clone)."""
+    try:
+        return (directory / ".git").exists()
+    except OSError:
+        return False
+
+
+def _prefilter_candidates(query: str, snippets: list[str], limit: int) -> list[int]:
+    """Shortlist candidate indexes with a cheap rare-term (BM25-lite) score.
+
+    One pass over the pool with C-level substring probes keeps the cost linear
+    and tiny, so the expensive cross-encoder only ever sees a bounded pool.
+    Returns the indexes of the best ``limit`` candidates, best first.
+    """
+    if not snippets:
+        return []
+    terms = sorted({term for term in re.findall(r"[a-z0-9_]+", query.lower()) if len(term) >= 3})
+    if not terms:
+        return list(range(min(limit, len(snippets))))
+
+    total = len(snippets)
+    frequency: dict[str, int] = {term: 0 for term in terms}
+    hits_per_document: list[dict[str, int]] = []
+    for snippet in snippets:
+        low = snippet.lower()
+        hits = {term: low.count(term) for term in terms if term in low}
+        for term in hits:
+            frequency[term] += 1
+        hits_per_document.append(hits)
+
+    scores: list[float] = []
+    for hits in hits_per_document:
+        score = 0.0
+        for term, count in hits.items():
+            # Inverse document frequency: a rare term weighs far more than a
+            # common one, which is what separates the relevant chunks.
+            idf = math.log(1.0 + total / (1.0 + frequency[term]))
+            score += idf * (1.0 + math.log(count))
+        scores.append(score)
+
+    order = sorted(range(total), key=lambda index: (-scores[index], index))
+    return order[:limit]
 
 
 def _read_pdf_pages(path: Path) -> tuple[list[str], str | None]:
@@ -366,21 +441,26 @@ class WorkspaceIndexer:
 
         file_candidates: list[tuple[Path, str, str]] = []
         for dirpath, dirnames, filenames in os.walk(root):
-            # Prune ignored and build/packaging directories in-place
+            # Prune ignored, build/packaging and transient clone directories
+            # in-place. Nested clones (a directory carrying its own .git) are
+            # throwaway audit targets, not part of the audited project.
             dirnames[:] = sorted(
                 d
                 for d in dirnames
                 if d not in IGNORED_DIRS
                 and not d.startswith(".git")
                 and not d.endswith(".egg-info")
+                and d not in TRANSIENT_INDEX_DIRS
+                and not _is_nested_clone(Path(dirpath) / d)
             )
             for fname in sorted(filenames):
                 if fname.startswith("."):
                     continue
                 full_path = Path(dirpath) / fname
                 rel_path = str(full_path.relative_to(root)).replace("\\", "/")
-                # Avoid indexing our own workspace cache files
-                if rel_path.startswith("data/workspaces/"):
+                # Never index the runtime artifact subtrees (index cache, chat
+                # threads, uploads, benchmarks, audit evidence).
+                if rel_path.startswith(RUNTIME_INDEX_PREFIXES):
                     continue
                 modality = _classify_modality(full_path.suffix)
                 if modality is None:
@@ -1584,7 +1664,26 @@ class WorkspaceIndexer:
             }
 
         target_k = max(1, min(top_k, 10))
-        reranked = _RERANKER.rerank(query, candidates, top_k=target_k)
+        snippets = [str(candidate.get("snippet", "")) for candidate in candidates]
+        scored_count = len(candidates)
+
+        # Two-stage retrieval keeps the neural pass bounded:
+        # 1. A cheap BM25-lite pre-filter over the whole pool caps the pool at
+        #    MAX_SEMANTIC_CANDIDATES candidates (the cross-encoder costs ~11 ms
+        #    per candidate, so an unbounded pool froze the gateway for minutes).
+        # 2. The hybrid lexical model shortlists SEMANTIC_RERANK_TOP_K of them,
+        #    and only those reach the cross-encoder.
+        shortlist = _prefilter_candidates(query, snippets, MAX_SEMANTIC_CANDIDATES)
+        if len(shortlist) > SEMANTIC_RERANK_TOP_K:
+            lexical = lexical_score(query, [snippets[i] for i in shortlist])
+            order = sorted(
+                range(len(shortlist)), key=lambda i: (-lexical[i], shortlist[i])
+            )
+            shortlist = [shortlist[i] for i in order[:SEMANTIC_RERANK_TOP_K]]
+        shortlist.sort()
+        bounded_candidates = [candidates[i] for i in shortlist]
+
+        reranked = _RERANKER.rerank(query, bounded_candidates, top_k=target_k)
         return {
             "status": "success",
             "mode": "semantic",
@@ -1592,6 +1691,9 @@ class WorkspaceIndexer:
             "total_found": len(reranked),
             "results": reranked,
             "reranker": _RERANKER.backend,
+            "candidates_scored": scored_count,
+            "candidates_reranked": len(bounded_candidates),
+            "candidates_truncated": scored_count > len(bounded_candidates),
         }
 
     # ------------------------------------------------------------------
