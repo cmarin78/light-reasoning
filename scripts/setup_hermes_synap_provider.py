@@ -156,7 +156,7 @@ def wire_profile(hermes_home: Path, profile: str, gateway: str, dry_run: bool) -
             "base_url": f"{gateway.rstrip('/')}/v1",
             "api_key": SYNAP_API_KEY,
             "streaming": True,
-            "context_length": 32768,
+            "context_length": 65536,
             "max_tokens": 8192,
         }
     )
@@ -227,7 +227,7 @@ def main() -> int:
                     "base_url": f"{args.gateway.rstrip('/')}/v1",
                     "api_key": SYNAP_API_KEY,
                     "streaming": True,
-                    "context_length": 32768,
+                    "context_length": 65536,
                     "max_tokens": 8192,
                 },
                 "custom_providers": [_provider_entry(args.gateway)],
