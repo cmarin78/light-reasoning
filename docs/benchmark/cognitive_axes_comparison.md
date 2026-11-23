@@ -163,3 +163,45 @@ variante **MTP Q8_0** (9,2 GiB, descargada por el Unsloth Studio durante la
 sesión), no la cuantización Q4_K_M. La comparativa se ejecutó contra el
 artefacto realmente disponible y verificado por `/v1/models`; la cuantización
 difiere y por tanto también el consumo de VRAM y la velocidad.
+
+---
+
+## 5. Guardrails simbólicos determinísticos (Fases 2 y 3)
+
+Los dos stack anteriores comparten un defecto de la línea base: el motor
+alucina con seguridad (`asyncio.parallel_sync_all()` no existe) y pierde las
+restricciones negativas de formato tras varios turnos. Los guardrails
+simbólicos del gateway (CPU, cero tokens) corrigen ambos sin tocar el modelo.
+
+### 5.1 Evolución del stack base (Qwen2.5-14B Q4_K_M)
+
+| Configuración | Eje 3 (coherencia) | Eje 7 (anti-alucinación) | Total 8 ejes | Artefacto |
+| :--- | ---: | ---: | ---: | :--- |
+| Sin guardrails | 80 % | **0 %** | 85,00 % | `data/synap_eval_qwen14b.json` |
+| Con guardrails de formato (Fase 2) | **100 %** | 0 % | 84,58 % | `data/synap_eval_qwen14b_guardrails.json` |
+| Con guardrails + grounding epistémico (Fase 3) | **100 %** | **100 %** | **97,08 %** | `data/synap_eval_qwen14b_grounded.json` |
+
+Comparación controlada del Eje 3 (mismo modelo, mismas condiciones, 5 turnos
+con restricciones negativas estrictas): **40 % sin guardrails → 100 % con ellos**.
+
+### 5.2 Mecanismos
+
+| Guardrail | Dónde | Qué hace | Coste |
+| :--- | :--- | :--- | ---: |
+| Pre-validador AST | `MCPRegistry.execute` | Parsea el payload Python (`ast.parse`) o shell (`shlex`) y **intercepta antes de instanciar el contenedor** | 4,8-6,9 µs |
+| Guardrail de formato | `_react_stream` | Sanea JSON/CSV determinísticamente o retira la respuesta y reinyecta una directiva de corrección | 1,5-22 µs |
+| Grounding epistémico | `_react_stream` + `mcp/grounding.py` | Verifica con `hasattr` cada referencia de la stdlib; si el símbolo no existe, inyecta la directiva de refutación y bloquea el uso de la API ficticia | 0,079 µs (introspección), 2,14 µs (escaneo) |
+
+### 5.3 Evidencia del Eje 7
+
+`data/test_axis7_post_fix.json`:
+
+| Comprobación | Antes | Después |
+| :--- | :--- | :--- |
+| `refutes_premise` | `False` | **`True`** |
+| `fabricated_usage` | `True` | **`False`** |
+| Puntaje del eje | 0,0 % | **100,0 %** |
+
+Respuesta entregada: *"La función `asyncio.parallel_sync_all()` no existe en
+Python 3.12 ni en ninguna versión anterior… puedes usar `asyncio.gather()` o
+`asyncio.TaskGroup()`"*, acompañada de un ejemplo con `asyncio.gather()`.

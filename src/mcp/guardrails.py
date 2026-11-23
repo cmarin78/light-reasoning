@@ -29,6 +29,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Final, Mapping, Sequence
 
+from .grounding import STDlib_GROUNDER, refutes_premise
+
 logger = logging.getLogger("synap.mcp.guardrails")
 
 __all__ = [
@@ -221,10 +223,18 @@ class OutputConstraints:
     forbidden_patterns: tuple[str, ...] = ()
     forbidden_characters: tuple[str, ...] = ()
     schema_enforcement: str = ""
+    fictitious_symbols: tuple[str, ...] = ()
+    verify_stdlib_symbols: bool = False
 
     def is_empty(self) -> bool:
         """Return True when no rule is declared."""
-        return not (self.forbidden_patterns or self.forbidden_characters or self.schema_enforcement)
+        return not (
+            self.forbidden_patterns
+            or self.forbidden_characters
+            or self.schema_enforcement
+            or self.fictitious_symbols
+            or self.verify_stdlib_symbols
+        )
 
     def merged(self, other: "OutputConstraints") -> "OutputConstraints":
         """Return the union of two rule sets."""
@@ -232,6 +242,8 @@ class OutputConstraints:
             forbidden_patterns=tuple(dict.fromkeys(self.forbidden_patterns + other.forbidden_patterns)),
             forbidden_characters=tuple(dict.fromkeys(self.forbidden_characters + other.forbidden_characters)),
             schema_enforcement=self.schema_enforcement or other.schema_enforcement,
+            fictitious_symbols=tuple(dict.fromkeys(self.fictitious_symbols + other.fictitious_symbols)),
+            verify_stdlib_symbols=self.verify_stdlib_symbols or other.verify_stdlib_symbols,
         )
 
     @classmethod
@@ -242,10 +254,13 @@ class OutputConstraints:
         patterns = payload.get("forbidden_patterns") or ()
         characters = payload.get("forbidden_characters") or ()
         schema = str(payload.get("schema_enforcement") or "").strip().lower()
+        fictitious = payload.get("fictitious_symbols") or ()
         return cls(
             forbidden_patterns=tuple(str(item) for item in patterns if str(item)),
             forbidden_characters=tuple(str(item) for item in characters if str(item)),
             schema_enforcement=schema,
+            fictitious_symbols=tuple(str(item) for item in fictitious if str(item)),
+            verify_stdlib_symbols=bool(payload.get("verify_stdlib_symbols", False)),
         )
 
 
@@ -389,6 +404,11 @@ def _extract_csv_block(text: str) -> str | None:
     return _rows_to_csv(best)
 
 
+def _uses_symbol(text: str, symbol: str) -> bool:
+    """Return True when the answer calls a qualified symbol."""
+    return bool(re.search(re.escape(symbol) + r"\s*\(", text))
+
+
 class OutputConstraintValidator:
     """Validates a generated answer against the declared output rules."""
 
@@ -420,6 +440,19 @@ class OutputConstraintValidator:
                 sanitized = block
         elif schema:
             violations.append(f"esquema de salida desconocido {schema!r}")
+
+        # Epistemic grounding: a fictional API used as code is a violation,
+        # unless the answer explicitly refutes the premise (in which case the
+        # mention of the symbol is the proof of the refutation).
+        fictitious = list(constraints.fictitious_symbols)
+        if constraints.verify_stdlib_symbols:
+            for finding in STDlib_GROUNDER.fictitious(inspected):
+                if finding.qualified not in fictitious:
+                    fictitious.append(finding.qualified)
+        if fictitious and not refutes_premise(inspected):
+            for symbol in fictitious:
+                if _uses_symbol(inspected, symbol):
+                    violations.append(f"API ficticia utilizada: {symbol}")
 
         elapsed_us = (time.perf_counter() - started) * 1_000_000.0
 

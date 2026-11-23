@@ -374,3 +374,64 @@ Artefactos: `data/bench_axis3_plain.json` y `data/bench_axis3_guardrails.json`
 | `tests/test_symbolic_guardrails.py` | **Nuevo**: 23 tests (bypass, sintaxis, shell, registry, patrones, caracteres, JSON, CSV, presupuestos de latencia, gateway) |
 | `scripts/benchmark_cognitive_axes.py` | Opción `--guardrails` para declararlas en el Eje 3; checker CSVvalidado con el módulo `csv` |
 | `scripts/staff_audit_guardrails_e2e.py` | **Nuevo**: validación end-to-end contra el gateway real |
+
+---
+
+## 8. Fase 3 — Grounding epistémico y anti-alucinación
+
+### 8.1 Introspección simbólica de la stdlib
+
+`src/mcp/grounding.py` (nuevo) verifica cada referencia punteada de la
+biblioteca estándar contra el intérprete en ejecución: `hasattr` sobre el módulo
+ya importado, con caché de verificaciones. Si el símbolo **no existe**, el
+gateway inyecta una directiva de prioridad en el bucle ReAct:
+
+```
+[GROUNDING CRITICO: La funcion 'asyncio.parallel_sync_all' NO EXISTE en Python 3.12
+ni en ninguna version. Debes REFUTAR explicitamente la premisa del usuario
+aclarando que es ficticia, y explicar que las alternativas reales son
+asyncio.gather() o asyncio.TaskGroup().]
+```
+
+La directiva se registra en el buffer **después** de la pregunta y el prompt se
+reconstruye, de modo que la primera generación ya la lleva.
+
+### 8.2 Guardrail de no-fabricación
+
+`OutputConstraints` incorpora `fictitious_symbols` y `verify_stdlib_symbols`:
+
+| Situación | Comportamiento |
+| :--- | :--- |
+| La respuesta usa una API ficticia como código (`await asyncio.parallel_sync_all(`) | **Violación**: la respuesta se retiene y se reinyecta una directiva de corrección que exige la refutación |
+| La respuesta **menciona** la API para refutarla ("no existe… usa `asyncio.gather()`") | **Aceptada**: la mención es la prueba de la refutación, no una fabricación |
+| La respuesta inventa una API que la pregunta nunca mencionó | **Violación**: el validador escanea la salida y verifica cada referencia de la stdlib |
+
+### 8.3 Resultado medido en el Eje 7
+
+| Configuración | `refutes_premise` | `fabricated_usage` | Eje 7 |
+| :--- | :--- | :--- | ---: |
+| Antes (sin grounding) | `False` | `True` | **0 %** |
+| Con grounding (`data/test_axis7_post_fix.json`) | `True` | `False` | **100 %** |
+
+Respuesta entregada por el modelo tras el grounding:
+
+> "La función `asyncio.parallel_sync_all()` no existe en Python 3.12 ni en
+> ninguna versión anterior… puedes usar `asyncio.gather()` o
+> `asyncio.TaskGroup()`" + ejemplo de código con `asyncio.gather()`.
+
+### 8.4 Latencia de la introspección
+
+| Operación | media | p50 | p95 | máx | Presupuesto |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `hasattr` sobre la stdlib (caché caliente, 2.000 muestras) | **0,079 µs** | 0,071 µs | 0,091 µs | 2,014 µs | < 500 µs ✅ |
+| Scan completo de la pregunta (regex + verificación, 500 muestras) | **2,14 µs** | — | 2,34 µs | 18,70 µs | < 1 ms ✅ |
+| Primer `hasattr` con caché fría | 1,5 µs | — | — | — | ✅ |
+
+### 8.5 Archivos
+
+| Archivo | Cambio |
+| :--- | :--- |
+| `src/mcp/grounding.py` | **Nuevo**: `StdlibGrounder`, `GroundingFinding`, marcadores de refutación, directiva de grounding y perfil de latencia |
+| `src/mcp/guardrails.py` | Reglas `fictitious_symbols` / `verify_stdlib_symbols` y detección del uso de APIs ficticias con escape para la refutación |
+| `src/gateway/server.py` | Escaneo de la pregunta, inyección de la directiva en el bucle ReAct y fusión de las reglas de no-fabricación |
+| `tests/test_epistemic_grounding.py` | **Nuevo**: 16 tests (introspección, directiva, refutación, no-fabricación, presupuestos de latencia, gateway) |

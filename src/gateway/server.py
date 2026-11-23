@@ -37,6 +37,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from fastapi import UploadFile as FastAPIUploadFile
 
 from core.session import ChatSession
+from mcp.grounding import STDlib_GROUNDER
 from mcp.guardrails import OutputConstraintValidator, OutputConstraints
 from mcp.registry import default_registry
 
@@ -76,6 +77,9 @@ TURN_DEADLINE_NOTICE: Final[str] = (
 
 #: Deterministic validator of the declared output rules (CPU only, no tokens).
 _OUTPUT_VALIDATOR: Final[OutputConstraintValidator] = OutputConstraintValidator()
+
+#: Epistemic grounder: verifies the stdlib symbols of a turn with introspection.
+_GROUNDER = STDlib_GROUNDER
 
 #: Directory holding the embedded single page application.
 STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
@@ -503,6 +507,7 @@ async def _react_stream(
     tools: list[dict[str, Any]] | None = None,
     max_iterations: int = MAX_TOOL_ITERATIONS,
     output_constraints: OutputConstraints | None = None,
+    grounding_directive: str = "",
 ) -> AsyncGenerator[str, None]:
     """Run the autonomous ReAct loop and yield the SSE frames.
 
@@ -520,6 +525,13 @@ async def _react_stream(
     # The question enters the rolling buffer once; the loop then appends the
     # assistant turns and the tool observations.
     session.record_turn("USER", user_text, universe_id)
+    if grounding_directive:
+        # Epistemic grounding: the directive is injected right after the
+        # question, so the model reads the premise and its refutation together.
+        session.record_turn("USER", grounding_directive, universe_id)
+        # The prompt is rebuilt so the first generation already carries the
+        # directive (the question itself is not recorded twice).
+        prepared = session.prepare_turn(user_text, universe_id)
     # Wall-clock budget of the whole turn: the model streaming and every tool
     # call share it, so a slow tool can never hang the worker forever.
     deadline = time.monotonic() + MAX_REACT_TURN_SECONDS
@@ -1286,6 +1298,21 @@ def create_app(
             request.output_constraints.model_dump() if request.output_constraints else None
         )
         output_constraints = universe_constraints.merged(request_constraints)
+        # Epistemic grounding: the dotted stdlib references of the question are
+        # verified with introspection. A fictional API produces a priority
+        # directive for the model and a no-fabrication rule for the answer.
+        grounding_directive = ""
+        grounding_findings = _GROUNDER.fictitious(last_user_msg)
+        if grounding_findings:
+            grounding_directive = _GROUNDER.build_directive(grounding_findings)
+            output_constraints = output_constraints.merged(
+                OutputConstraints(
+                    fictitious_symbols=tuple(
+                        finding.qualified for finding in grounding_findings
+                    ),
+                    verify_stdlib_symbols=True,
+                )
+            )
 
         if request.stream:
             async def sse_stream() -> AsyncGenerator[str, None]:
@@ -1322,6 +1349,7 @@ def create_app(
                     tool_schemas,
                     max_iterations,
                     output_constraints,
+                    grounding_directive,
                 ):
                     yield frame
 
@@ -1374,6 +1402,7 @@ def create_app(
             tool_schemas,
             max_iterations,
             output_constraints,
+            grounding_directive,
         ):
             payload = frame[len("data: ") :].strip()
             try:
