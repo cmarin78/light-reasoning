@@ -7,6 +7,13 @@ negative knowledge propagation at zero token cost.
 from __future__ import annotations
 
 from reasoning.engine import DEFAULT_RULES, DeterministicRuleEngine
+from reasoning.goal_orchestrator import (
+    GoalExecutionResult,
+    GoalOrchestrator,
+    GoalPlan,
+    GoalTask,
+    GoalVerificationReport,
+)
 from reasoning.rules import (
     Fact,
     InferenceResult,
@@ -25,4 +32,9 @@ __all__ = [
     "DeterministicRuleEngine",
     "parse_fact_string",
     "unify_pattern",
+    "GoalOrchestrator",
+    "GoalPlan",
+    "GoalTask",
+    "GoalVerificationReport",
+    "GoalExecutionResult",
 ]

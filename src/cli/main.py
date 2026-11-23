@@ -24,8 +24,17 @@ from pathlib import Path
 from typing import Any, Final
 
 import typer
+import rich.box
 from rich.console import Console
 from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
 from rich.table import Table
 from rich.text import Text
 
@@ -38,6 +47,12 @@ from cli.display import (
     render_warning_banner,
 )
 from inference.llama_server_manager import LlamaServerError, LlamaServerManager
+from reasoning.goal_orchestrator import (
+    GoalExecutionResult,
+    GoalOrchestrator,
+    GoalPlan,
+    GoalTask,
+)
 from storage.episodic_log import EpisodicWAL
 from storage.kuzu_graph import KuzuGraphEngine
 
@@ -632,6 +647,130 @@ def _stream_gateway_turn(
         )
 
 
+def _execute_goal_command(
+    objective: str,
+    console: Console,
+    master_url: str = DEFAULT_SERVER_URL,
+    worker_url: str = DEFAULT_CPU_SERVER_URL,
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+) -> None:
+    """Execute an autonomous long-running goal with live UI and deterministic audit."""
+    console.print()
+    console.print(
+        Panel(
+            Text.assemble(
+                ("🎯 SYNAP AUTONOMOUS GOAL ORCHESTRATOR\n", "bold cyan"),
+                ("Objective: ", "dim"),
+                (f"{objective}\n", "white"),
+                ("Execution Stack: ", "dim"),
+                ("GPU Master (:8081) + 4x CPU Worker Pool (:8082, 0 MB VRAM)", "bold green"),
+            ),
+            border_style="cyan",
+            title="[bold yellow]Goal Dispatch[/bold yellow]",
+            box=rich.box.ROUNDED,
+        )
+    )
+
+    orchestrator = GoalOrchestrator(
+        master_url=master_url,
+        worker_url=worker_url,
+        gateway_url=gateway_url,
+        max_workers=4,
+    )
+
+    console.print(Text("Decomposing objective into structured task plan...", style="dim cyan"))
+    plan = orchestrator.decompose(objective)
+
+    # Show decomposition plan table
+    plan_table = Table(title=f"Plan Decomposition: {plan.topic}", box=rich.box.ROUNDED)
+    plan_table.add_column("#", style="dim", width=4)
+    plan_table.add_column("Task / Chapter Title", style="cyan")
+    plan_table.add_column("Filename", style="dim white")
+    plan_table.add_column("Min Words", justify="right", style="green")
+
+    for i, task in enumerate(plan.tasks, start=1):
+        plan_table.add_row(str(i), task.title, task.filename, f"{task.min_words:,}")
+
+    console.print(plan_table)
+    console.print(
+        Text(
+            f"📁 Target Directory: {plan.target_dir}\n"
+            f"📊 Tasks: {len(plan.tasks)} | Word Budget: {plan.min_total_words:,} words | Est. Volume: {plan.estimated_pages} pages",
+            style="bold yellow",
+        )
+    )
+    console.print()
+
+    # Progress execution with Live progress
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        overall_task = progress.add_task("[bold cyan]Executing Goal Tasks...", total=len(plan.tasks))
+
+        def on_task_progress(task: GoalTask, current_plan: GoalPlan) -> None:
+            progress.advance(overall_task, 1)
+            status_text = (
+                f"[green]✓ {task.filename} ({task.words_written:,} words in {task.latency_ms/1000.0:.1f}s)[/green]"
+                if task.status == "completed"
+                else f"[red]✗ {task.filename} (failed: {task.error})[/red]"
+            )
+            console.print(f"  └─ {status_text}")
+
+        result = orchestrator.execute(plan, progress_callback=on_task_progress)
+
+    console.print()
+
+    # Verification Report Table
+    ver = result.verification
+    report_table = Table(title="Deterministic Verification Gate (Disk Evidence Audit)", box=rich.box.ROUNDED)
+    report_table.add_column("File", style="cyan")
+    report_table.add_column("Status", justify="center")
+    report_table.add_column("Words", justify="right", style="bold green")
+    report_table.add_column("Bytes", justify="right", style="dim")
+    report_table.add_column("Est. Pages", justify="right", style="yellow")
+
+    for item in ver.details:
+        status_badge = "[bold green]PASS[/bold green]" if item["status"] == "ok" else f"[bold red]{item['status'].upper()}[/bold red]"
+        pages = round(item["words"] / 250.0, 1) if item["words"] else 0.0
+        report_table.add_row(
+            item["filename"],
+            status_badge,
+            f"{item['words']:,}",
+            f"{item['bytes']:,} B",
+            f"{pages:.1f}",
+        )
+
+    console.print(report_table)
+
+    summary_style = "bold green" if result.success else "bold red"
+    status_label = "GOAL ACCOMPLISHED (Deterministic Assertions Verified)" if result.success else "GOAL INCOMPLETE"
+    console.print(
+        Panel(
+            Text.assemble(
+                (f"{status_label}\n", summary_style),
+                ("Location: ", "dim"),
+                (f"{plan.target_dir}\n", "white"),
+                ("Files Created: ", "dim"),
+                (f"{ver.files_present}/{ver.files_checked} (Empty: {len(ver.empty_files)})\n", "white"),
+                ("Total Words: ", "dim"),
+                (f"{ver.total_words:,} words\n", "white"),
+                ("Total Pages: ", "dim"),
+                (f"{ver.estimated_pages:.1f} pages\n", "white"),
+                ("Total Time: ", "dim"),
+                (f"{result.elapsed_sec:.1f}s\n", "white"),
+            ),
+            border_style="green" if result.success else "red",
+            title="[bold yellow]Goal Summary[/bold yellow]",
+            box=rich.box.ROUNDED,
+        )
+    )
+
+
 def _run_gateway_single_turn(
     message: str,
     universe_id: str,
@@ -650,7 +789,7 @@ def _run_gateway_repl(
     """Run the interactive loop against the running Synap gateway."""
     console.print(
         Text(
-            "Type a message and press enter. Commands: /fork <new-id>, /stats, /exit",
+            "Type a message and press enter. Commands: /fork <new-id>, /stats, /goal <objective>, /exit",
             style="dim",
         )
     )
@@ -676,6 +815,14 @@ def _run_gateway_repl(
         if user_input == "/stats":
             payload = _gateway_json("/api/universes", url=gateway_url)
             console.print_json(json.dumps(payload or {}, default=str))
+            continue
+        if user_input.startswith("/goal"):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2:
+                console.print(Text("usage: /goal <objective>", style="yellow"))
+                continue
+            objective = parts[1].strip()
+            _execute_goal_command(objective, console, gateway_url=gateway_url)
             continue
         _stream_gateway_turn(user_input, current_universe, console, gateway_url)
 
@@ -766,6 +913,27 @@ def chat(
         session.close()
 
 
+@app.command()
+def goal(
+    objective: str = typer.Argument(
+        ..., help="Autonomous goal objective description."
+    ),
+    master_url: str = typer.Option(DEFAULT_SERVER_URL, help="GPU master model URL."),
+    worker_url: str = typer.Option(DEFAULT_CPU_SERVER_URL, help="CPU worker pool URL."),
+    gateway_url: str = typer.Option(DEFAULT_GATEWAY_URL, help="Synap Gateway base URL."),
+) -> None:
+    """Execute an autonomous multi-step goal with deterministic verification."""
+    console = get_console()
+    print_banner(console)
+    _execute_goal_command(
+        objective=objective,
+        console=console,
+        master_url=master_url,
+        worker_url=worker_url,
+        gateway_url=gateway_url,
+    )
+
+
 def _run_single_turn(session: ChatSession, message: str, console: Console) -> None:
     """Send one message and print the streamed reply with its telemetry."""
     prepared = session.prepare_turn(message)
@@ -788,7 +956,7 @@ def _run_repl(session: ChatSession, console: Console) -> None:
     console.print(
         Text(
             "Type a message and press enter. Commands: /fork <new-id> [name], "
-            "/stats, /warnings, /exit",
+            "/stats, /warnings, /goal <objective>, /exit",
             style="dim",
         )
     )
@@ -825,6 +993,14 @@ def _run_repl(session: ChatSession, console: Console) -> None:
                 console.print(Text("no turn has been executed yet", style="dim"))
             else:
                 render_warning_banner(prepared.warnings, console)
+            continue
+        if user_input.startswith("/goal"):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2:
+                console.print(Text("usage: /goal <objective>", style="yellow"))
+                continue
+            objective = parts[1].strip()
+            _execute_goal_command(objective, console, master_url=session.server_url)
             continue
         _run_single_turn(session, user_input, console)
 

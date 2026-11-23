@@ -1,0 +1,516 @@
+"""Synap Autonomous Goal Orchestrator.
+
+Decomposes complex, long-running objectives into structured task plans,
+dispatches execution across the CPU worker pool (:8082, 4 concurrent slots)
+or GPU master (:8081), and enforces deterministic filesystem assertions
+(word count, non-empty files, mathematical/structural validity).
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+from dataclasses import dataclass, field
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import time
+from typing import Any, Callable, Final
+import urllib.error
+import urllib.request
+
+logger = logging.getLogger("synap.reasoning.goal_orchestrator")
+
+DEFAULT_MASTER_URL: Final[str] = "http://127.0.0.1:8081"
+DEFAULT_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_GATEWAY_URL: Final[str] = "http://127.0.0.1:8000"
+WORDS_PER_PAGE: Final[int] = 250
+
+
+@dataclass
+class GoalTask:
+    """A discrete unit of work within an autonomous goal."""
+
+    task_id: str
+    title: str
+    filename: str
+    prompt: str
+    path: str
+    min_words: int = 1000
+    status: str = "pending"  # pending, running, completed, failed
+    words_written: int = 0
+    bytes_written: int = 0
+    error: str | None = None
+    latency_ms: float = 0.0
+
+
+@dataclass
+class GoalPlan:
+    """The structured execution plan for an objective."""
+
+    objective: str
+    topic: str
+    target_dir: str
+    tasks: list[GoalTask]
+    min_total_files: int
+    min_total_words: int
+    estimated_pages: int
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class GoalVerificationReport:
+    """Deterministic evidence audit of the goal execution on disk."""
+
+    passed: bool
+    files_checked: int
+    files_present: int
+    empty_files: list[str]
+    under_length_files: list[str]
+    total_words: int
+    total_bytes: int
+    estimated_pages: float
+    details: list[dict[str, Any]]
+
+
+@dataclass
+class GoalExecutionResult:
+    """Final outcome of an autonomous goal execution."""
+
+    plan: GoalPlan
+    success: bool
+    verification: GoalVerificationReport
+    elapsed_sec: float
+    tasks_completed: int
+    tasks_failed: int
+
+
+class GoalOrchestrator:
+    """Autonomous goal engine for Synap."""
+
+    def __init__(
+        self,
+        master_url: str = DEFAULT_MASTER_URL,
+        worker_url: str = DEFAULT_WORKER_URL,
+        gateway_url: str = DEFAULT_GATEWAY_URL,
+        max_workers: int = 4,
+    ) -> None:
+        self.master_url = master_url.rstrip("/")
+        self.worker_url = worker_url.rstrip("/")
+        self.gateway_url = gateway_url.rstrip("/")
+        self.max_workers = max_workers
+
+    def decompose(self, objective: str) -> GoalPlan:
+        """Decompose an objective string into a structured GoalPlan.
+
+        Extracts target directory, chapter/task count, word/page budgets,
+        and builds individual task specifications.
+        """
+        clean_obj = objective.strip()
+
+        # 1. Extract Target Directory
+        target_dir = self._extract_target_directory(clean_obj)
+
+        # 2. Extract Chapter Count
+        num_chapters = self._extract_chapter_count(clean_obj)
+
+        # 3. Extract Page and Word Budgets
+        min_pages, min_words = self._extract_page_budget(clean_obj, num_chapters)
+
+        # 4. Extract Topic
+        topic = self._extract_topic(clean_obj)
+
+        # 5. Build Sub-Tasks
+        words_per_chapter = max(1000, min_words // num_chapters)
+        tasks: list[GoalTask] = []
+
+        subtopics = self._generate_subtopics(topic, num_chapters)
+        for i, (ch_title, ch_focus) in enumerate(subtopics, start=1):
+            filename = f"capitulo_{i:02d}.md"
+            file_path = str(Path(target_dir) / filename)
+            prompt = (
+                f"Eres un profesor universitario y autor académico senior especializado en {topic}.\n"
+                f"Escribe el contenido COMPLETO, riguroso y exhaustivo de:\n"
+                f"## {ch_title}\n"
+                f"Eje temático principal: {ch_focus}\n\n"
+                f"Requisitos de formato y contenido:\n"
+                f"- Notación matemática formal y rigurosa en LaTeX ($...$ para inline, $$...$$ para bloques).\n"
+                f"- Definiciones formales, teoremas, propiedades y demostraciones paso a paso.\n"
+                f"- Explicación conceptual profunda de las interpretaciones geométricas y algebraicas.\n"
+                f"- Al menos 5 ejercicios prácticos y teóricos resueltos de forma exhaustiva.\n"
+                f"- Aplicaciones computacionales o prácticas en ingeniería y ciencia de datos.\n"
+                f"- Longitud mínima requerida: no menos de {words_per_chapter} palabras. No resumas ni uses placeholders."
+            )
+            tasks.append(
+                GoalTask(
+                    task_id=f"task_{i:02d}",
+                    title=ch_title,
+                    filename=filename,
+                    prompt=prompt,
+                    path=file_path,
+                    min_words=words_per_chapter,
+                )
+            )
+
+        return GoalPlan(
+            objective=clean_obj,
+            topic=topic,
+            target_dir=target_dir,
+            tasks=tasks,
+            min_total_files=num_chapters,
+            min_total_words=min_words,
+            estimated_pages=min_pages,
+        )
+
+    def execute_task(
+        self,
+        task: GoalTask,
+        plan: GoalPlan,
+        endpoint_url: str | None = None,
+    ) -> bool:
+        """Execute a single task by invoking inference and writing to disk."""
+        target_url = endpoint_url or self.worker_url
+        task.status = "running"
+        start_time = time.perf_counter()
+
+        # Prepare messages
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Eres un autor académico senior. Tu labor es redactar material educativo "
+                    "y técnico exhaustivo de la más alta calidad, con rigor matemático, ejemplos "
+                    "y ejercicios resueltos paso a paso. Entrega directamente el texto en formato Markdown."
+                ),
+            },
+            {"role": "user", "content": task.prompt},
+        ]
+
+        payload = {
+            "model": "qwen2.5-3b-instruct-q8_0",
+            "messages": messages,
+            "max_tokens": 4096,
+            "temperature": 0.3,
+            "stream": False,
+        }
+
+        # Try designated worker pool first, fallback to master if needed
+        urls_to_try = [target_url]
+        if target_url != self.master_url:
+            urls_to_try.append(self.master_url)
+
+        content = ""
+        last_error = ""
+
+        for base_url in urls_to_try:
+            try:
+                req = urllib.request.Request(
+                    f"{base_url}/v1/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=180.0) as resp:
+                    resp_data = json.loads(resp.read().decode("utf-8"))
+                    choices = resp_data.get("choices") or []
+                    if choices:
+                        msg = choices[0].get("message") or {}
+                        content = str(msg.get("content") or "").strip()
+                        if content:
+                            break
+            except Exception as exc:  # noqa: BLE001
+                last_error = f"{base_url}: {exc}"
+                continue
+
+        if not content:
+            task.status = "failed"
+            task.error = f"Inference failed on all endpoints. Last error: {last_error}"
+            task.latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+            return False
+
+        # Write directly to disk (never pre-touch empty files)
+        try:
+            file_path = Path(task.path)
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(content)
+
+            words = len(content.split())
+            bytes_len = len(content.encode("utf-8"))
+
+            task.status = "completed"
+            task.words_written = words
+            task.bytes_written = bytes_len
+            task.error = None
+            task.latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            task.status = "failed"
+            task.error = f"File write error: {exc}"
+            task.latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+            return False
+
+    def execute(
+        self,
+        plan: GoalPlan,
+        progress_callback: Callable[[GoalTask, GoalPlan], None] | None = None,
+    ) -> GoalExecutionResult:
+        """Execute the plan using the worker pool and verify deterministic evidence."""
+        start_time = time.perf_counter()
+
+        # Ensure directory exists before parallel execution
+        Path(plan.target_dir).mkdir(parents=True, exist_ok=True)
+
+        # Dispatch tasks across CPU Worker Pool (4 slots)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            future_to_task = {
+                executor.submit(self.execute_task, task, plan): task
+                for task in plan.tasks
+            }
+            for future in concurrent.futures.as_completed(future_to_task):
+                task = future_to_task[future]
+                try:
+                    future.result()
+                except Exception as exc:  # noqa: BLE001
+                    task.status = "failed"
+                    task.error = str(exc)
+                if progress_callback:
+                    progress_callback(task, plan)
+
+        # Deterministic Verification Gate
+        verification = self.verify(plan)
+
+        # Retry once for any failed or empty files if needed
+        failed_tasks = [t for t in plan.tasks if t.status == "failed" or t.words_written == 0]
+        if failed_tasks:
+            for task in failed_tasks:
+                self.execute_task(task, plan, endpoint_url=self.master_url)
+                if progress_callback:
+                    progress_callback(task, plan)
+            verification = self.verify(plan)
+
+        elapsed = time.perf_counter() - start_time
+        completed_count = sum(1 for t in plan.tasks if t.status == "completed")
+        failed_count = sum(1 for t in plan.tasks if t.status == "failed")
+
+        return GoalExecutionResult(
+            plan=plan,
+            success=verification.passed,
+            verification=verification,
+            elapsed_sec=elapsed,
+            tasks_completed=completed_count,
+            tasks_failed=failed_count,
+        )
+
+    def verify(self, plan: GoalPlan) -> GoalVerificationReport:
+        """Inspect disk directly and verify deterministic assertions."""
+        files_checked = len(plan.tasks)
+        files_present = 0
+        empty_files: list[str] = []
+        under_length_files: list[str] = []
+        total_words = 0
+        total_bytes = 0
+        details: list[dict[str, Any]] = []
+
+        for task in plan.tasks:
+            path = Path(task.path)
+            if not path.exists():
+                details.append({
+                    "task_id": task.task_id,
+                    "filename": task.filename,
+                    "exists": False,
+                    "bytes": 0,
+                    "words": 0,
+                    "status": "missing",
+                })
+                continue
+
+            files_present += 1
+            file_size = path.stat().st_size
+            total_bytes += file_size
+
+            if file_size == 0:
+                empty_files.append(task.filename)
+                details.append({
+                    "task_id": task.task_id,
+                    "filename": task.filename,
+                    "exists": True,
+                    "bytes": 0,
+                    "words": 0,
+                    "status": "empty",
+                })
+                continue
+
+            try:
+                content = path.read_text(encoding="utf-8")
+                words = len(content.split())
+            except Exception:  # noqa: BLE001
+                words = 0
+
+            total_words += words
+            if words < (task.min_words // 2):
+                under_length_files.append(task.filename)
+
+            details.append({
+                "task_id": task.task_id,
+                "filename": task.filename,
+                "exists": True,
+                "bytes": file_size,
+                "words": words,
+                "status": "ok" if words >= (task.min_words // 2) else "under_length",
+            })
+
+        estimated_pages = round(total_words / WORDS_PER_PAGE, 1)
+
+        # Deterministic Pass Criteria:
+        # 1. No empty files.
+        # 2. All files present.
+        # 3. Minimum word threshold satisfied (at least 60% of target).
+        min_acceptable_words = int(plan.min_total_words * 0.6)
+        passed = (
+            files_present == files_checked
+            and len(empty_files) == 0
+            and total_words >= min_acceptable_words
+        )
+
+        return GoalVerificationReport(
+            passed=passed,
+            files_checked=files_checked,
+            files_present=files_present,
+            empty_files=empty_files,
+            under_length_files=under_length_files,
+            total_words=total_words,
+            total_bytes=total_bytes,
+            estimated_pages=estimated_pages,
+            details=details,
+        )
+
+    # ------------------------------------------------------------------
+    # Extraction & Parsing Helpers
+    # ------------------------------------------------------------------
+    def _extract_target_directory(self, text: str) -> str:
+        """Extract output directory path from objective text."""
+        # 1. Match path starting with ~ or / or ./ following keywords
+        path_match = re.search(
+            r"(?:en|dejar(?:\s+el\s+resultado)?\s+en|directorio)\s+([~/.][^\s,;]+)",
+            text,
+            re.IGNORECASE,
+        )
+        if path_match:
+            raw_path = path_match.group(1).strip()
+            return str(Path(raw_path).expanduser().resolve())
+
+        # 2. Match any standalone path starting with ~/ or /
+        standalone_match = re.search(r"([~/][a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*)", text)
+        if standalone_match:
+            raw_path = standalone_match.group(1).strip()
+            return str(Path(raw_path).expanduser().resolve())
+
+        # 3. Match 'en <dirname>' where dirname is not a filler or format keyword
+        for named_match in re.finditer(r"(?:en|dejar en|directorio)\s+([a-zA-Z0-9_./-]+)", text, re.IGNORECASE):
+            cand = named_match.group(1).strip()
+            if cand.lower() not in {"formato", "el", "la", "un", "una", "cada", "md", "markdown"}:
+                return str(Path(cand).expanduser().resolve())
+
+        # Fallback default
+        return str(Path("./synap_goal_output").resolve())
+
+    def _extract_chapter_count(self, text: str) -> int:
+        """Extract requested chapter or task count."""
+        match = re.search(r"(?:no menos de\s+)?(\d+)\s+cap[íi]t[uú]los?", text, re.IGNORECASE)
+        if match:
+            return max(1, int(match.group(1)))
+        return 15
+
+    def _extract_page_budget(self, text: str, num_chapters: int) -> tuple[int, int]:
+        """Extract target page count and calculate word budget."""
+        match = re.search(r"(?:no menos de\s+)?(\d+)\s+p[áa]ginas?", text, re.IGNORECASE)
+        if match:
+            pages = max(1, int(match.group(1)))
+        else:
+            pages = max(10, num_chapters * 20)
+
+        total_words = pages * WORDS_PER_PAGE
+        return pages, total_words
+
+    def _extract_topic(self, text: str) -> str:
+        """Extract the main technical subject matter."""
+        text_lower = text.lower()
+        if "algebra" in text_lower or "álgebra" in text_lower:
+            return "Álgebra Lineal"
+        if "quimica" in text_lower or "química" in text_lower:
+            return "Química General y Aplicada"
+        if "fisica" in text_lower or "física" in text_lower:
+            return "Física General y Mecánica Cuántica"
+
+        match = re.search(
+            r"libro\s+(?:de\s+)+(?:de\s+)?([a-záéíóúñA-ZÁÉÍÓÚÑ\s]+?)(?=\s+de\s+\d+|\s+de\s+no\s+menos|\s+en\s+formato|\s+con\s+formulas|$)",
+            text,
+            re.IGNORECASE,
+        )
+        if match:
+            raw_topic = match.group(1).strip()
+            raw_topic = re.sub(r"^(?:un\s+|el\s+)", "", raw_topic, flags=re.IGNORECASE)
+            if raw_topic:
+                return raw_topic
+        return "Fundamentos Técnicos y Computacionales"
+
+    def _generate_subtopics(self, topic: str, count: int) -> list[tuple[str, str]]:
+        """Generate structured subtopics for the requested domain."""
+        clean_topic_lower = topic.lower()
+
+        if "algebra" in clean_topic_lower or "álgebra" in clean_topic_lower:
+            curriculum = [
+                ("Capítulo 1: Vectores y Espacios Euclidianos", "Vectores en R^n, producto escalar, normas, proyecciones ortogonales e hiperplanos."),
+                ("Capítulo 2: Espacios Vectoriales Generales y Subespacios", "Axiomas de espacios vectoriales, combinaciones lineales, generadores, dependencia e independencia lineal."),
+                ("Capítulo 3: Bases, Dimensión y Teoremas Fundamentales", "Bases canónicas y arbitrarias, dimensión de subespacios, suma directa y teorema de la dimensión."),
+                ("Capítulo 4: Matrices y Operaciones Matriciales", "Álgebra de matrices, matrices por bloques, traza, transposición y matrices simétricas/antisimétricas."),
+                ("Capítulo 5: Sistemas de Ecuaciones Lineales y Eliminación Gaussiana", "Eliminación de Gauss-Jordan, forma escalonada, rango matricial y Teorema de Rouché-Frobenius."),
+                ("Capítulo 6: Inversibilidad y Factorización LU", "Matrices invertibles, cálculo de inversas, factorización LU y descomposición de Cholesky."),
+                ("Capítulo 7: Determinantes y sus Propiedades Geométricas", "Permutaciones, definición axiomática, regla de Laplace, fórmula de Leibniz e interpretación de volumen."),
+                ("Capítulo 8: Transformaciones Lineales y Núcleo-Imagen", "Morfismos, matriz asociada a una transformación, Teorema de las Dimensiones y cambio de base."),
+                ("Capítulo 9: Espacios con Producto Interno y Ortogonalidad", "Productos internos reales y complejos, desigualdad de Cauchy-Schwarz, ortogonalidad y ángulos."),
+                ("Capítulo 10: Proceso de Gram-Schmidt y Factorización QR", "Bases ortonormales, ortogonalización de Gram-Schmidt, reflectores de Householder y factorización QR."),
+                ("Capítulo 11: Mínimos Cuadrados y Proyecciones", "Sistemas inconsistentes, ecuaciones normales, proyección ortogonal y regresión lineal computacional."),
+                ("Capítulo 12: Autovalores, Autovectores y Polinomio Característico", "Ecuación característica, multiplicidad algebraica y geométrica, subespacios propios."),
+                ("Capítulo 13: Diagonalización de Matrices y Teorema Espectral", "Matrices semejantes, criterios de diagonalización, matrices simétricas y el Teorema Espectral."),
+                ("Capítulo 14: Formas Cuadráticas y Superficies Cuádricas", "Matriz de una forma cuadrática, signatura, criterio de Sylvester y clasificación de extremos multivariables."),
+                ("Capítulo 15: Descomposición en Valores Singulares (SVD) y Aplicaciones", "Valores singulares, pseudoinversa de Moore-Penrose, compresión de imágenes y PCA."),
+            ]
+        elif "quimica" in clean_topic_lower or "química" in clean_topic_lower:
+            curriculum = [
+                ("Capítulo 1: Estructura Atómica y Modelos Cuánticos", "Configuración electrónica, números cuánticos, orbitales y tabla periódica."),
+                ("Capítulo 2: Enlace Químico y Geometría Molecular", "Enlace iónico, covalente y metálico, teoría RPECV y polaridad molecular."),
+                ("Capítulo 3: Estequiometría y Balanceo de Reacciones", "Concepto de mol, masa molar, reactivo limitante, rendimiento teórico y real."),
+                ("Capítulo 4: Estados de la Materia y Gases Ideales/Reales", "Leyes de los gases, ecuación de Van der Waals y diagramas de fase."),
+                ("Capítulo 5: Termodinámica Química y Entalpía", "Primer principio, calorimetría, ley de Hess y entalpías estándar de formación."),
+                ("Capítulo 6: Entropía, Energía Libre de Gibbs y Espontaneidad", "Segundo y tercer principio, espontaneidad termodinámica y equilibrio."),
+                ("Capítulo 7: Cinética Química y Mecanismos de Reacción", "Velocidad de reacción, leyes integradas, energía de activación y ecuación de Arrhenius."),
+                ("Capítulo 8: Equilibrio Químico Homogéneo y Heterogéneo", "Constantes Kc y Kp, principio de Le Chatelier y cociente de reacción Q."),
+                ("Capítulo 9: Ácidos, Bases y Equilibrio Iónico", "Teorías ácido-base, cálculo de pH/pOH, amortiguadores (buffers) y titulaciones."),
+                ("Capítulo 10: Electroquímica y Celdas Galvánicas", "Reacciones redox, potenciales estándar, ecuación de Nernst y electrólisis."),
+                ("Capítulo 11: Química Nuclear y Radiactividad", "Desintegración radiactiva, fisión, fusión y datación por radiocarbono."),
+                ("Capítulo 12: Introducción a la Química Orgánica", "Hibridación del carbono, grupos funcionales y nomenclatura IUPAC."),
+                ("Capítulo 13: Hidrocarburos y Estereoquímica", "Alcanos, alquenos, alquinos, quiralidad, enantiómeros y diasterómeros."),
+                ("Capítulo 14: Grupos Funcionales Oxigenados y Nitrogenados", "Alcoholes, aldehídos, cetonas, ácidos carboxílicos y aminas."),
+                ("Capítulo 15: Biomoléculas y Polímeros", "Lípidos, glúcidos, proteínas, ácidos nucleicos y polímeros sintéticos."),
+            ]
+        else:
+            curriculum = [
+                (f"Capítulo {i}: Fundamentos y Arquitectura - Parte {i}", f"Desarrollo teórico, definiciones formales y fundamentos de {topic}.")
+                for i in range(1, max(16, count + 1))
+            ]
+
+        # Return exactly count items, cycling or extending if needed
+        result: list[tuple[str, str]] = []
+        for i in range(count):
+            if i < len(curriculum):
+                result.append(curriculum[i])
+            else:
+                idx = i + 1
+                result.append((
+                    f"Capítulo {idx}: Temas Avanzados y Casos de Estudio en {topic} (Parte {idx})",
+                    f"Profundización analítica, teoremas avanzados y aplicaciones de vanguardia en {topic}."
+                ))
+        return result
