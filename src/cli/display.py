@@ -11,6 +11,7 @@ import contextlib
 from typing import Any, Final, Iterator, Mapping
 
 from inference.client import InferenceMetrics
+from rich import box
 from rich.console import Console, Group
 from rich.live import Live
 from rich.markdown import Markdown
@@ -31,20 +32,21 @@ __all__ = [
 
 #: The Synap banner.
 BANNER_TEXT: Final[str] = r"""
-  ____              _   _____
- / ___| _ __   __ _| |_|  _ \   _ __  _ __
- \___ \| '_ \ / _` | __| | | | | '_ \| '__|
-  ___) | | | | (_| | |_| |_| | |_) | |
- |____/|_| |_|\__,_|\__|\__,_| .__/|_|
-                            |_|
+  ██████╗ ██╗   ██╗███╗   ██╗ █████╗ ██████╗ 
+ ██╔════╝ ╚██╗ ██╔╝████╗  ██║██╔══██╗██╔══██╗
+ ╚█████╗   ╚████╔╝ ██╔██╗ ██║███████║██████╔╝
+  ╚═══██╗   ╚██╔╝  ██║╚██╗██║██╔══██║██╔═══╝ 
+ ██████╔╝    ██║   ██║ ╚████║██║  ██║██║     
+ ╚═════╝     ╚═╝   ╚═╝  ╚═══╝╚═╝  ╚═╝╚═╝     
 """
 
 #: Hardware allocation summary rendered under the banner.
 HARDWARE_SUMMARY: Final[tuple[tuple[str, str], ...]] = (
-    ("CPU", "AMD Ryzen 9 9950X (16C/32T)"),
-    ("GPU", "NVIDIA RTX 4060 Ti 16 GB (Q8_0 KV cache)"),
-    ("RAM", "128 GB DDR5 — 32 GB KùzuDB pool / 16 GB HNSW"),
+    ("CPU", "AMD Ryzen 9 9950X (16C/32T) · 4x CPU Pool (:8082)"),
+    ("GPU", "NVIDIA RTX 4060 Ti 16 GB · Qwen 2.5 14B Q4_K_M (:8081)"),
+    ("RAM", "128 GB DDR5 · 32 GB KùzuDB pool · 16 GB HNSW Vector Index"),
     ("Graph", "KùzuDB in-process · USearch HNSW · DuckDB WAL"),
+    ("Engine", "Bitemporal Graph · Epistemic Grounding · Anti-Stall Guard"),
     ("Budget", "32,000 tokens (2,048 prefix / 8,192 subgraph / 17,664 buffer / 4,096 headroom)"),
 )
 
@@ -57,21 +59,28 @@ def get_console() -> Console:
 def print_banner(console: Console | None = None) -> None:
     """Render the Synap banner with the hardware allocation summary."""
     target = console if console is not None else get_console()
+    
+    hw_table = Table(box=None, show_header=False, padding=(0, 2), pad_edge=False)
+    hw_table.add_column(style="bold cyan", justify="right")
+    hw_table.add_column(style="dim white")
+    for label, value in HARDWARE_SUMMARY:
+        hw_table.add_row(label, value)
+
+    content_table = Table.grid(padding=(1, 0))
+    content_table.add_row(Text(BANNER_TEXT.strip("\n"), style="bold cyan"))
+    content_table.add_row(hw_table)
+
     target.print(
         Panel(
-            Text(BANNER_TEXT.strip("\n"), style="bold cyan"),
-            title="[bold cyan]SYNAP[/bold cyan]",
-            subtitle="[dim]Universal Reasoning Graph & Infinite Context Orchestrator[/dim]",
+            content_table,
+            title="[bold bright_white on blue] SYNAP [/] [bold cyan]Universal Reasoning Graph[/]",
+            subtitle="[bold dim cyan]Autonomous Cognitive Engine · v0.1.0[/]",
             border_style="cyan",
+            box=box.ROUNDED,
+            padding=(1, 2),
             expand=False,
         )
     )
-    table = Table.grid(padding=(0, 2))
-    table.add_column(style="bold magenta", justify="right")
-    table.add_column(style="white")
-    for label, value in HARDWARE_SUMMARY:
-        table.add_row(label, value)
-    target.print(table)
     target.print()
 
 
