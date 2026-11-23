@@ -17,6 +17,7 @@ from .tools.git_tool import GIT_CLONE_SCHEMA, GIT_INSPECT_SCHEMA, git_clone, git
 from .tools.host_cli import HOST_CLI_SCHEMA, host_cli
 from .tools.ocr import OCR_SCHEMA, ocr
 from .tools.record_dead_end import RECORD_DEAD_END_SCHEMA, record_dead_end
+from .tools.spawn_subagent import SPAWN_SUBAGENT_SCHEMA, spawn_subagent
 from .tools.web_search import (
     VERIFY_SOURCE_SCHEMA,
     WEB_SEARCH_SCHEMA,
@@ -64,6 +65,7 @@ class MCPRegistry:
         self.register("deep_reasoning", deep_reasoning, DEEP_REASONING_SCHEMA)
         self.register("ocr", ocr, OCR_SCHEMA)
         self.register("record_dead_end", record_dead_end, RECORD_DEAD_END_SCHEMA)
+        self.register("spawn_subagent", spawn_subagent, SPAWN_SUBAGENT_SCHEMA)
         self.register("git_clone", git_clone, GIT_CLONE_SCHEMA)
         self.register("git_inspect", git_inspect, GIT_INSPECT_SCHEMA)
         self.register("workspace_index", workspace_index, WORKSPACE_INDEX_SCHEMA)

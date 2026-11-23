@@ -524,3 +524,46 @@ Frame emitido (compatible con OpenAI):
 | Batería E2E de Hermes | `status: success`, sin fallos |
 
 Artefacto: `data/audit/hermes_synap_integration.json`.
+
+---
+
+## 11. Fase 6 — Subagentes efímeros en CPU
+
+### 11.1 La herramienta `spawn_subagent`
+
+`src/mcp/tools/spawn_subagent.py` delega una tarea acotada al pool de CPU
+(`http://127.0.0.1:8082`, cuatro slots concurrentes), freeing la GPU para el
+bucle de razonamiento principal.
+
+| Parámetro | Tipo | Por defecto | Notas |
+| :--- | :--- | :--- | :--- |
+| `task` | str | — | **obligatorio**; vacío ⇒ error antes de despachar |
+| `role` | str | `general_worker` | `code_auditor`, `summarizer`, `fact_checker`, `formatter`, `general_worker` |
+| `context` | str | `""` | fragmentos a los que operar (máx. 24.000 caracteres) |
+| `max_tokens` | int | 1500 | presupuesto de generación |
+| `temperature` | float | 0.2 | muestreo |
+
+Cada rol inyecta su propio *system prompt* especializado; el resultado vuelve
+estructurado:
+
+```json
+{"status": "success", "role": "code_auditor", "result": "…",
+ "latency_ms": 95.4, "worker_model": "qwen2.5-3b-instruct-q8_0"}
+```
+
+Los fallos (pool inalcanzable, HTTP 5xx, timeout) devuelven
+`{"status": "error", "error": "…"}` sin romper el bucle ReAct.
+
+### 11.2 Verificación
+
+| Comprobación | Resultado |
+| :--- | :--- |
+| `tests/test_spawn_subagent.py` | **14 tests** (validación, roles, payload, estructura del resultado, pool inalcanzable, HTTP error, timeout, registro, live) |
+| Delegación real (`code_auditor`) | identifica el off-by-one del fragmento con su causa raíz |
+| Latencia de la delegación | 2,5-10 s (modelo 3B en CPU, 16 hilos) |
+| **VRAM durante la delegación** | 12.011 → 12.011 MiB (**0 MiB adicionales**) |
+| Herramienta en el catálogo del gateway | 16 herramientas, `spawn_subagent` con sus 5 parámetros y `required: ["task"]` |
+
+El pool de CPU se lanza con `gpu_layers=0`, de modo que el proceso hereda
+`CUDA_VISIBLE_DEVICES=""` y el contexto de inferencia vive íntegro en la
+memoria del sistema.

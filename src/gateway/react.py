@@ -66,6 +66,7 @@ DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = (
     "deep_reasoning",
     "ocr",
     "record_dead_end",
+    "spawn_subagent",
     "git_clone",
     "git_inspect",
     "workspace_index",
