@@ -188,3 +188,63 @@ Anyone sizing VRAM or latency from the docs will be off by 2-4×.
 Verification: `mypy --strict` → *Success: no issues found in 91 source files*;
 `pytest -q` → **188 passed** (the previously failing test now
 passes, and the suite is green again).
+
+---
+
+## 6. Remediation executed (P0, P1, P2)
+
+### 6.1 P0 — the event loop is free and the retrieval is bounded
+
+| Change | File |
+| :--- | :--- |
+| MCP tools run on a worker thread (`asyncio.to_thread`), so a slow tool can no longer freeze the whole gateway | `src/gateway/server.py:576` |
+| A 120 s wall-clock budget closes a turn that would otherwise hang (model streaming **and** tool calls share it) | `src/gateway/server.py:66` (`MAX_REACT_TURN_SECONDS`) |
+| BM25-lite pre-filter caps the pool at 256 candidates, the hybrid lexical model shortlists 64, and only those reach the cross-encoder | `src/workspace/indexer.py:227` (`_prefilter_candidates`), `src/workspace/indexer.py:1614` (`_query_semantic`) |
+| The response now reports `candidates_scored`, `candidates_reranked` and `candidates_truncated` | `src/workspace/indexer.py:1635` |
+
+**Measured before → after** (same machine, same corpus, `scripts/staff_audit_*.py`):
+
+| Metric | Before | After | Delta |
+| :--- | --- | --- | --- |
+| `workspace_query(mode="semantic")` end to end | 59,446 ms | **726 ms** | **82× faster** |
+| `workspace_query(mode="semantic")` through the MCP registry | 69,990 ms | **739 ms** | **95× faster** |
+| `workspace_map` (full atlas of the repository root) | 1,284 ms | **18.5 ms** | 69× faster |
+| Candidates handed to the ONNX cross-encoder | 5,368 | **64** | 84× less compute |
+| Concurrent `GET /api/tools` during a semantic query | **65,090 ms** | **0.81 ms** | 132,000× → 1.7× degradation |
+| Indexed corpus of the repository root | 657 files / 5,368 chunks | **146 files / 2,244 chunks** | clones and runtime state excluded |
+| Turn wall-clock budget | none | **120 s** | bounded |
+
+The concurrency probe (`scripts/staff_audit_eventloop_probe.py`) is the
+acceptance test: it fires the heavy query and measures a trivial request in
+parallel. Baseline 0.48 ms → degraded 0.81 ms (target: < 50 ms).
+
+### 6.2 P1 — documentation drift corrected
+
+| Document | Was | Now |
+| :--- | :--- | :--- |
+| `docs/architecture/02_context_engine_and_ux_pipeline.md` | 60,000-token budget, zones 4,096/16,384/31,520/8,000, `--ctx-size 65536`, 60k KV-cache arithmetic | **32,000-token budget**, zones **2,048/8,192/17,664/4,096**, `--ctx-size 32768`, 32k KV-cache arithmetic |
+| `docs/architecture/14_universal_workspace_indexer_architecture.md` | "512 tokens, 64 overlap", "four specialized tools", "< 35 ms over 100k chunks" | **1,400 characters with 4-line overlap**, the four progressive-zoom tools (15 registered in total), **bounded two-stage retrieval (< 1 s per query)** |
+
+### 6.3 P2 — transient audit targets are out of the index
+
+`src/workspace/indexer.py` now skips, by default:
+
+* `data/audit_targets`, `lazydocker_repo` (explicit transient clones),
+* **any nested git checkout** (a directory carrying its own `.git`),
+* the runtime artifact subtrees `data/threads`, `data/uploads`,
+  `data/benchmarks`, `data/audit`, `data/workspaces` (matched on the
+  workspace-relative path, so a project's own `data/datasets` is still indexed).
+
+### 6.4 Regression tests added
+
+| Test | Guards |
+| :--- | :--- |
+| `tests/test_react_loop.py::test_tool_execution_does_not_block_the_event_loop` | The tool must run off the event-loop thread; the test fails on the pre-remediation implementation (verified by temporarily reverting it) |
+| `tests/test_react_loop.py::test_turn_deadline_closes_a_hanging_turn` | The 120 s turn budget and its notice |
+| `tests/test_workspace_indexer.py::test_semantic_query_bounds_the_cross_encoder_pool` | The candidate caps and the relevance of the bounded retrieval |
+| `tests/test_workspace_indexer.py::test_semantic_prefilter_keeps_the_relevant_candidates` | The cheap pre-filter ranks the relevant chunk first |
+| `tests/test_workspace_indexer.py::test_index_excludes_transient_clones_and_runtime_subtrees` | Clones and runtime state never enter the index |
+
+Verification: `mypy --strict` → *Success: no issues found in 91 source files*;
+`pytest -q` → **193 tests, all green** (the 16 `live`-marked cases skip when no
+gateway listens on `:8000`).
