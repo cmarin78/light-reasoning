@@ -135,6 +135,54 @@ def _request(
 # ----------------------------------------------------------------------
 # Tests
 # ----------------------------------------------------------------------
+def test_tool_execution_endpoint_does_not_block_the_event_loop() -> None:
+    """A slow tool on /api/tools/execute must run off the event loop."""
+    import threading
+    import time as time_module
+
+    from mcp.registry import default_registry
+
+    release = threading.Event()
+    tool_threads: list[int] = []
+
+    def slow_tool(**kwargs: Any) -> dict[str, Any]:
+        tool_threads.append(threading.get_ident())
+        release.wait(timeout=5.0)
+        return {"status": "success", "output": "done"}
+
+    original = default_registry.get_tool("host_cli")
+    default_registry.register("host_cli", slow_tool, {"type": "function"})
+
+    async def _run() -> float:
+        payload = json.dumps({"name": "host_cli", "arguments": {"command": "ls"}}).encode("utf-8")
+        headers = {"content-type": "application/json"}
+        task = asyncio.create_task(
+            _call("POST", "/api/tools/execute", headers=headers, body=payload)
+        )
+        await asyncio.sleep(0.2)
+        started = time_module.perf_counter()
+        await asyncio.sleep(0)
+        latency_ms = (time_module.perf_counter() - started) * 1000.0
+        release.set()
+        await task
+        return latency_ms
+
+    try:
+        latency_ms = asyncio.run(_run())
+    finally:
+        release.set()
+        if original is not None:
+            default_registry.register("host_cli", original[0], original[1])
+
+    assert tool_threads, "the tool must have been executed"
+    assert tool_threads[0] != threading.get_ident(), (
+        "the tool must not run on the event loop thread"
+    )
+    assert latency_ms < 50.0, (
+        f"the event loop was blocked for {latency_ms:.1f} ms while the tool ran"
+    )
+
+
 def test_index_serves_the_spa() -> None:
     """GET / must return the single page application."""
     status, headers, body = _request("GET", "/")
@@ -588,13 +636,13 @@ def test_enrich_with_ocr_if_needed(monkeypatch: Any = None) -> None:
     from gateway.server import _enrich_with_ocr_if_needed
 
     plain = "What is the spreading activation law?"
-    assert _enrich_with_ocr_if_needed(plain) == plain
+    assert asyncio.run(_enrich_with_ocr_if_needed(plain)) == plain
 
     already_enriched = (
         "[Attached Image: /tmp/test.png]\n"
         "[Extracted Text via OCR]:\n```\nInvoice 1234\n```\nAnalyze this"
     )
-    assert _enrich_with_ocr_if_needed(already_enriched) == already_enriched
+    assert asyncio.run(_enrich_with_ocr_if_needed(already_enriched)) == already_enriched
 
     # Test with simulated image file
     import tempfile
@@ -603,7 +651,7 @@ def test_enrich_with_ocr_if_needed(monkeypatch: Any = None) -> None:
     with tempfile.NamedTemporaryFile(suffix=".png") as tmp:
         prompt = f"[Attached Image: {tmp.name} (invoice.png)]\nAnalyze this image"
         with patch("mcp.tools.ocr.ocr", return_value={"status": "success", "text": "Total: $500.00"}):
-            enriched = _enrich_with_ocr_if_needed(prompt)
+            enriched = asyncio.run(_enrich_with_ocr_if_needed(prompt))
             assert "[Extracted Text via OCR for" in enriched
             assert "Total: $500.00" in enriched
 

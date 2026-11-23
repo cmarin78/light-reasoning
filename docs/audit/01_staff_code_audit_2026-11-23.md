@@ -248,3 +248,43 @@ parallel. Baseline 0.48 ms → degraded 0.81 ms (target: < 50 ms).
 Verification: `mypy --strict` → *Success: no issues found in 91 source files*;
 `pytest -q` → **193 tests, all green** (the 16 `live`-marked cases skip when no
 gateway listens on `:8000`).
+
+### 6.5 Residual P0 found by the p99 acceptance probe (Phase 1)
+
+The first remediation only offloaded the tool execution of the **ReAct path**
+(`_react_stream`). A stricter acceptance criterion — the **p99** of the
+concurrent latency *during* a tool execution — exposed two blocking sites that
+the original single-sample probe had missed (it only passed because the heavy
+query had become fast, not because the loop was free):
+
+| Blocking site | Symptom | Fix |
+| :--- | :--- | :--- |
+| `POST /api/tools/execute` executed the tool inline in the async handler | A 6 s `host_cli` call froze the loop: the concurrent request took **5,605 ms** | `await asyncio.to_thread(default_registry.execute, …)` (`src/gateway/server.py:1066`) |
+| `POST /api/upload` and the chat enrichment ran the OCR subprocess inline | Tesseract (20 s budget) froze the loop | `await asyncio.to_thread(ocr, …)` (`src/gateway/server.py:947`, `src/gateway/server.py:1343`); `_enrich_with_ocr_if_needed` became `async` |
+
+**After the fix** (`data/audit/staff_audit_eventloop_probe_p99.json`):
+
+| Measurement | Before | After | Budget |
+| :--- | ---: | ---: | ---: |
+| p99 of the concurrent requests during a 6 s synchronous tool | 5,605 ms | **1.08 ms** | < 200 ms |
+| p95 / max of the same distribution | — / 5,605 ms | **0.94 ms / 1.23 ms** | — |
+| p99 during the semantic workspace query | — | **11.64 ms** (33 samples) | < 200 ms |
+| Samples served during the tool execution | 1 | **150**, all HTTP 200 | — |
+
+### 6.6 Latency decomposition of the bounded semantic query
+
+The lexical filtering stage meets the < 50 ms target; the residual cost is the
+neural model itself:
+
+| Stage | Cost (2,237-chunk corpus) |
+| :--- | ---: |
+| BM25-lite pre-filter over the whole pool → 256 candidates | **5,3 ms** |
+| Hybrid lexical shortlist 256 → 64 candidates | **44,8 ms** |
+| ONNX cross-encoder over the 64 shortlisted candidates | ~723 ms (64 × 11,3 ms) |
+
+A total query budget below 50 ms would require dropping the cross-encoder
+(lexical-only ranking) or shrinking the shortlist below ~4 candidates, which
+would cost recall.
+
+New regression test: `tests/test_gateway.py::test_tool_execution_endpoint_does_not_block_the_event_loop`
+(it fails on the pre-fix implementation, verified by temporarily reverting it).

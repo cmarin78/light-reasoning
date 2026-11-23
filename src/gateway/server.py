@@ -942,7 +942,11 @@ def create_app(
             try:
                 from mcp.tools.ocr import ocr
 
-                ocr_result = ocr(str(dest_path.resolve()), language="eng+spa")
+                # Tesseract is a subprocess with a 20 s budget: it must not
+                # block the event loop.
+                ocr_result = await asyncio.to_thread(
+                    ocr, str(dest_path.resolve()), language="eng+spa"
+                )
                 if ocr_result.get("status") == "success" and ocr_result.get("text"):
                     content_snippet = str(ocr_result["text"]).strip()
             except Exception as exc:
@@ -1061,11 +1065,14 @@ def create_app(
 
         target_universe = request.universe_id or x_universe_id or "univ-default"
         session = session_manager.session()
-        result = default_registry.execute(
-            name=request.name,
-            arguments=request.arguments,
-            universe_id=target_universe,
-            session=session,
+        # The tools are synchronous and CPU-bound, so they run on a worker
+        # thread: the event loop must stay free for every other request.
+        result = await asyncio.to_thread(
+            default_registry.execute,
+            request.name,
+            request.arguments,
+            target_universe,
+            session,
         )
         return result
 
@@ -1148,7 +1155,7 @@ def create_app(
         if not last_user_msg:
             raise HTTPException(status_code=400, detail="no user message found in request")
 
-        last_user_msg = _enrich_with_ocr_if_needed(last_user_msg)
+        last_user_msg = await _enrich_with_ocr_if_needed(last_user_msg)
 
         # Sync any preceding history that is not yet in the rolling buffer.
         if len(request.messages) > 1:
@@ -1311,7 +1318,7 @@ def create_app(
     return app
 
 
-def _enrich_with_ocr_if_needed(text: str) -> str:
+async def _enrich_with_ocr_if_needed(text: str) -> str:
     """Ensure attached image paths are grounded with extracted OCR text.
 
     If the user turn mentions an attached image without an OCR extraction block,
@@ -1333,7 +1340,9 @@ def _enrich_with_ocr_if_needed(text: str) -> str:
         path = Path(img_path_str).expanduser()
         if path.is_file():
             try:
-                res = ocr(str(path.resolve()), language="eng+spa")
+                res = await asyncio.to_thread(
+                    ocr, str(path.resolve()), language="eng+spa"
+                )
                 if res.get("status") == "success" and res.get("text"):
                     extracted = str(res["text"]).strip()
                     if extracted:
