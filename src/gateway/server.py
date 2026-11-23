@@ -68,7 +68,13 @@ SAFETY_VALVE_FALLBACK: Final[str] = (
 
 #: Wall-clock budget of a single ReAct turn (model streaming + tool calls).
 #: A turn that exceeds it is closed with a notice instead of hanging a worker.
-MAX_REACT_TURN_SECONDS: Final[float] = 120.0
+MAX_REACT_TURN_SECONDS: Final[float] = 300.0
+
+#: Ceiling of the per-request turn timeout override (header or config).
+MAX_TURN_TIMEOUT_SECONDS: Final[float] = 900.0
+
+#: Floor of the per-request turn timeout override.
+MIN_TURN_TIMEOUT_SECONDS: Final[float] = 30.0
 
 #: Message streamed when the turn budget is exhausted.
 TURN_DEADLINE_NOTICE: Final[str] = (
@@ -487,6 +493,19 @@ def _is_premature_conversational_stall(text: str) -> bool:
     return bool(_STALL_PATTERNS.search(tail))
 
 
+def _tool_names(schemas: Sequence[Mapping[str, Any]] | None) -> tuple[str, ...]:
+    """Return the function names declared by a client in its tool schemas."""
+    names: list[str] = []
+    for schema in schemas or ():
+        function = schema.get("function") if isinstance(schema, Mapping) else None
+        if not isinstance(function, Mapping):
+            continue
+        name = str(function.get("name") or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
 def derive_universe(identifier: str | None) -> str:
     """Derive the universe of a turn from an external client identifier.
 
@@ -545,6 +564,8 @@ async def _react_stream(
     max_iterations: int = MAX_TOOL_ITERATIONS,
     output_constraints: OutputConstraints | None = None,
     grounding_directive: str = "",
+    external_orchestration: bool = False,
+    turn_timeout: float = MAX_REACT_TURN_SECONDS,
 ) -> AsyncGenerator[str, None]:
     """Run the autonomous ReAct loop and yield the SSE frames.
 
@@ -557,6 +578,10 @@ async def _react_stream(
     on the CPU before it reaches the client: a minor format deviation is
     sanitised, and a real violation is withheld while a correction directive
     is reinjected into the loop.
+
+    When ``external_orchestration`` is set, the client owns the tools: the
+    gateway never executes them, it forwards the calls as OpenAI
+    ``tool_calls`` deltas and lets the orchestrator run them.
     """
     user_text = str(prepared.user_text)
     # The question enters the rolling buffer once; the loop then appends the
@@ -571,14 +596,22 @@ async def _react_stream(
         prepared = session.prepare_turn(user_text, universe_id)
     # Wall-clock budget of the whole turn: the model streaming and every tool
     # call share it, so a slow tool can never hang the worker forever.
-    deadline = time.monotonic() + MAX_REACT_TURN_SECONDS
+    deadline = time.monotonic() + max(MIN_TURN_TIMEOUT_SECONDS, turn_timeout)
     for iteration in range(max_iterations + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             yield _content_frame(completion_id, created_time, model_name, TURN_DEADLINE_NOTICE)
             break
+        # An external client may declare tools the gateway knows nothing about
+        # (``terminal``, ``file_write``, …): they must be recognised by the
+        # parser so their calls are forwarded instead of streamed as text.
+        known_tools: tuple[str, ...] = tuple(default_registry.tool_names)
+        if external_orchestration:
+            known_tools = tuple(
+                dict.fromkeys((*known_tools, *_tool_names(tools)))
+            )
         parser = ToolCallStreamParser(
-            known_tools=default_registry.tool_names,
+            known_tools=known_tools,
             verify_links=not bool(getattr(session, "offline_simulation", False)),
         )
         session.client.last_tool_calls.clear()
@@ -609,9 +642,7 @@ async def _react_stream(
         calls = list(parser.calls)
         calls.extend(_openai_calls(session.client.last_tool_calls))
         if not calls:
-            clean_final = strip_tool_calls(
-                assistant_text, known_tools=default_registry.tool_names
-            )
+            clean_final = strip_tool_calls(assistant_text, known_tools=known_tools)
             # Output guardrail: the answer is checked on the CPU against the
             # declared rules. A minor format deviation is sanitised; a real
             # violation is withheld and a correction directive is reinjected.
@@ -649,7 +680,12 @@ async def _react_stream(
                         )
             # Anti-Stall Guard: If the assistant yielded by asking the human if it should continue,
             # reject the premature surrender and inject an autonomous continuation directive.
-            if iteration < max_iterations and _is_premature_conversational_stall(clean_final):
+            # External orchestrators own their own budget, so the guard is off.
+            if (
+                not external_orchestration
+                and iteration < max_iterations
+                and _is_premature_conversational_stall(clean_final)
+            ):
                 session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
                 session.record_turn(
                     "USER",
@@ -668,6 +704,20 @@ async def _react_stream(
             session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
             break
 
+        if external_orchestration:
+            # The external orchestrator owns the execution of its own tools:
+            # the call is forwarded verbatim and the turn ends here so the
+            # client can run it and send the observation back.
+            recorded = "".join(
+                f'<tool_call>{json.dumps(call.to_dict(), default=str)}</tool_call>'
+                for call in calls
+            )
+            session.record_turn("ASSISTANT", recorded, universe_id)
+            yield _tool_call_frame(
+                completion_id, created_time, model_name, calls, finish_reason="tool_calls"
+            )
+            break
+
         if iteration >= max_iterations:
             # Safety valve: the tool calls of this round are never executed, so
             # no reset frame is emitted. A reset here would wipe the answer
@@ -680,7 +730,7 @@ async def _react_stream(
                             recipe_id=rec_id, success=False, penalty_delta=1.0
                         )
             clean_safety = strip_tool_calls(
-                assistant_text, known_tools=default_registry.tool_names
+                assistant_text, known_tools=known_tools
             )
             if not clean_safety.strip():
                 # The model only emitted a dead tool call: the client would end
@@ -806,6 +856,36 @@ def _content_frame(
                 "index": 0,
                 "delta": {"content": content},
                 "finish_reason": None,
+            }
+        ],
+    }
+    return f"data: {json.dumps(event)}\n\n"
+
+
+def _tool_call_frame(
+    completion_id: str,
+    created_time: int,
+    model_name: str,
+    calls: Sequence[ToolCall],
+    finish_reason: str | None = None,
+) -> str:
+    """Render the tool calls of a turn as OpenAI-compatible SSE deltas.
+
+    External orchestrators (Hermes and any other OpenAI-compatible client)
+    own the execution of their own tools: the gateway only forwards the call.
+    """
+    event = {
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created_time,
+        "model": model_name,
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "tool_calls": [call.to_openai(index) for index, call in enumerate(calls)]
+                },
+                "finish_reason": finish_reason,
             }
         ],
     }
@@ -1290,6 +1370,7 @@ def create_app(
     async def chat_completions(
         request: ChatCompletionRequest,
         x_synap_universe: str | None = Header(default=None),
+        x_synap_turn_timeout: str | None = Header(default=None),
     ) -> Any:
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages list cannot be empty")
@@ -1340,6 +1421,23 @@ def create_app(
         # Epistemic grounding: the dotted stdlib references of the question are
         # verified with introspection. A fictional API produces a priority
         # directive for the model and a no-fabrication rule for the answer.
+        # An external orchestrator (Hermes or any OpenAI-compatible agent)
+        # owns its own tools and its own budget: the gateway only forwards the
+        # calls and never hijacks the turn.
+        external_orchestration = bool(request.tools) or target_universe.startswith(
+            EXTERNAL_UNIVERSE_PREFIX
+        )
+        turn_timeout = MAX_REACT_TURN_SECONDS
+        raw_timeout = x_synap_turn_timeout.strip() if x_synap_turn_timeout else ""
+        if raw_timeout:
+            try:
+                requested = float(raw_timeout)
+            except ValueError:
+                requested = MAX_REACT_TURN_SECONDS
+            turn_timeout = max(
+                MIN_TURN_TIMEOUT_SECONDS,
+                min(MAX_TURN_TIMEOUT_SECONDS, requested),
+            )
         grounding_directive = ""
         grounding_findings = _GROUNDER.fictitious(last_user_msg)
         if grounding_findings:
@@ -1389,6 +1487,8 @@ def create_app(
                     max_iterations,
                     output_constraints,
                     grounding_directive,
+                    external_orchestration,
+                    turn_timeout,
                 ):
                     yield frame
 
@@ -1429,6 +1529,7 @@ def create_app(
         # collected and the tool telemetry is returned in the response.
         collected_chunks: list[str] = []
         tool_events: list[dict[str, Any]] = []
+        forwarded_calls: list[dict[str, Any]] = []
         async for frame in _react_stream(
             session,
             prepared,
@@ -1442,6 +1543,8 @@ def create_app(
             max_iterations,
             output_constraints,
             grounding_directive,
+            external_orchestration,
+            turn_timeout,
         ):
             payload = frame[len("data: ") :].strip()
             try:
@@ -1461,12 +1564,23 @@ def create_app(
                 content = delta.get("content")
                 if content:
                     collected_chunks.append(str(content))
+                forwarded = delta.get("tool_calls")
+                if isinstance(forwarded, list):
+                    forwarded_calls.extend(
+                        call for call in forwarded if isinstance(call, dict)
+                    )
 
         full_content = "".join(collected_chunks)
         metrics = session.client.last_metrics
         completion_tokens = metrics.total_tokens if metrics else len(full_content.split())
         prompt_tokens = int(prepared.zone_counts.get("total_tokens", 0))
         finish_reason = metrics.finish_reason if metrics else "stop"
+        message: dict[str, Any] = {"role": "assistant", "content": full_content}
+        if forwarded_calls:
+            # The client owns the tools: the calls travel back untouched.
+            message["tool_calls"] = forwarded_calls
+            message["content"] = full_content or None
+            finish_reason = "tool_calls"
 
         response_body = {
             "id": completion_id,
@@ -1476,10 +1590,7 @@ def create_app(
             "choices": [
                 {
                     "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": full_content,
-                    },
+                    "message": message,
                     "finish_reason": finish_reason,
                 }
             ],

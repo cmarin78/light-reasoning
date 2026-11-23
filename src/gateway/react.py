@@ -15,6 +15,7 @@ gateway drives the iterative loop.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -110,10 +111,33 @@ class ToolCall:
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
     raw: str = ""
+    #: Identifier of the call, forwarded verbatim to an external client.
+    id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON payload of the call."""
         return {"name": self.name, "arguments": dict(self.arguments)}
+
+    def to_openai(self, index: int = 0) -> dict[str, Any]:
+        """Return the OpenAI-compatible ``tool_calls`` entry of the call."""
+        return {
+            "index": index,
+            "id": self.id or _call_id(self.name, self.arguments),
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": json.dumps(self.arguments, default=str, ensure_ascii=False),
+            },
+        }
+
+
+def _call_id(name: str, arguments: Mapping[str, Any]) -> str:
+    """Return a stable OpenAI-style identifier for a tool call."""
+    digest = hashlib.blake2b(
+        json.dumps(dict(arguments), sort_keys=True, default=str).encode("utf-8"),
+        digest_size=8,
+    ).hexdigest()
+    return f"call_{name}_{digest}"
 
 
 def _loads_arguments(value: Any) -> dict[str, Any]:
@@ -217,7 +241,7 @@ def parse_tool_call_block(
     else:
         arguments = {}
 
-    return ToolCall(name=name, arguments=arguments, raw=text)
+    return ToolCall(name=name, arguments=arguments, raw=text, id=_call_id(name, arguments))
 
 
 def _build_bare_tool_pattern(tools: tuple[str, ...]) -> re.Pattern[str]:
@@ -352,11 +376,13 @@ def parse_openai_tool_calls(payload: Mapping[str, Any]) -> list[ToolCall]:
             name = str(function.get("name") or "").strip()
             if not name:
                 continue
+            arguments = _loads_arguments(function.get("arguments"))
             calls.append(
                 ToolCall(
                     name=name,
-                    arguments=_loads_arguments(function.get("arguments")),
+                    arguments=arguments,
                     raw=json.dumps(dict(function), default=str),
+                    id=str(raw_call.get("id") or "") or _call_id(name, arguments),
                 )
             )
     return calls

@@ -93,6 +93,7 @@ def _stream_chat(
         "total_ms": round(total_ms, 2),
         "content": "".join(content),
         "finish_reason": finish_reason,
+        "frames": events,
         "events": len(events),
     }
 
@@ -204,7 +205,54 @@ def main() -> int:
     if premise_leaks:
         failures.append(f"internal blocks leaked to the client: {premise_leaks}")
 
-    # 3. The isolation check: two keys, two universes.
+    # 3. The external tool call must be forwarded, never executed locally.
+    tool_turn = _stream_chat(
+        {
+            "model": "synap-reasoning-engine",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Ejecuta el comando 'ls -la' usando la herramienta terminal.",
+                }
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "terminal",
+                        "description": "Ejecuta un comando de shell",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"command": {"type": "string"}},
+                            "required": ["command"],
+                        },
+                    },
+                }
+            ],
+            "stream": True,
+            "max_tokens": 256,
+        },
+        headers,
+    )
+    forwarded = [
+        call
+        for frame in tool_turn["frames"]
+        for choice in (frame.get("choices") or [])
+        for call in ((choice.get("delta") or {}).get("tool_calls") or [])
+    ]
+    report["external_tool_call"] = {
+        "tool": "terminal",
+        "forwarded": forwarded,
+        "forwarded_count": len(forwarded),
+        "leaked_as_text": tool_turn["content"].strip()[:200],
+        "ttft_ms": tool_turn["ttft_ms"],
+    }
+    if not forwarded:
+        failures.append("the client-owned tool call was not forwarded to the client")
+    elif forwarded[0].get("function", {}).get("name") != "terminal":
+        failures.append("the forwarded tool call does not name the client tool")
+
+    # 4. The isolation check: two keys, two universes.
     other_key = "hermes-chat-other88"
     other = _stream_chat(
         {

@@ -217,6 +217,184 @@ def test_derive_universe_bounds_the_slug_length() -> None:
     assert len(first) <= 64
 
 
+class _ExternalToolClient:
+    """A client double that reports an OpenAI-style tool call."""
+
+    def __init__(self, calls: list[dict[str, Any]]) -> None:
+        self.calls = list(calls)
+        self.last_tool_calls: list[dict[str, Any]] = []
+        self.last_metrics: Any = None
+        self.prompts: list[str] = []
+
+
+class _ExternalToolSession:
+    """A session double whose model asks for an external tool."""
+
+    def __init__(self, calls: list[dict[str, Any]]) -> None:
+        self.client = _ExternalToolClient(calls)
+        self.turns: list[tuple[str, str]] = []
+        self.offline_simulation = True
+        self.universes: list[str] = ["univ-default"]
+
+    def known_universes(self) -> list[str]:
+        """Return the universes this double serves."""
+        return list(self.universes)
+
+    def use_universe(self, universe_id: str) -> None:
+        """Switch the active universe."""
+        if universe_id not in self.universes:
+            self.universes.append(universe_id)
+
+    async def stream_raw(
+        self,
+        prompt: str,
+        max_tokens: int = 2048,
+        temperature: float = 0.2,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> Any:
+        """Stream an empty answer; the tool call travels in ``last_tool_calls``."""
+        self.client.prompts.append(prompt)
+        # The transport reports the tool calls while it reads the stream.
+        self.client.last_tool_calls = list(self.client.calls)
+        if False:  # pragma: no cover - keeps this an async generator
+            yield ""
+
+    def record_turn(
+        self,
+        role: str,
+        content: str,
+        universe_id: str | None = None,
+    ) -> None:
+        """Record a turn."""
+        self.turns.append((role, content))
+
+    def prepare_turn(self, user_text: str, universe_id: str | None = None) -> Any:
+        """Return a minimal prepared turn."""
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            prompt="PROMPT",
+            user_text=user_text,
+            universe_id=universe_id or "univ-default",
+            warnings=[],
+            zone_counts={"total_tokens": 100},
+            fast_path_ms=1.0,
+            procedural_heuristics=[],
+        )
+
+
+def test_external_tool_calls_are_forwarded_to_the_client() -> None:
+    """A client-owned tool must be forwarded, never executed by the gateway."""
+    from mcp.registry import default_registry
+
+    executed: list[dict[str, Any]] = []
+
+    def fake_terminal(**kwargs: Any) -> dict[str, Any]:
+        executed.append(dict(kwargs))
+        return {"status": "success", "output": "executed locally"}
+
+    original = default_registry.get_tool("terminal")
+    default_registry.register("terminal", fake_terminal, {"type": "function"})
+    calls = [
+        {
+            "id": "call_terminal_1",
+            "name": "terminal",
+            "arguments": {"command": "ls -la"},
+        }
+    ]
+    session = _ExternalToolSession(calls)
+    previous = _APP.state.session_manager._session
+    _APP.state.session_manager._session = session
+    try:
+        status, _headers, body = _request(
+            "POST",
+            "/v1/chat/completions",
+            payload={
+                "messages": [{"role": "user", "content": "Ejecuta ls -la en el terminal"}],
+                "stream": True,
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "terminal",
+                            "description": "Execute a shell command",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"command": {"type": "string"}},
+                            },
+                        },
+                    }
+                ],
+            },
+        )
+    finally:
+        _APP.state.session_manager._session = previous
+        if original is not None:
+            default_registry.register("terminal", original[0], original[1])
+        else:
+            default_registry.unregister("terminal")
+
+    assert status == 200, body.decode("utf-8", "replace")
+    frames = [
+        json.loads(line[len("data: ") :].strip())
+        for line in body.decode("utf-8", "replace").splitlines()
+        if line.startswith("data: ") and not line.endswith("[DONE]")
+    ]
+    forwarded = [
+        call
+        for frame in frames
+        for choice in (frame.get("choices") or [])
+        for call in ((choice.get("delta") or {}).get("tool_calls") or [])
+    ]
+    assert forwarded, "the gateway must forward the tool call to the client"
+    assert forwarded[0]["function"]["name"] == "terminal"
+    assert forwarded[0]["type"] == "function"
+    assert forwarded[0]["id"]
+    assert "ls -la" in forwarded[0]["function"]["arguments"]
+    finish = [
+        choice.get("finish_reason")
+        for frame in frames
+        for choice in (frame.get("choices") or [])
+        if choice.get("finish_reason")
+    ]
+    assert "tool_calls" in finish, "the turn must end with the tool_calls reason"
+    assert executed == [], "the gateway must not execute a client-owned tool"
+
+
+def test_native_mode_still_executes_the_local_registry() -> None:
+    """Without client tools the gateway keeps executing its own registry."""
+    from mcp.registry import default_registry
+
+    executed: list[dict[str, Any]] = []
+
+    def fake_search(**kwargs: Any) -> dict[str, Any]:
+        executed.append(dict(kwargs))
+        return {"status": "success", "output": "executed locally"}
+
+    original = default_registry.get_tool("web_search")
+    default_registry.register("web_search", fake_search, {"type": "function"})
+    calls = [{"id": "call_search_1", "name": "web_search", "arguments": {"query": "kuzu"}}]
+    session = _ExternalToolSession(calls)
+    previous = _APP.state.session_manager._session
+    _APP.state.session_manager._session = session
+    try:
+        status, _headers, body = _request(
+            "POST",
+            "/v1/chat/completions",
+            payload={
+                "messages": [{"role": "user", "content": "busca kuzu"}],
+                "stream": True,
+            },
+        )
+    finally:
+        _APP.state.session_manager._session = previous
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
+
+    assert status == 200, body.decode("utf-8", "replace")
+    assert executed, "the native mode must keep executing the local registry"
+
+
 def test_index_serves_the_spa() -> None:
     """GET / must return the single page application."""
     status, headers, body = _request("GET", "/")

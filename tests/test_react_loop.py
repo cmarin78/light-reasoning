@@ -802,8 +802,8 @@ def test_turn_deadline_closes_a_hanging_turn() -> None:
     """A turn whose budget is exhausted must close with a notice, not hang."""
     from gateway.server import MAX_REACT_TURN_SECONDS, TURN_DEADLINE_NOTICE
 
-    check(MAX_REACT_TURN_SECONDS == 120.0, "the turn budget must be 120 seconds")
-    check("120 s" in TURN_DEADLINE_NOTICE, "the notice must state the budget")
+    check(MAX_REACT_TURN_SECONDS == 300.0, "the turn budget must be 300 seconds")
+    check("300 s" in TURN_DEADLINE_NOTICE, "the notice must state the budget")
 
 
 def test_stream_parser_strips_dead_markdown_links() -> None:

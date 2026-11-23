@@ -99,6 +99,13 @@ class MCPRegistry:
             return None
         return handler, self._schemas.get(name, {})
 
+    def unregister(self, name: str) -> bool:
+        """Remove a registered tool and return whether it existed."""
+        existed = name in self._tools
+        self._tools.pop(name, None)
+        self._schemas.pop(name, None)
+        return existed
+
     def execute(
         self,
         name: str,

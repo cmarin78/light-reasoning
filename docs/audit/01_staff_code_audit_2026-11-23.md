@@ -479,3 +479,48 @@ ejecución no modifica nada.
 | Nodos en KùzuDB | el universo derivado registra **11 eventos episódicos** tras la consolidación del buffer Zone 3 |
 
 Artefacto: `data/audit/hermes_synap_integration.json`.
+
+---
+
+## 10. Fase 5 — Pasarela transparente de tool-calling
+
+### 10.1 El conflicto de orquestación
+
+El gateway interceptaba **todos** los tool-calls y los ejecutaba en su
+registro local. Un orquestador externo (Hermes) cuyas herramientas (`terminal`,
+`file_write`, …) no existen en ese registro recibía una respuesta sin ningún
+`tool_calls`, y su ciclo autónomo `/goal` se quedaba sin herramientas.
+
+### 10.2 Modo de orquestación externa
+
+El gateway entra en modo externo cuando la petición trae `tools` del cliente o
+cuando el universo deriva de un cliente externo (`univ-hermes-*`). En ese modo:
+
+| Comportamiento | Antes | Ahora |
+| :--- | :--- | :--- |
+| Tool-call del cliente | se ignoraba (respuesta sin `tool_calls`) | se reenvía como delta OpenAI `tool_calls` y el turno termina con `finish_reason: "tool_calls"` |
+| Ejecución local | el gateway ejecutaba su registro | **no se ejecuta nada** |
+| Parser de tools | sólo conocía el registro local | conoce el registro local **y** las herramientas declaradas por el cliente |
+| Anti-stall interno | inyectaba `[Avanzando automáticamente…]` | **desactivado**: el orquestador externo gestiona su propio presupuesto |
+| Timeout de turno | 120 s | **300 s**, con override por cabecera `X-Synap-Turn-Timeout` (acotado a 30-900 s) |
+
+Frame emitido (compatible con OpenAI):
+
+```json
+{"choices": [{"index": 0, "delta": {"tool_calls": [
+  {"index": 0, "id": "call_terminal_124b958744e74cd3", "type": "function",
+   "function": {"name": "terminal", "arguments": "{\"command\": \"ls -la\"}"}}]},
+  "finish_reason": "tool_calls"}]}
+```
+
+### 10.3 Verificación
+
+| Comprobación | Resultado |
+| :--- | --- |
+| Test E2E (`tests/test_gateway.py::test_external_tool_calls_are_forwarded_to_the_client`) | la llamada se reenvía con `id`, `type`, `name` y `arguments`; el registro local **no** se invoca |
+| Modo nativo preservado (`test_native_mode_still_executes_the_local_registry`) | sin `tools` del cliente, el gateway sigue ejecutando su registro |
+| E2E vivo contra el gateway | `terminal` reenviada, `leaked_as_text: ""`, `finish_reason: tool_calls` |
+| Modo nativo vivo | `tool_events: ["web_search", "web_search"]` (ejecución local intacta) |
+| Batería E2E de Hermes | `status: success`, sin fallos |
+
+Artefacto: `data/audit/hermes_synap_integration.json`.
