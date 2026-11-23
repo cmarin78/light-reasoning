@@ -1698,7 +1698,9 @@ def _render_status(
     )
 
     # 6. Cognitive Storage
-    db_exists = os.path.isdir(db_path)
+    # The KùzuDB database is a single file (or a directory in some versions),
+    # so the probe must accept both shapes instead of reporting "absent".
+    db_exists = os.path.exists(db_path)
     wal_exists = os.path.isfile(DEFAULT_WAL_PATH)
     storage_desc = f"KùzuDB: {'present' if db_exists else 'absent'} | DuckDB WAL: {'present' if wal_exists else 'absent'}"
     table.add_row("Cognitive Storage", db_path, "[bold green]READY[/bold green]", storage_desc)

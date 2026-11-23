@@ -78,6 +78,16 @@ class FakeSession:
     scripts: list[str] = field(default_factory=list)
     turns: list[tuple[str, str]] = field(default_factory=list)
     client: FakeClient = field(default_factory=FakeClient)
+    universes: list[str] = field(default_factory=lambda: ["univ-default"])
+
+    def known_universes(self) -> list[str]:
+        """Return the universes this double serves."""
+        return list(self.universes)
+
+    def use_universe(self, universe_id: str) -> None:
+        """Switch the active universe."""
+        if universe_id not in self.universes:
+            self.universes.append(universe_id)
 
     async def stream_raw(
         self,
@@ -692,7 +702,7 @@ def test_endpoint_streams_the_tool_events() -> None:
         app.state.session_manager._session = session
 
         async def _post() -> list[dict[str, Any]]:
-            import httpx  # type: ignore[import-not-found]
+            import httpx
 
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

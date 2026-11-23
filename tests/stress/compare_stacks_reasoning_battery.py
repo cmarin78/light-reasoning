@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-PROBLEMS = [
+PROBLEMS: list[dict[str, Any]] = [
     {
         "id": "logic_chairs",
         "title": "Constraint Satisfaction (5 Sillas)",

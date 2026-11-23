@@ -240,6 +240,21 @@ def test_cli_cluster_status(workdir: str) -> None:
     check("Cognitive Storage" in result.output, "status must show storage")
 
 
+def test_cli_cluster_status_reports_an_existing_database_file(workdir: str) -> None:
+    """An existing KùzuDB database file must be reported as present, not absent."""
+    paths = _paths(workdir)
+    db_file = Path(paths["db"])
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    db_file.write_bytes(b"kuzu-database-placeholder")
+    result = runner.invoke(app, ["status", "--db-path", paths["db"]])
+    check(result.exit_code == 0, f"synap status exited with {result.exit_code}: {result.output}")
+    check(
+        "KùzuDB: absent" not in result.output,
+        "an existing database file must not be reported as absent",
+    )
+    check("KùzuDB: present" in result.output, "the database must be reported as present")
+
+
 def test_hermes_tui_integration(tmp_path: Any = None) -> None:
     """Ensure Hermes profile provisioning and launch invocation work."""
     from unittest.mock import patch
