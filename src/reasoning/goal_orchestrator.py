@@ -340,26 +340,150 @@ class GoalOrchestrator:
         self.cpu_speed = max(0.01, float(cpu_speed))
 
     def decompose(self, objective: str) -> GoalPlan:
-        """Decompose an objective string into a structured GoalPlan.
+        """Decompose an objective into a structured goal plan.
 
-        Extracts target directory, chapter/task count, word/page budgets,
-        and builds individual task specifications.
+        Uses LLM reasoning decomposition via GPU Master (:8081, Qwen 14B) when available.
+        Falls back to deterministic domain-agnostic parsing if the model is offline.
         """
         clean_obj = objective.strip()
 
+        # 1. Try dynamic reasoning decomposition via GPU Master
+        reasoning_plan = self._decompose_with_reasoning(clean_obj)
+        if reasoning_plan is not None:
+            return reasoning_plan
+
+        # 2. Deterministic domain-agnostic fallback
+        return self._decompose_deterministic(clean_obj)
+
+    def _decompose_with_reasoning(self, objective: str) -> GoalPlan | None:
+        """Use GPU Master (:8081, Qwen 14B) to reason over and decompose any arbitrary objective."""
+        payload = {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Eres el Arquitecto de Planificación de Synap. Tu rol es analizar cualquier objetivo "
+                        "complejo de redacción técnica, académica o literaria, y estructurar un plan de ejecución riguroso.\n"
+                        "Responde ÚNICAMENTE con un objeto JSON válido con este esquema exacto:\n"
+                        "{\n"
+                        '  "topic": "Nombre preciso y profesional del tema principal",\n'
+                        '  "target_dir": "Ruta solicitada por el usuario (o null si no especificó)",\n'
+                        '  "estimated_pages": número entero de páginas pedidas o inferidas,\n'
+                        '  "num_chapters": cantidad lógica de capítulos acorde a la extensión,\n'
+                        '  "chapters": [\n'
+                        '    {"title": "Capítulo 1: [Título temático específico]", "focus": "[Eje temático detallado y conceptos clave]"}\n'
+                        "  ]\n"
+                        "}"
+                    ),
+                },
+                {"role": "user", "content": objective},
+            ],
+            "temperature": 0.1,
+            "max_tokens": 1024,
+        }
+        try:
+            req = urllib.request.Request(
+                f"{self.master_url}/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12.0) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+                choices = res.get("choices") or []
+                if not choices:
+                    return None
+                raw = str(choices[0].get("message", {}).get("content") or "").strip()
+                clean = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.MULTILINE)
+                clean = re.sub(r"\s*```$", "", clean, flags=re.MULTILINE).strip()
+                parsed = json.loads(clean)
+
+                topic = str(parsed.get("topic") or "").strip()
+                if not topic:
+                    return None
+
+                target_dir_raw = parsed.get("target_dir")
+                if target_dir_raw and str(target_dir_raw).lower() != "null":
+                    target_dir = str(Path(target_dir_raw).expanduser().resolve())
+                else:
+                    target_dir = self._extract_target_directory(objective)
+
+                pages = int(parsed.get("estimated_pages") or 50)
+                if pages <= 0:
+                    pages = 50
+                min_words = pages * WORDS_PER_PAGE
+
+                chapters_data = parsed.get("chapters") or []
+                if not isinstance(chapters_data, list) or not chapters_data:
+                    return None
+
+                num_chapters = len(chapters_data)
+                words_per_chapter = max(1000, min_words // num_chapters)
+
+                plan_header = (
+                    f"{SHARED_AUTHOR_PREFIX}"
+                    f"Tema de la obra: {topic}\n"
+                    f"Longitud mínima requerida: no menos de {words_per_chapter} palabras. "
+                    f"No resumas ni uses placeholders.\n"
+                )
+
+                tasks: list[GoalTask] = []
+                for i, ch in enumerate(chapters_data, start=1):
+                    raw_title = str(ch.get("title") or f"Capítulo {i:02d}: {topic}").strip()
+                    if not re.match(r"^Cap[íi]tulo\s+\d+", raw_title, re.IGNORECASE):
+                        ch_title = f"Capítulo {i}: {raw_title}"
+                    else:
+                        ch_title = raw_title
+                    ch_focus = str(ch.get("focus") or f"Desarrollo analítico y riguroso de {topic}.").strip()
+                    fn = f"capitulo_{i:02d}.md"
+                    fp = str(Path(target_dir) / fn)
+                    prompt = (
+                        f"{plan_header}"
+                        f"## Capítulo: {ch_title}\n"
+                        f"Eje temático principal: {ch_focus}\n"
+                    )
+                    tasks.append(
+                        GoalTask(
+                            task_id=f"task_{i:02d}",
+                            title=ch_title,
+                            filename=fn,
+                            prompt=prompt,
+                            path=fp,
+                            min_words=words_per_chapter,
+                        )
+                    )
+
+                return GoalPlan(
+                    objective=objective.strip(),
+                    topic=topic,
+                    target_dir=target_dir,
+                    tasks=tasks,
+                    min_total_files=num_chapters,
+                    min_total_words=min_words,
+                    estimated_pages=pages,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Reasoning-based goal decomposition bypassed: %s", exc)
+            return None
+
+    def _decompose_deterministic(self, clean_obj: str) -> GoalPlan:
+        """Deterministic domain-agnostic decomposition fallback."""
         # 1. Extract Target Directory
         target_dir = self._extract_target_directory(clean_obj)
 
-        # 2. Extract Chapter Count
-        num_chapters = self._extract_chapter_count(clean_obj)
+        # 2. Strip directory clause from prompt to isolate topic and parameters
+        obj_without_dir = self._strip_directory_clause(clean_obj)
 
         # 3. Extract Page and Word Budgets
-        min_pages, min_words = self._extract_page_budget(clean_obj, num_chapters)
+        min_pages, min_words = self._extract_page_budget(obj_without_dir)
 
-        # 4. Extract Topic
-        topic = self._extract_topic(clean_obj)
+        # 4. Extract Chapter Count (using min_pages if unspecified)
+        num_chapters = self._extract_chapter_count(obj_without_dir, min_pages)
 
-        # 5. Build Sub-Tasks
+        # 5. Extract Topic from clean prompt
+        topic = self._extract_topic(obj_without_dir)
+
+        # 6. Build Sub-Tasks
         words_per_chapter = max(1000, min_words // num_chapters)
         tasks: list[GoalTask] = []
 
@@ -1089,116 +1213,179 @@ class GoalOrchestrator:
         # Fallback default
         return str(Path("./synap_goal_output").resolve())
 
-    def _extract_chapter_count(self, text: str) -> int:
-        """Extract requested chapter or task count."""
-        match = re.search(r"(?:no menos de\s+)?(\d+)\s+cap[íi]t[uú]los?", text, re.IGNORECASE)
+    def _strip_directory_clause(self, text: str) -> str:
+        """Strip directory paths and location clauses from objective text."""
+        # 1. Match 'en el directorio <path>', 'dejar en <path>', 'en <path>'
+        stripped = re.sub(
+            r"(?:en(?:\s+el)?\s+directorio|dejar(?:\s+el\s+resultado)?\s+en)\s+[~/.][^\s,;]+",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        stripped = re.sub(
+            r"\s+en\s+[~/][a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*",
+            "",
+            stripped,
+            flags=re.IGNORECASE,
+        )
+        stripped = re.sub(
+            r"\s+en\s+el\s+directorio\s+[a-zA-Z0-9_./-]+",
+            "",
+            stripped,
+            flags=re.IGNORECASE,
+        )
+        return stripped.strip()
+
+    def _extract_chapter_count(self, text: str, min_pages: int = 50) -> int:
+        """Extract requested chapter or task count, or derive a balanced count from pages."""
+        match = re.search(
+            r"(?:no menos de\s+)?(\d+)\s+(?:cap[íi]t[uú]los?|secciones?|partes?|m[oó]dulos?)",
+            text,
+            re.IGNORECASE,
+        )
         if match:
             return max(1, int(match.group(1)))
+
+        # When chapters/sections are not explicitly specified, derive a balanced count from page volume
+        if min_pages <= 5:
+            return 1
+        if min_pages <= 15:
+            return 3
+        if min_pages <= 35:
+            return 5
+        if min_pages <= 60:
+            return 8
+        if min_pages <= 120:
+            return 10
         return 15
 
-    def _extract_page_budget(self, text: str, num_chapters: int) -> tuple[int, int]:
+    def _extract_page_budget(self, text: str) -> tuple[int, int]:
         """Extract target page count and calculate word budget."""
         match = re.search(r"(?:no menos de\s+)?(\d+)\s+p[áa]ginas?", text, re.IGNORECASE)
         if match:
             pages = max(1, int(match.group(1)))
         else:
-            pages = max(10, num_chapters * 20)
+            pages = 50
 
         total_words = pages * WORDS_PER_PAGE
         return pages, total_words
 
     def _extract_topic(self, text: str) -> str:
-        """Extract the main technical subject matter."""
-        text_lower = text.lower()
-        if "calculo" in text_lower or "cálculo" in text_lower:
-            return "Cálculo Diferencial e Integral"
-        if "algebra" in text_lower or "álgebra" in text_lower:
-            return "Álgebra Lineal"
-        if "quimica" in text_lower or "química" in text_lower:
-            return "Química General y Aplicada"
-        if "fisica" in text_lower or "física" in text_lower:
-            return "Física General y Mecánica Cuántica"
-
-        match = re.search(
-            r"(?:libro|gu[íi]a(?:\s+de\s+estudio)?|manual|curso|tratado)\s+(?:de\s+)+(?:de\s+)?([a-záéíóúñA-ZÁÉÍÓÚÑ\s]+?)(?=\s+de\s+\d+|\s+de\s+no\s+menos|\s+en\s+formato|\s+con\s+formulas|$)",
+        """Extract the main technical subject matter from prompt without directory paths."""
+        # 1. Subject markers: "sobre el vector gradiente", "acerca de X", "del tema X"
+        subject_match = re.search(
+            r"(?:sobre|acerca\s+de|del\s+tema|centrado\s+en)\s+(?:el\s+|la\s+|los\s+|las\s+|un\s+|una\s+)?([a-zA-ZáéíóúÁÉÍÓÚñÑ0-9\s_-]+?)(?=\s+con\s+rigor|\s+con\s+|\s+en\s+formato|\s+de\s+\d+|\s+en\s+el\s+directorio|$|\.|\,)",
             text,
             re.IGNORECASE,
         )
-        if match:
-            raw_topic = match.group(1).strip()
-            raw_topic = re.sub(r"^(?:un\s+|el\s+|una\s+|la\s+)", "", raw_topic, flags=re.IGNORECASE)
-            if raw_topic:
-                return raw_topic
-        return "Fundamentos Técnicos y Computacionales"
+        if subject_match:
+            candidate = subject_match.group(1).strip()
+            candidate = re.sub(r"\s+(?:en|con|de|para)$", "", candidate, flags=re.IGNORECASE).strip()
+            if len(candidate) >= 3:
+                return candidate.title()
+
+        # 2. Document markers: "libro de X", "guía de X", "manual de X", "texto de X"
+        doc_match = re.search(
+            r"(?:libro|gu[íi]a(?:\s+de\s+estudio)?|manual|curso|tratado|texto|ensayo|monograf[íi]a|documentaci[óo]n)\s+(?:de\s+|sobre\s+)+([a-zA-ZáéíóúÁÉÍÓÚñÑ0-9\s_-]+?)(?=\s+de\s+\d+|\s+con\s+|\s+en\s+formato|\s+en\s+el\s+directorio|$|\.|\,)",
+            text,
+            re.IGNORECASE,
+        )
+        if doc_match:
+            raw_topic = doc_match.group(1).strip()
+            raw_topic = re.sub(r"^(?:un\s+|el\s+|una\s+|la\s+|de\s+)", "", raw_topic, flags=re.IGNORECASE)
+            raw_topic = re.sub(r"\s+(?:en|con|de|para)$", "", raw_topic, flags=re.IGNORECASE).strip()
+            if len(raw_topic) >= 3:
+                return raw_topic.title()
+
+        return "Desarrollo Temático y Especializado"
+
+    def _generate_subtopics_from_llm(self, topic: str, count: int) -> list[tuple[str, str]] | None:
+        """Query GPU Master (:8081) to generate a tailored chapter outline for any topic."""
+        payload = {
+            "model": "Qwen2.5-14B-Instruct-Q4_K_M",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        f"Eres un decano universitario y autor académico senior. "
+                        f"Genera una estructura de {count} capítulos para una obra rigurosa sobre el tema solicitado. "
+                        f"Responde ÚNICAMENTE con un array JSON de {count} objetos con el formato: "
+                        f"[{{\"title\": \"Capítulo 1: ...\", \"focus\": \"...\"}}]"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Tema: {topic} ({count} capítulos con rigor académico y demostraciones)",
+                },
+            ],
+            "temperature": 0.2,
+            "max_tokens": 1024,
+        }
+        try:
+            req = urllib.request.Request(
+                f"{self.master_url}/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                choices = data.get("choices") or []
+                if choices:
+                    raw_content = str(choices[0].get("message", {}).get("content") or "").strip()
+                    clean_json = re.sub(r"^```(?:json)?\s*", "", raw_content, flags=re.MULTILINE)
+                    clean_json = re.sub(r"\s*```$", "", clean_json, flags=re.MULTILINE).strip()
+                    parsed = json.loads(clean_json)
+                    if isinstance(parsed, list) and len(parsed) >= count:
+                        return [
+                            (
+                                str(item.get("title", f"Capítulo {idx}: {topic}")),
+                                str(item.get("focus", "Desarrollo teórico y riguroso.")),
+                            )
+                            for idx, item in enumerate(parsed[:count], start=1)
+                        ]
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Dynamic LLM outline generation failed: %s", exc)
+        return None
 
     def _generate_subtopics(self, topic: str, count: int) -> list[tuple[str, str]]:
-        """Generate structured subtopics for the requested domain."""
-        clean_topic_lower = topic.lower()
+        """Generate structured subtopics for any requested domain, dynamic via LLM or progressive fallback."""
+        llm_outline = self._generate_subtopics_from_llm(topic, count)
+        if llm_outline:
+            return llm_outline
 
-        if "calculo" in clean_topic_lower or "cálculo" in clean_topic_lower:
-            curriculum = [
-                ("Capítulo 1: Funciones Reales, Límites y Continuidad", "Definición épsilon-delta, límites laterales, infinitos, asíntotas y teoremas de continuidad."),
-                ("Capítulo 2: La Derivada y la Razón de Cambio", "Definición formal como límite del cociente incremental, interpretación geométrica y diferenciabilidad."),
-                ("Capítulo 3: Reglas de Derivación y Regla de la Cadena", "Derivadas algebraicas, trigonométricas, exponenciales, logarítmicas, derivación implícita y regla de la cadena."),
-                ("Capítulo 4: Teoremas Fundamentales del Cálculo Diferencial", "Teorema de Rolle, Teorema del Valor Medio de Lagrange, Teorema de Cauchy y Regla de L'Hôpital."),
-                ("Capítulo 5: Análisis de Funciones y Optimización", "Monotonía, puntos críticos, concavidad, puntos de inflexión y resolución de problemas de optimización."),
-                ("Capítulo 6: La Integral Indefinida y Métodos de Integración", "Primitivas, sustitución u, integración por partes, fracciones simples y sustituciones trigonométricas."),
-                ("Capítulo 7: La Integral Definida y Sumas de Riemann", "Construcción formal de Riemann, integrabilidad, propiedades de la integral y Teorema del Valor Medio para integrales."),
-                ("Capítulo 8: Teorema Fundamental del Cálculo y Aplicaciones Geométricas", "Primera y segunda parte del TFC, cálculo de áreas planas, longitud de arco y volúmenes de revolución."),
-                ("Capítulo 9: Integrales Impropias y Ecuaciones Diferenciales Ordinarias", "Límites infinitos de integración, discontinuidades, ecuaciones diferenciales separables y modelos de crecimiento."),
-                ("Capítulo 10: Sucesiones, Series Numéricas y Series de Taylor", "Criterios de convergencia, series de potencias, radio de convergencia y desarrollo en series de Taylor y Maclaurin."),
-            ]
-        elif "algebra" in clean_topic_lower or "álgebra" in clean_topic_lower:
-            curriculum = [
-                ("Capítulo 1: Vectores y Espacios Euclidianos", "Vectores en R^n, producto escalar, normas, proyecciones ortogonales e hiperplanos."),
-                ("Capítulo 2: Espacios Vectoriales Generales y Subespacios", "Axiomas de espacios vectoriales, combinaciones lineales, generadores, dependencia e independencia lineal."),
-                ("Capítulo 3: Bases, Dimensión y Teoremas Fundamentales", "Bases canónicas y arbitrarias, dimensión de subespacios, suma directa y teorema de la dimensión."),
-                ("Capítulo 4: Matrices y Operaciones Matriciales", "Álgebra de matrices, matrices por bloques, traza, transposición y matrices simétricas/antisimétricas."),
-                ("Capítulo 5: Sistemas de Ecuaciones Lineales y Eliminación Gaussiana", "Eliminación de Gauss-Jordan, forma escalonada, rango matricial y Teorema de Rouché-Frobenius."),
-                ("Capítulo 6: Inversibilidad y Factorización LU", "Matrices invertibles, cálculo de inversas, factorización LU y descomposición de Cholesky."),
-                ("Capítulo 7: Determinantes y sus Propiedades Geométricas", "Permutaciones, definición axiomática, regla de Laplace, fórmula de Leibniz e interpretación de volumen."),
-                ("Capítulo 8: Transformaciones Lineales y Núcleo-Imagen", "Morfismos, matriz asociada a una transformación, Teorema de las Dimensiones y cambio de base."),
-                ("Capítulo 9: Espacios con Producto Interno y Ortogonalidad", "Productos internos reales y complejos, desigualdad de Cauchy-Schwarz, ortogonalidad y ángulos."),
-                ("Capítulo 10: Proceso de Gram-Schmidt y Factorización QR", "Bases ortonormales, ortogonalización de Gram-Schmidt, reflectores de Householder y factorización QR."),
-                ("Capítulo 11: Mínimos Cuadrados y Proyecciones", "Sistemas inconsistentes, ecuaciones normales, proyección ortogonal y regresión lineal computacional."),
-                ("Capítulo 12: Autovalores, Autovectores y Polinomio Característico", "Ecuación característica, multiplicidad algebraica y geométrica, subespacios propios."),
-                ("Capítulo 13: Diagonalización de Matrices y Teorema Espectral", "Matrices semejantes, criterios de diagonalización, matrices simétricas y el Teorema Espectral."),
-                ("Capítulo 14: Formas Cuadráticas y Superficies Cuádricas", "Matriz de una forma cuadrática, signatura, criterio de Sylvester y clasificación de extremos multivariables."),
-                ("Capítulo 15: Descomposición en Valores Singulares (SVD) y Aplicaciones", "Valores singulares, pseudoinversa de Moore-Penrose, compresión de imágenes y PCA."),
-            ]
-        elif "quimica" in clean_topic_lower or "química" in clean_topic_lower:
-            curriculum = [
-                ("Capítulo 1: Estructura Atómica y Modelos Cuánticos", "Configuración electrónica, números cuánticos, orbitales y tabla periódica."),
-                ("Capítulo 2: Enlace Químico y Geometría Molecular", "Enlace iónico, covalente y metálico, teoría RPECV y polaridad molecular."),
-                ("Capítulo 3: Estequiometría y Balanceo de Reacciones", "Concepto de mol, masa molar, reactivo limitante, rendimiento teórico y real."),
-                ("Capítulo 4: Estados de la Materia y Gases Ideales/Reales", "Leyes de los gases, ecuación de Van der Waals y diagramas de fase."),
-                ("Capítulo 5: Termodinámica Química y Entalpía", "Primer principio, calorimetría, ley de Hess y entalpías estándar de formación."),
-                ("Capítulo 6: Entropía, Energía Libre de Gibbs y Espontaneidad", "Segundo y tercer principio, espontaneidad termodinámica y equilibrio."),
-                ("Capítulo 7: Cinética Química y Mecanismos de Reacción", "Velocidad de reacción, leyes integradas, energía de activación y ecuación de Arrhenius."),
-                ("Capítulo 8: Equilibrio Químico Homogéneo y Heterogéneo", "Constantes Kc y Kp, principio de Le Chatelier y cociente de reacción Q."),
-                ("Capítulo 9: Ácidos, Bases y Equilibrio Iónico", "Teorías ácido-base, cálculo de pH/pOH, amortiguadores (buffers) y titulaciones."),
-                ("Capítulo 10: Electroquímica y Celdas Galvánicas", "Reacciones redox, potenciales estándar, ecuación de Nernst y electrólisis."),
-                ("Capítulo 11: Química Nuclear y Radiactividad", "Desintegración radiactiva, fisión, fusión y datación por radiocarbono."),
-                ("Capítulo 12: Introducción a la Química Orgánica", "Hibridación del carbono, grupos funcionales y nomenclatura IUPAC."),
-                ("Capítulo 13: Hidrocarburos y Estereoquímica", "Alcanos, alquenos, alquinos, quiralidad, enantiómeros y diasterómeros."),
-                ("Capítulo 14: Grupos Funcionales Oxigenados y Nitrogenados", "Alcoholes, aldehídos, cetonas, ácidos carboxílicos y aminas."),
-                ("Capítulo 15: Biomoléculas y Polímeros", "Lípidos, glúcidos, proteínas, ácidos nucleicos y polímeros sintéticos."),
-            ]
-        else:
-            curriculum = [
-                (f"Capítulo {i}: Fundamentos y Arquitectura - Parte {i}", f"Desarrollo teórico, definiciones formales y fundamentos de {topic}.")
-                for i in range(1, max(16, count + 1))
-            ]
+        # Domain-agnostic pedagogical stages for any arbitrary subject
+        pedagogical_stages = [
+            (
+                f"Fundamentos y Marco Teórico de {topic}",
+                f"Definiciones formales, conceptos axiomáticos preliminares y contexto epistémico de {topic}.",
+            ),
+            (
+                f"Principios Estructurales y Mecanismos Esenciales de {topic}",
+                f"Desarrollo teórico central, propiedades invariantes y leyes fundamentales en {topic}.",
+            ),
+            (
+                f"Formalismo Analítico y Metodología en {topic}",
+                f"Demostraciones rigurosas, derivaciones formales y modelado conceptual en {topic}.",
+            ),
+            (
+                f"Casos de Estudio, Teoremas Clave y Aplicaciones de {topic}",
+                f"Resolución de problemas representativos, análisis empírico y aplicaciones directas de {topic}.",
+            ),
+            (
+                f"Optimización, Fronteras y Perspectivas Avanzadas de {topic}",
+                f"Técnicas contemporáneas, problemas abiertos y síntesis integradora de {topic}.",
+            ),
+        ]
 
-        # Return exactly count items, cycling or extending if needed
         result: list[tuple[str, str]] = []
-        for i in range(count):
-            if i < len(curriculum):
-                result.append(curriculum[i])
+        for i in range(1, count + 1):
+            if i <= len(pedagogical_stages):
+                title, focus = pedagogical_stages[i - 1]
+                result.append((f"Capítulo {i}: {title}", focus))
             else:
-                idx = i + 1
                 result.append((
-                    f"Capítulo {idx}: Temas Avanzados y Casos de Estudio en {topic} (Parte {idx})",
-                    f"Profundización analítica, teoremas avanzados y aplicaciones de vanguardia en {topic}."
+                    f"Capítulo {i}: Temas Avanzados y Casos Especializados en {topic} (Parte {i})",
+                    f"Profundización analítica, desarrollos contemporáneos y análisis crítico en {topic}.",
                 ))
         return result

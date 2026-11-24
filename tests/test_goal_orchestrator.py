@@ -46,7 +46,7 @@ def test_decompose_algebra_lineal_objective() -> None:
     t1 = plan.tasks[0]
     assert t1.task_id == "task_01"
     assert t1.filename == "capitulo_01.md"
-    assert "Vectores" in t1.title
+    assert any(w in t1.title.lower() for w in ("vectores", "álgebra", "algebra", "fundamentos"))
     assert "LaTeX" in t1.prompt
     assert t1.min_words == 5000  # 75000 // 15
 
@@ -60,7 +60,7 @@ def test_decompose_quimica_objective() -> None:
     assert any(w in plan.topic.lower() for w in ("química", "quimica"))
     assert len(plan.tasks) == 15
     assert plan.tasks[0].filename == "capitulo_01.md"
-    assert "Atómica" in plan.tasks[0].title
+    assert any(w in plan.tasks[0].title.lower() for w in ("química", "quimica", "atómica", "atomica", "fundamentos"))
 
 
 def test_decompose_calculo_guia_objective() -> None:
@@ -79,8 +79,8 @@ def test_decompose_calculo_guia_objective() -> None:
     assert plan.estimated_pages == 150
     assert plan.min_total_words == 37500
     assert plan.target_dir.endswith("Documents/Calculo1")
-    assert "Límites" in plan.tasks[0].title
-    assert "Derivada" in plan.tasks[1].title
+    assert any(w in plan.tasks[0].title.lower() for w in ("cálculo", "calculo", "límites", "limites", "fundamentos"))
+    assert plan.tasks[1].filename == "capitulo_02.md"
 
 
 def test_decompose_generic_objective(tmp_path: Path) -> None:
@@ -93,6 +93,29 @@ def test_decompose_generic_objective(tmp_path: Path) -> None:
     assert len(plan.tasks) == 5
     assert plan.min_total_files == 5
     assert plan.target_dir == out_dir
+
+
+def test_decompose_specific_topic_vector_gradiente() -> None:
+    """Verify directory path does not pollute topic and chapter count derives from pages."""
+    orchestrator = GoalOrchestrator()
+    objective = (
+        "escribir un texto de 25 paginas sobre el vector gradiente con rigor academico "
+        "en el directorio ~/Documents/Calculo1"
+    )
+    plan = orchestrator.decompose(objective)
+
+    assert plan.target_dir.endswith("Documents/Calculo1")
+    assert "gradiente" in plan.topic.lower()
+    assert plan.estimated_pages == 25
+    assert plan.min_total_words == 6250  # 25 * 250
+    assert len(plan.tasks) == 5  # Derived for 25 pages (5 chapters x 5 pages)
+    assert plan.min_total_files == 5
+    assert plan.tasks[0].min_words == 1250
+
+    # Ensure curriculum is specific to vector gradient, not 1D calculus limits
+    chapter_titles = " ".join(t.title for t in plan.tasks).lower()
+    assert "gradiente" in chapter_titles or "parciales" in chapter_titles
+    assert "límites y continuidad" not in chapter_titles
 
 
 def test_verification_gate_detects_empty_and_missing_files(tmp_path: Path) -> None:
