@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -616,3 +617,43 @@ def test_execute_dispatches_more_work_to_the_faster_gpu(tmp_path: Path) -> None:
     # No CPU slot starves: every CPU slot took at least one chapter.
     used_slots = {t.assigned_worker for t in cpu_tasks}
     assert len(used_slots) == 4, f"a CPU slot starved: {used_slots}"
+
+
+def test_dispatcher_runner_waits_instead_of_shrinking_the_pool() -> None:
+    """A runner must wait for a busy slot while work is pending.
+
+    A chapter takes minutes: a runner that gave up early would shrink the pool
+    below the number of physical slots and leave the cluster idle.
+    """
+    from reasoning.goal_orchestrator import DispatchSlot, ThroughputDispatcher
+
+    dispatcher = ThroughputDispatcher(
+        [
+            DispatchSlot(
+                slot_id=0,
+                name="GPU Master (:8081)",
+                endpoint_url="http://gpu",
+                weight=30.0,
+                is_gpu=True,
+            )
+        ]
+    )
+    dispatcher.submit(_task(1))
+    first = dispatcher.acquire(timeout=1.0)
+    assert first is not None, "the first task must be dispatched"
+    dispatcher.submit(_task(2))
+
+    outcome: list[Any] = []
+
+    def waiter() -> None:
+        outcome.append(dispatcher.acquire())  # default timeout: waits for the slot
+
+    thread = threading.Thread(target=waiter, daemon=True)
+    thread.start()
+    time.sleep(1.0)
+    assert thread.is_alive(), "the runner must keep waiting while work is pending"
+    assert outcome == [], "the runner must not give up on pending work"
+
+    dispatcher.release(first[1].slot_id)
+    thread.join(timeout=5)
+    assert outcome and outcome[0] is not None, "the waiter must get the pending task"

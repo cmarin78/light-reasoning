@@ -99,6 +99,17 @@ El TTFT estacionario del master de GPU baja a **49 ms**, por debajo del
 objetivo de 50 ms, con una tasa de acierto del caché **×3**. La beneficio en el
 worker de CPU es de ×3,2 (562 → 166 ms).
 
+### 2.4 Validación live
+
+Ejecución real de un plan de 4 capítulos contra el stack híbrido
+(`scripts/staff_audit_goal_dispatch_live.py`):
+
+| Evidencia | Resultado |
+| :--- | --- |
+| Concurrencia real | **GPU :8081 con 1 petición + CPU :8082 con 3 en vuelo** a la vez: el pool de CPU queda saturado mientras el master trabaja |
+| Capítulos escritos | 4/4 en disco, con 1.257 / 2.250 / 1.571 / 1.146 palabras |
+| Tasa de acierto del caché del clúster tras la corrida | **70,8 %** (GPU 74,6 %, CPU 40,0 %) |
+
 ---
 
 ## 3. Telemetría de eficiencia
@@ -138,6 +149,7 @@ endpoint; un fallo de la sonda degrada a `0.0` sin interrumpir la ejecución.
 | `test_snapshot_reports_the_cluster_balance_metrics` | El snapshot lleva la telemetría de reparto y caché |
 | `test_prefix_cache_probe_reads_the_prometheus_counters` | La sonda traduce los contadores a tasa de acierto |
 | `test_execute_dispatches_more_work_to_the_faster_gpu` | extremo a extremo por `execute()`: 10 tareas, GPU 3× más rápida, reparto asimétrico y sin starvation |
+| `test_dispatcher_runner_waits_instead_of_shrinking_the_pool` | un runner espera al slot ocupado mientras haya trabajo pendiente (un capítulo dura minutos: abandonar pronto vaciaría el pool por debajo del número de slots físicos) |
 
 Suite completa: `pytest tests/` → **279 passed**; `mypy --strict` → sin errores
 en 101 archivos.

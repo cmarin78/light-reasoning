@@ -163,13 +163,15 @@ class ThroughputDispatcher:
             self._pending.append(task)
             self._cv.notify_all()
 
-    def acquire(self, timeout: float = 30.0) -> tuple[GoalTask, DispatchSlot] | None:
+    def acquire(self, timeout: float = 900.0) -> tuple[GoalTask, DispatchSlot] | None:
         """Take the next task and the slot that should run it.
 
         Blocks until a slot frees up, or returns ``None`` when the queue is
-        drained and nothing is in flight.
+        drained and nothing is in flight. A chapter can take minutes, so the
+        wait is not bounded by a short deadline: returning early would shrink
+        the pool below the number of physical slots.
         """
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + max(timeout, 1.0)
         with self._cv:
             while True:
                 free = [slot for slot in self._slots.values() if not slot.busy]
@@ -187,10 +189,10 @@ class ThroughputDispatcher:
                     return task, slot
                 if not self._pending and self._inflight == 0:
                     return None
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if time.monotonic() > deadline:
+                    # Safety net only: the queue is empty and nothing is running.
                     return None
-                self._cv.wait(min(remaining, 0.25))
+                self._cv.wait(0.25)
 
     def release(self, slot_id: int) -> None:
         """Return a slot to the pool and wake the waiting runners."""
