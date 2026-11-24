@@ -274,7 +274,11 @@ def test_execute_plan_emits_snapshots_and_telemetry(tmp_path: Path) -> None:
 
     mock_resp = MagicMock()
     mock_resp.read.return_value = json.dumps({
-        "choices": [{"message": {"content": "Contenido generado con formulas y teoremas completos"}}],
+        "choices": [{
+            "message": {
+                "content": "Contenido generado con formulas y teoremas completos que cubren exhaustivamente el tema requerido sin omisiones."
+            }
+        }],
         "usage": {"prompt_tokens": 50, "completion_tokens": 150, "total_tokens": 200},
     }).encode("utf-8")
     mock_resp.__enter__.return_value = mock_resp
@@ -332,3 +336,44 @@ def test_hybrid_stack_dispatches_gpu_and_cpu(tmp_path: Path) -> None:
     assigned = [t.assigned_worker for t in plan.tasks]
     assert any("GPU Master" in a for a in assigned)
     assert any("CPU Slot" in a for a in assigned)
+
+
+def test_audit_and_refinement_loop_expands_underlength_chapters(tmp_path: Path) -> None:
+    """Audit and refinement loop must detect under-length drafts and expand them."""
+    orchestrator = GoalOrchestrator(max_workers=2)
+    target_dir = str(tmp_path / "test_refinement")
+    t1 = GoalTask("t1", "Capítulo 1", "capitulo_01.md", "prompt", f"{target_dir}/capitulo_01.md", min_words=20)
+    t2 = GoalTask("t2", "Capítulo 2", "capitulo_02.md", "prompt", f"{target_dir}/capitulo_02.md", min_words=20)
+    plan = GoalPlan(
+        objective="test",
+        topic="Cálculo Avanzado",
+        target_dir=target_dir,
+        tasks=[t1, t2],
+        min_total_files=2,
+        min_total_words=40,
+        estimated_pages=1,
+    )
+
+    # Mock response returns 12 words per generation call
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = json.dumps({
+        "choices": [{
+            "message": {
+                "content": "Borrador de capitulo con doce palabras tecnicas para verificar la expansion subsecuente adecuada."
+            }
+        }],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 150, "total_tokens": 200},
+    }).encode("utf-8")
+    mock_resp.__enter__.return_value = mock_resp
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        res = orchestrator.execute(plan)
+
+    assert res.success
+    assert res.verification.passed
+    assert t1.words_written >= 20
+    assert t2.words_written >= 20
+    # Confirm content on disk was expanded with the editorial section
+    c1 = Path(t1.path).read_text(encoding="utf-8")
+    assert "Secciones Avanzadas y Ejercicios Resueltos Adicionales" in c1
+

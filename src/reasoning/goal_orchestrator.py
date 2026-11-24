@@ -257,7 +257,7 @@ class GoalOrchestrator:
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=180.0) as resp:
+                with urllib.request.urlopen(req, timeout=600.0) as resp:
                     resp_data = json.loads(resp.read().decode("utf-8"))
                     choices = resp_data.get("choices") or []
                     if choices:
@@ -309,6 +309,168 @@ class GoalOrchestrator:
         except Exception as exc:  # noqa: BLE001
             task.status = "failed"
             task.error = f"File write error: {exc}"
+            return False
+
+    def audit_and_refine_directive(
+        self,
+        task: GoalTask,
+        plan: GoalPlan,
+        current_content: str,
+    ) -> str:
+        """GPU Master audits the current chapter draft and formulates refined directives."""
+        words = len(current_content.split())
+        deficit = max(0, task.min_words - words)
+
+        audit_payload = {
+            "model": "Qwen2.5-14B-Instruct-Q4_K_M",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Eres el Auditor y Revisor Académico Principal. Analiza el borrador del capítulo "
+                        "y genera directivas concretas de profundización matemática, demostraciones y ejercicios "
+                        "para que los redactores lo amplíen hasta cumplir con el rigor y extensión requeridos."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Capítulo: '{task.title}' de la obra sobre {plan.topic}.\n"
+                        f"Palabras actuales: {words}. Meta requerida: {task.min_words} palabras (déficit: {deficit} palabras).\n\n"
+                        f"Borrador actual:\n```markdown\n{current_content[:1500]}...\n```\n\n"
+                        f"Genera directivas de refinamiento pedagógico y matemático concretas para este capítulo."
+                    ),
+                },
+            ],
+            "max_tokens": 1024,
+            "temperature": 0.2,
+            "stream": False,
+        }
+
+        refined_directive = ""
+        try:
+            req = urllib.request.Request(
+                f"{self.master_url}/v1/chat/completions",
+                data=json.dumps(audit_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=60.0) as resp:
+                resp_data = json.loads(resp.read().decode("utf-8"))
+                choices = resp_data.get("choices") or []
+                if choices:
+                    refined_directive = str(choices[0].get("message", {}).get("content") or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+
+        if not refined_directive:
+            refined_directive = (
+                f"- Ampliar las demostraciones formales de los teoremas centrales con notación rigurosa en LaTeX.\n"
+                f"- Añadir al menos 4 ejercicios prácticos y teóricos resueltos de forma exhaustiva paso a paso.\n"
+                f"- Incorporar análisis asintótico, interpretaciones geométricas y aplicaciones computacionales en ingeniería."
+            )
+
+        worker_prompt = (
+            f"Eres un autor académico senior especializado en {plan.topic}.\n"
+            f"Capítulo: {task.title}.\n"
+            f"El capítulo cuenta actualmente con una base inicial de {words} palabras. "
+            f"Debes redactar una sección de ampliación profunda para alcanzar al menos {task.min_words} palabras en total.\n\n"
+            f"DIRECTIVAS DEL AUDITOR PRINCIPAL (GPU MASTER):\n"
+            f"{refined_directive}\n\n"
+            f"MISIÓN:\n"
+            f"Redacta el contenido de la sección avanzada con definiciones formales, demostraciones completas "
+            f"y ejercicios resueltos paso a paso con LaTeX. Entrega directamente el texto en formato Markdown."
+        )
+        return worker_prompt
+
+    def execute_refinement_task(
+        self,
+        task: GoalTask,
+        plan: GoalPlan,
+        refined_prompt: str,
+        endpoint_url: str | None = None,
+    ) -> bool:
+        """Execute a refinement task: generate advanced sections and append to chapter."""
+        target_url = endpoint_url or self.worker_url
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Eres un autor académico senior y revisor de contenido técnico. "
+                    "Tu labor es profundizar, resolver ejercicios avanzados y extender con rigor matemático "
+                    "y notación LaTeX el material educativo existente. Entrega directamente el contenido Markdown "
+                    "sin preámbulos introductorios ni repeticiones."
+                ),
+            },
+            {"role": "user", "content": refined_prompt},
+        ]
+
+        is_gpu = (target_url == self.master_url)
+        model_name = (
+            "Qwen2.5-14B-Instruct-Q4_K_M" if is_gpu else "qwen2.5-3b-instruct-q8_0"
+        )
+        max_tokens = 8192 if is_gpu else 7168
+        payload = {
+            "model": model_name,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0.3,
+            "stream": False,
+        }
+
+        urls_to_try = [target_url]
+        fallback_url = (
+            self.worker_url if target_url == self.master_url else self.master_url
+        )
+        urls_to_try.append(fallback_url)
+
+        content = ""
+        for base_url in urls_to_try:
+            try:
+                req = urllib.request.Request(
+                    f"{base_url}/v1/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=600.0) as resp:
+                    resp_data = json.loads(resp.read().decode("utf-8"))
+                    choices = resp_data.get("choices") or []
+                    if choices:
+                        msg = choices[0].get("message") or {}
+                        content = str(msg.get("content") or "").strip()
+                        usage = resp_data.get("usage") or {}
+                        p_tok = int(usage.get("prompt_tokens") or 0)
+                        c_tok = int(usage.get("completion_tokens") or 0)
+                        t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
+                        task.prompt_tokens += p_tok
+                        task.completion_tokens += c_tok
+                        task.total_tokens += t_tok
+                        if content:
+                            break
+            except Exception:  # noqa: BLE001
+                continue
+
+        if not content:
+            return False
+
+        # Append expansion to existing chapter file
+        try:
+            file_path = Path(task.path)
+            sep = (
+                "\n\n---\n\n"
+                "### Secciones Avanzadas y Ejercicios Resueltos Adicionales (Revisión Editorial)\n\n"
+            )
+            with open(file_path, "a", encoding="utf-8") as f:
+                f.write(sep + content)
+
+            total_content = file_path.read_text(encoding="utf-8")
+            task.words_written = len(total_content.split())
+            task.bytes_written = len(total_content.encode("utf-8"))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            task.error = f"Refinement write error: {exc}"
             return False
 
     def execute(
@@ -445,6 +607,103 @@ class GoalOrchestrator:
                 slots_state[0].state = "standby"
                 slots_state[0].current_task = "[Supervising & Invariants]"
                 emit_snapshot(f"Master finished retry for {task.filename}")
+            verification = self.verify(plan)
+
+        # Phase 2 & 3: Audit, Directive Refinement and Worker Expansion
+        tasks_needing_improvement = [
+            t
+            for t in plan.tasks
+            if t.status == "completed" and t.words_written < t.min_words
+        ]
+        if tasks_needing_improvement:
+            emit_snapshot(
+                f"Auditing and refining directives for {len(tasks_needing_improvement)} chapters via GPU Master"
+            )
+            for t in tasks_needing_improvement:
+                file_p = Path(t.path)
+                curr_text = (
+                    file_p.read_text(encoding="utf-8") if file_p.exists() else ""
+                )
+                with lock:
+                    slots_state[0].state = "working"
+                    slots_state[0].current_task = f"Auditing {t.filename}"
+                emit_snapshot(
+                    f"GPU Master auditing and refining directives for {t.filename}"
+                )
+                t.prompt = self.audit_and_refine_directive(t, plan, curr_text)
+                with lock:
+                    slots_state[0].state = "standby"
+                    slots_state[0].current_task = "[Supervising & Invariants]"
+
+            emit_snapshot(
+                f"Dispatching refinement across worker pool for {len(tasks_needing_improvement)} chapters"
+            )
+
+            def run_refinement_task(task: GoalTask) -> bool:
+                slot_id = slot_queue.get()
+                try:
+                    is_gpu = (slot_id == 0)
+                    worker_label = (
+                        "GPU Master (:8081) [14B]"
+                        if is_gpu
+                        else f"CPU Slot {slot_id} (:8082) [3B]"
+                    )
+                    target_url = self.master_url if is_gpu else self.worker_url
+                    task.assigned_worker = worker_label
+                    task.activity = "Expanding and refining chapter content"
+                    with lock:
+                        slots_state[slot_id].state = "working"
+                        slots_state[slot_id].current_task = (
+                            f"Refining {task.title[:24]}..."
+                        )
+                        emit_snapshot(
+                            f"Delegated refinement of {task.filename} to {worker_label}"
+                        )
+
+                    res = self.execute_refinement_task(
+                        task,
+                        plan,
+                        refined_prompt=task.prompt,
+                        endpoint_url=target_url,
+                    )
+
+                    with lock:
+                        slots_state[slot_id].tokens_processed += task.total_tokens
+                        slots_state[slot_id].speed_tok_s = task.tokens_per_sec
+                        slots_state[slot_id].state = "completed"
+                        slots_state[slot_id].current_task = (
+                            f"{task.filename} ({task.words_written}w)"
+                        )
+                        emit_snapshot(
+                            f"{worker_label} finished refinement of {task.filename}"
+                        )
+                    return res
+                finally:
+                    slot_queue.put(slot_id)
+
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=self.max_workers + 1
+            ) as executor:
+                refine_futures = {
+                    executor.submit(run_refinement_task, t): t
+                    for t in tasks_needing_improvement
+                }
+                for future in concurrent.futures.as_completed(refine_futures):
+                    t = refine_futures[future]
+                    try:
+                        future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Refinement failed for %s: %s", t.filename, exc)
+                    if progress_callback:
+                        try:
+                            progress_callback(t, plan)
+                        except TypeError:
+                            pass
+
+            with lock:
+                slots_state[0].state = "standby"
+                slots_state[0].current_task = "[Supervising & Invariants]"
+
             verification = self.verify(plan)
 
         elapsed = time.perf_counter() - start_time
