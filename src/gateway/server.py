@@ -41,6 +41,14 @@ from core.session import ChatSession
 from mcp.grounding import STDlib_GROUNDER
 from mcp.guardrails import OutputConstraintValidator, OutputConstraints
 from mcp.registry import default_registry
+from reasoning.goal_orchestrator import (
+    DEFAULT_MASTER_URL,
+    DEFAULT_WORKER_URL,
+    GoalExecutionResult,
+    GoalOrchestrator,
+    GoalPlan,
+    GoalProgressSnapshot,
+)
 
 from .react import (
     MAX_TOOL_ITERATIONS,
@@ -235,6 +243,14 @@ class ToolExecuteRequest(BaseModel):
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     universe_id: str | None = None
+
+
+class GoalRequest(BaseModel):
+    """Autonomous goal execution request schema."""
+
+    objective: str = Field(..., min_length=1, description="Autonomous goal objective description.")
+    master_url: str | None = None
+    worker_url: str | None = None
 
 
 class ThreadStore:
@@ -1356,6 +1372,190 @@ def create_app(
             universe_id=universe_id,
             as_of_valid_time=valid_at_ms,
             as_of_recorded_at=recorded_at_ms,
+        )
+
+    @app.get("/api/cluster/status")
+    async def cluster_status() -> dict[str, Any]:
+        """Return real-time status of GPU Master (:8081) and CPU Worker Pool (:8082)."""
+        import urllib.request
+        gpu_ok = False
+        try:
+            req = urllib.request.Request("http://127.0.0.1:8081/health", headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=1.5) as r:
+                gpu_ok = (r.status == 200)
+        except Exception:
+            gpu_ok = False
+
+        cpu_ok = False
+        cpu_slots: list[dict[str, Any]] = []
+        try:
+            req = urllib.request.Request("http://127.0.0.1:8082/slots", headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=1.5) as r:
+                if r.status == 200:
+                    cpu_ok = True
+                    raw_slots = json.loads(r.read().decode("utf-8"))
+                    cpu_slots = [
+                        {
+                            "id": s.get("id"),
+                            "is_processing": bool(s.get("is_processing", False)),
+                            "n_ctx": s.get("n_ctx"),
+                        }
+                        for s in raw_slots
+                    ]
+        except Exception:
+            cpu_ok = False
+
+        return {
+            "gpu_master": {
+                "endpoint": "http://127.0.0.1:8081",
+                "online": gpu_ok,
+                "model": "Qwen 2.5 14B (Q4_K_M)",
+                "device": "RTX 4060 Ti 16 GB",
+            },
+            "cpu_pool": {
+                "endpoint": "http://127.0.0.1:8082",
+                "online": cpu_ok,
+                "model": "Qwen 2.5 3B (Q8_0)",
+                "device": "AMD Ryzen 9 9950X (4 slots, DDR5)",
+                "slots": cpu_slots,
+            },
+        }
+
+    @app.post("/api/goal")
+    async def run_goal_stream(request: GoalRequest) -> StreamingResponse:
+        """Stream autonomous goal execution progress via Server-Sent Events (SSE)."""
+        orchestrator = GoalOrchestrator(
+            master_url=request.master_url or DEFAULT_MASTER_URL,
+            worker_url=request.worker_url or DEFAULT_WORKER_URL,
+        )
+
+        plan = orchestrator.decompose(request.objective)
+        event_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+
+        def safe_put(item: dict[str, Any] | None) -> None:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(event_queue.put_nowait, item)
+
+        def on_progress(snapshot_or_task: Any, *args: Any) -> None:
+            if isinstance(snapshot_or_task, GoalProgressSnapshot):
+                data = {
+                    "type": "snapshot",
+                    "plan": {
+                        "objective": plan.objective,
+                        "topic": plan.topic,
+                        "target_dir": plan.target_dir,
+                        "min_total_files": plan.min_total_files,
+                        "min_total_words": plan.min_total_words,
+                        "estimated_pages": plan.estimated_pages,
+                        "tasks": [
+                            {
+                                "task_id": t.task_id,
+                                "title": t.title,
+                                "filename": t.filename,
+                                "min_words": t.min_words,
+                                "status": t.status,
+                                "words_written": t.words_written,
+                                "assigned_worker": t.assigned_worker,
+                            }
+                            for t in plan.tasks
+                        ],
+                    },
+                    "completed_tasks": snapshot_or_task.completed_tasks,
+                    "total_tasks": snapshot_or_task.total_tasks,
+                    "percent_complete": round(
+                        (snapshot_or_task.completed_tasks / max(1, snapshot_or_task.total_tasks)) * 100.0,
+                        1,
+                    ),
+                    "total_words_written": snapshot_or_task.total_words_written,
+                    "total_tokens_consumed": snapshot_or_task.total_tokens_consumed,
+                    "current_speed_tok_s": snapshot_or_task.current_speed_tok_s,
+                    "latest_event": snapshot_or_task.latest_event,
+                    "gpu_tasks_absorbed": getattr(snapshot_or_task, "gpu_tasks_absorbed", 0),
+                    "cpu_tasks_absorbed": getattr(snapshot_or_task, "cpu_tasks_absorbed", 0),
+                    "effective_speedup_ratio": getattr(snapshot_or_task, "effective_speedup_ratio", 1.0),
+                    "prefix_cache_hit_rate": getattr(snapshot_or_task, "prefix_cache_hit_rate", 0.0),
+                    "worker_slots": [
+                        {
+                            "slot_id": s.slot_id,
+                            "name": s.name,
+                            "state": s.state,
+                            "current_task": s.current_task,
+                            "tokens_processed": s.tokens_processed,
+                            "speed_tok_s": s.speed_tok_s,
+                        }
+                        for s in snapshot_or_task.worker_slots
+                    ],
+                }
+                safe_put(data)
+
+        def worker_runner() -> None:
+            try:
+                res = orchestrator.execute(plan, progress_callback=on_progress)
+                complete_data = {
+                    "type": "complete",
+                    "success": res.success,
+                    "total_words": res.verification.total_words,
+                    "total_bytes": res.verification.total_bytes,
+                    "estimated_pages": res.verification.estimated_pages,
+                    "elapsed_sec": round(res.elapsed_sec, 1),
+                    "tasks_completed": res.tasks_completed,
+                    "total_tokens": res.total_tokens,
+                    "verification": {
+                        "passed": res.verification.passed,
+                        "files_checked": res.verification.files_checked,
+                        "files_present": res.verification.files_present,
+                        "empty_files": res.verification.empty_files,
+                        "under_length_files": res.verification.under_length_files,
+                        "details": res.verification.details,
+                    },
+                }
+                safe_put(complete_data)
+            except Exception as exc:
+                safe_put({"type": "error", "error": str(exc)})
+            finally:
+                safe_put(None)
+
+        threading.Thread(target=worker_runner, daemon=True).start()
+
+        async def sse_generator() -> AsyncGenerator[str, None]:
+            init_data = {
+                "type": "plan",
+                "plan": {
+                    "objective": plan.objective,
+                    "topic": plan.topic,
+                    "target_dir": plan.target_dir,
+                    "min_total_files": plan.min_total_files,
+                    "min_total_words": plan.min_total_words,
+                    "estimated_pages": plan.estimated_pages,
+                    "tasks": [
+                        {
+                            "task_id": t.task_id,
+                            "title": t.title,
+                            "filename": t.filename,
+                            "min_words": t.min_words,
+                            "status": t.status,
+                        }
+                        for t in plan.tasks
+                    ],
+                },
+            }
+            yield f"data: {json.dumps(init_data)}\n\n"
+
+            while True:
+                item = await event_queue.get()
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item)}\n\n"
+
+        return StreamingResponse(
+            sse_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app.get("/v1/models")

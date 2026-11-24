@@ -1,0 +1,132 @@
+"""Tests for Gateway /api/goal and /api/cluster/status endpoints."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+from typing import Any, Mapping
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from gateway.server import create_app
+
+
+_APP: Any = None
+_WORKDIR: str = ""
+
+
+def setup_module() -> None:
+    global _APP, _WORKDIR
+    _WORKDIR = tempfile.mkdtemp(prefix="synap_gw_goal_tests_")
+    _APP = create_app(
+        db_path=os.path.join(_WORKDIR, "graph"),
+        wal_path=os.path.join(_WORKDIR, "wal.duckdb"),
+        server_url="http://127.0.0.1:9",
+        offline_simulation=True,
+    )
+
+
+def teardown_module() -> None:
+    global _APP
+    if _APP is not None:
+        _APP.state.session_manager.close_all()
+        _APP = None
+    if _WORKDIR:
+        shutil.rmtree(_WORKDIR, ignore_errors=True)
+
+
+async def _call(
+    method: str,
+    path: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    body: bytes = b"",
+) -> tuple[int, dict[str, str], bytes]:
+    url_path = path.split("?", 1)[0]
+    query_bytes = path.split("?", 1)[1].encode("utf-8") if "?" in path else b""
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": url_path,
+        "raw_path": url_path.encode("utf-8"),
+        "query_string": query_bytes,
+        "root_path": "",
+        "headers": [
+            (k.lower().encode("latin-1"), v.encode("latin-1"))
+            for k, v in (headers or {}).items()
+        ],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8000),
+    }
+    sent = False
+    status = 0
+    resp_headers: dict[str, str] = {}
+    chunks: list[bytes] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status, resp_headers
+        if message["type"] == "http.response.start":
+            status = int(message["status"])
+            resp_headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in message.get("headers", [])
+            }
+        elif message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+
+    await _APP(scope, receive, send)
+    return status, resp_headers, b"".join(chunks)
+
+
+@pytest.mark.anyio
+async def test_cluster_status_endpoint() -> None:
+    """GET /api/cluster/status must return cluster health shape."""
+    status, _, body = await _call("GET", "/api/cluster/status")
+    assert status == 200
+    data = json.loads(body.decode("utf-8"))
+    assert "gpu_master" in data
+    assert "cpu_pool" in data
+    assert "online" in data["gpu_master"]
+    assert "slots" in data["cpu_pool"]
+
+
+@pytest.mark.anyio
+async def test_goal_endpoint_validation() -> None:
+    """POST /api/goal requires a non-empty objective."""
+    status, _, _ = await _call(
+        "POST",
+        "/api/goal",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({"objective": ""}).encode("utf-8"),
+    )
+    assert status == 422
+
+
+@pytest.mark.anyio
+async def test_goal_endpoint_streams_plan_and_complete() -> None:
+    """POST /api/goal must stream SSE events starting with plan."""
+    req_body = json.dumps({"objective": "crear capitulo de prueba"}).encode("utf-8")
+    status, headers, body = await _call(
+        "POST",
+        "/api/goal",
+        headers={"Content-Type": "application/json"},
+        body=req_body,
+    )
+    assert status == 200
+    assert "text/event-stream" in headers.get("content-type", "")
+    text = body.decode("utf-8")
+    assert "data: " in text
+    assert '"type": "plan"' in text

@@ -799,6 +799,288 @@
     .menu-btn { display: grid; }
     .bubble { max-width: 92%; }
   }
+
+  /* ---------------------------------------------------------------- slash menu */
+  .slash-menu {
+    position: absolute;
+    bottom: 100%;
+    left: 14px;
+    right: 14px;
+    margin-bottom: 8px;
+    background: rgba(24, 24, 27, 0.95);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.05);
+    overflow: hidden;
+    z-index: 120;
+    max-height: 290px;
+    overflow-y: auto;
+  }
+  .slash-menu-header {
+    padding: 7px 12px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--fg-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(0, 0, 0, 0.25);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .slash-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    cursor: pointer;
+    transition: background 0.12s ease;
+    border-left: 2px solid transparent;
+  }
+  .slash-item:hover, .slash-item.selected {
+    background: var(--accent-soft);
+    border-left-color: var(--accent);
+  }
+  .slash-cmd {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--accent);
+    min-width: 90px;
+  }
+  .slash-desc {
+    font-size: 12px;
+    color: var(--fg-muted);
+    flex: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ---------------------------------------------------------------- cluster topbar */
+  .cluster-indicators {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-right: 8px;
+  }
+  .cluster-pill {
+    font-size: 11px;
+    padding: 3px 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: default;
+  }
+  .cluster-pill i.dot.working {
+    background: var(--accent);
+    box-shadow: 0 0 6px var(--accent);
+    animation: pulse 1.2s infinite;
+  }
+
+  /* ---------------------------------------------------------------- goal widget */
+  .goal-card {
+    background: var(--surface);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    padding: 16px;
+    margin: 8px 0;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+    position: relative;
+    overflow: hidden;
+  }
+  .goal-card::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0; height: 3px;
+    background: linear-gradient(90deg, #22d3ee, #818cf8, #34d399);
+  }
+  .goal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .goal-title {
+    font-size: 14.5px;
+    font-weight: 650;
+    color: var(--fg);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .goal-badge {
+    font-size: 11px;
+    font-family: var(--mono);
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--fg-muted);
+  }
+  .goal-badge.active {
+    background: rgba(34, 211, 238, 0.15);
+    border-color: rgba(34, 211, 238, 0.4);
+    color: var(--accent);
+  }
+  .goal-badge.success {
+    background: rgba(34, 197, 94, 0.15);
+    border-color: rgba(34, 197, 94, 0.4);
+    color: var(--ok);
+  }
+  .goal-progress-container {
+    margin: 14px 0 10px;
+  }
+  .goal-progress-header {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--fg-muted);
+    margin-bottom: 6px;
+  }
+  .goal-progress-bar {
+    height: 8px;
+    background: var(--surface-2);
+    border-radius: 999px;
+    overflow: hidden;
+    position: relative;
+    border: 1px solid var(--border);
+  }
+  .goal-progress-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #22d3ee, #38bdf8, #34d399);
+    border-radius: 999px;
+    transition: width 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    box-shadow: 0 0 10px rgba(34, 211, 238, 0.4);
+  }
+  .goal-telemetry-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+    gap: 8px;
+    margin: 12px 0;
+  }
+  .goal-telemetry-item {
+    background: var(--surface-2);
+    border: 1px solid var(--border-soft);
+    border-radius: 8px;
+    padding: 8px 10px;
+    text-align: center;
+  }
+  .goal-telemetry-label {
+    font-size: 10.5px;
+    color: var(--fg-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    margin-bottom: 3px;
+  }
+  .goal-telemetry-val {
+    font-size: 14px;
+    font-weight: 650;
+    font-family: var(--mono);
+    color: var(--fg);
+  }
+  .goal-slots-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 8px;
+    margin: 12px 0;
+  }
+  .goal-slot-card {
+    background: rgba(0, 0, 0, 0.25);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    transition: all 0.15s ease;
+  }
+  .goal-slot-card.working {
+    border-color: rgba(34, 211, 238, 0.4);
+    background: rgba(34, 211, 238, 0.04);
+  }
+  .goal-slot-card.done {
+    border-color: rgba(34, 197, 94, 0.3);
+  }
+  .goal-slot-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 4px;
+  }
+  .goal-slot-name {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .goal-slot-task {
+    font-size: 11px;
+    color: var(--fg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .goal-event-ticker {
+    margin-top: 10px;
+    padding: 7px 10px;
+    background: rgba(0, 0, 0, 0.35);
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border: 1px solid var(--border);
+  }
+  .goal-verification-table {
+    width: 100%;
+    margin-top: 12px;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .goal-verification-table th {
+    text-align: left;
+    padding: 6px 8px;
+    font-size: 10.5px;
+    color: var(--fg-dim);
+    text-transform: uppercase;
+    border-bottom: 1px solid var(--border);
+  }
+  .goal-verification-table td {
+    padding: 6px 8px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    font-family: var(--mono);
+  }
+  .pill-pass {
+    background: rgba(34, 197, 94, 0.15);
+    color: var(--ok);
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .pill-warn {
+    background: rgba(245, 158, 11, 0.15);
+    color: var(--warning);
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .pill-err {
+    background: rgba(239, 68, 68, 0.15);
+    color: var(--danger);
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
 </style>
 </head>
 <body>
@@ -893,6 +1175,10 @@
       <h1>Synap</h1>
       <span class="model">synap-reasoning-engine</span>
       <div class="topbar-spacer"></div>
+      <div class="cluster-indicators" id="cluster-indicators">
+        <span class="pill cluster-pill" id="pill-gpu" title="GPU Master (:8081, Qwen 14B)"><i class="dot ok"></i>GPU 14B</span>
+        <span class="pill cluster-pill" id="pill-cpu" title="CPU Worker Pool (:8082, 4 slots)"><i class="dot ok"></i>CPU 4x</span>
+      </div>
       <span class="universe-badge" id="active-universe" title="Active universe"><i class="dot"></i>univ-default</span>
       <span class="pill" id="conn-status"><i class="dot"></i>READY</span>
     </header>
@@ -920,7 +1206,8 @@
     </div>
 
     <div class="dock">
-      <div class="dock-inner">
+      <div class="dock-inner" style="position:relative">
+        <div class="slash-menu" id="slash-menu" style="display:none"></div>
         <div class="attachments-preview" id="attachments-preview" style="display:none"></div>
         <div class="composer">
           <button class="attach-btn" id="attach-btn" type="button" title="Attach image or text file" aria-label="Attach file">
@@ -1004,6 +1291,9 @@
     fileInput: document.getElementById("file-input"),
     attachmentsPreview: document.getElementById("attachments-preview"),
     composer: document.querySelector(".composer"),
+    slashMenu: document.getElementById("slash-menu"),
+    pillGpu: document.getElementById("pill-gpu"),
+    pillCpu: document.getElementById("pill-cpu"),
   };
 
   const STOP_ICON =
@@ -2766,6 +3056,391 @@
     }
   }
 
+  /* ---------------------------------------------------------------- slash commands */
+  const SLASH_COMMANDS = [
+    {
+      cmd: "/goal",
+      args: "<objetivo>",
+      desc: "Despachar objetivo autónomo con auditoría en disco y workers",
+      template: "/goal ",
+    },
+    {
+      cmd: "/cluster",
+      args: "",
+      desc: "Diagnóstico en vivo de GPU Master (:8081), CPU Pool (:8082) y VRAM",
+      template: "/cluster",
+    },
+    {
+      cmd: "/stats",
+      args: "",
+      desc: "Métricas del grafo cognitivo (conceptos, edges, decisiones)",
+      template: "/stats",
+    },
+    {
+      cmd: "/fork",
+      args: "[nombre]",
+      desc: "Bifurcar el universo de razonamiento actual",
+      template: "/fork ",
+    },
+    {
+      cmd: "/clear",
+      args: "",
+      desc: "Limpiar la conversación activa del hilo actual",
+      template: "/clear",
+    },
+    {
+      cmd: "/help",
+      args: "",
+      desc: "Mostrar la lista de comandos disponibles y sintaxis",
+      template: "/help",
+    },
+  ];
+
+  let slashSelectedIndex = 0;
+  let activeSlashFiltered = [];
+
+  function updateSlashMenu() {
+    if (!el.slashMenu || !el.prompt) return;
+    const val = el.prompt.value;
+    if (val.startsWith("/") && !val.includes(" ")) {
+      const query = val.toLowerCase();
+      activeSlashFiltered = SLASH_COMMANDS.filter(function (item) {
+        return item.cmd.toLowerCase().startsWith(query);
+      });
+      if (!activeSlashFiltered.length) {
+        el.slashMenu.style.display = "none";
+        return;
+      }
+      slashSelectedIndex = Math.min(slashSelectedIndex, activeSlashFiltered.length - 1);
+      if (slashSelectedIndex < 0) slashSelectedIndex = 0;
+
+      let html = '<div class="slash-menu-header"><span>Comandos Synap</span><span class="slash-hint">↑↓ navegar · Tab/Enter autocompletar</span></div>';
+      html += activeSlashFiltered.map(function (item, idx) {
+        const isSel = idx === slashSelectedIndex ? "selected" : "";
+        return (
+          '<div class="slash-item ' + isSel + '" data-index="' + idx + '">' +
+          '<span class="slash-cmd">' + escapeHtml(item.cmd) + '</span>' +
+          '<span class="slash-desc">' + escapeHtml(item.desc) + '</span>' +
+          '<span class="slash-hint">' + escapeHtml(item.args) + '</span>' +
+          '</div>'
+        );
+      }).join("");
+      el.slashMenu.innerHTML = html;
+      el.slashMenu.style.display = "block";
+
+      Array.prototype.forEach.call(el.slashMenu.querySelectorAll(".slash-item"), function (itemNode) {
+        itemNode.addEventListener("click", function () {
+          const idx = parseInt(itemNode.dataset.index, 10);
+          selectSlashItem(idx);
+        });
+      });
+    } else {
+      el.slashMenu.style.display = "none";
+    }
+  }
+
+  function selectSlashItem(idx) {
+    if (!activeSlashFiltered[idx]) return;
+    const item = activeSlashFiltered[idx];
+    el.prompt.value = item.template;
+    el.slashMenu.style.display = "none";
+    el.prompt.focus();
+    autoGrow();
+  }
+
+  async function showClusterStatus(thread, assistant, node) {
+    const content = node.querySelector(".content");
+    content.innerHTML = '<div style="font-family:var(--mono);font-size:12px;color:var(--accent)">Consultando estado del cluster...</div>';
+    try {
+      const resp = await fetch("/api/cluster/status");
+      const data = await resp.json();
+      const gpu = data.gpu_master || {};
+      const cpu = data.cpu_pool || {};
+      let md = "### 🖥️ Synap Cognitive Cluster Status\n\n";
+      md += "| Componente | Dispositivo | Estado | Detalles |\n";
+      md += "| :--- | :--- | :--- | :--- |\n";
+      md += "| **GPU Master** | " + (gpu.device || "RTX 4060 Ti") + " | " + (gpu.online ? "🟢 ONLINE" : "🔴 OFFLINE") + " | " + gpu.model + " (" + gpu.endpoint + ") |\n";
+      md += "| **CPU Worker Pool** | " + (cpu.device || "Ryzen 9 9950X") + " | " + (cpu.online ? "🟢 ONLINE" : "🔴 OFFLINE") + " | " + cpu.model + " (" + (cpu.slots ? cpu.slots.length : 4) + " slots, " + cpu.endpoint + ") |\n\n";
+      if (cpu.slots && cpu.slots.length) {
+        md += "#### Slots de CPU en Ejecución\n";
+        cpu.slots.forEach(function(s) {
+          md += "- **Slot " + s.id + ":** " + (s.is_processing ? "⚡ *Procesando tokens*" : "💤 *Inactivo*") + " (Contexto: " + (s.n_ctx || 8192) + " tokens)\n";
+        });
+      }
+      assistant.content = md;
+      content.innerHTML = marked.parse(md);
+    } catch (err) {
+      assistant.content = "❌ Error consultando el cluster: " + err.message;
+      content.innerHTML = marked.parse(assistant.content);
+    }
+    saveThreads();
+  }
+
+  async function showGraphStats(thread, assistant, node) {
+    const content = node.querySelector(".content");
+    try {
+      const resp = await fetch("/api/graph/stats");
+      const data = await resp.json();
+      let md = "### 🧠 Estadísticas del Grafo Cognitivo (KùzuDB)\n\n";
+      md += "- **Conceptos activos:** `" + (data.concepts || 0) + "`\n";
+      md += "- **Relaciones y Edges:** `" + (data.correlation_edges || 0) + "`\n";
+      md += "- **Eventos episódicos:** `" + (data.episodic_events || 0) + "`\n";
+      md += "- **Decisiones arquitectónicas:** `" + (data.decisions || 0) + "`\n";
+      assistant.content = md;
+      content.innerHTML = marked.parse(md);
+    } catch (err) {
+      assistant.content = "❌ Error obteniendo estadísticas del grafo: " + err.message;
+      content.innerHTML = marked.parse(assistant.content);
+    }
+    saveThreads();
+  }
+
+  function showHelpCard(thread, assistant, node) {
+    const content = node.querySelector(".content");
+    let md = "### ⚡ Comandos Disponibles en Synap\n\n";
+    md += "| Comando | Sintaxis | Descripción |\n";
+    md += "| :--- | :--- | :--- |\n";
+    SLASH_COMMANDS.forEach(function(c) {
+      md += "| `" + c.cmd + "` | `" + c.cmd + (c.args ? " " + c.args : "") + "` | " + c.desc + " |\n";
+    });
+    md += "\n*Tip: Podés tipear `/` en cualquier momento en el campo de texto para ver el menú desplegable interactivo.*";
+    assistant.content = md;
+    content.innerHTML = marked.parse(md);
+    saveThreads();
+  }
+
+  async function streamGoalTurn(thread, assistant, node, fullCmd) {
+    const objective = fullCmd.slice(5).trim();
+    const content = node.querySelector(".content");
+
+    if (!objective) {
+      assistant.content = "⚠️ **Uso incorrecto:** Debes especificar un objetivo.\n\nEjemplo: `/goal escribir en ~/Documents/Calculo1 una guia de estudio de calculo de 10 capitulos`";
+      content.innerHTML = marked.parse(assistant.content);
+      saveThreads();
+      return;
+    }
+
+    node.classList.add("streaming");
+    setStreaming(true);
+    scrollToBottom(true);
+
+    const controller = new AbortController();
+    state.controller = controller;
+
+    const card = document.createElement("div");
+    card.className = "goal-card";
+    card.innerHTML = `
+      <div class="goal-header">
+        <div>
+          <div class="goal-title">🎯 Synap Autonomous Goal Orchestrator</div>
+          <div style="font-size:12.5px;color:var(--fg-muted);margin-top:2px;">${escapeHtml(objective)}</div>
+        </div>
+        <span class="goal-badge active" id="goal-status-badge">DISPATCHING</span>
+      </div>
+      <div class="goal-progress-container">
+        <div class="goal-progress-header">
+          <span id="goal-tasks-ratio">Iniciando descomposición...</span>
+          <span id="goal-pct-val" style="font-family:var(--mono);font-weight:600">0%</span>
+        </div>
+        <div class="goal-progress-bar">
+          <div class="goal-progress-fill" id="goal-bar-fill" style="width:0%"></div>
+        </div>
+      </div>
+      <div class="goal-telemetry-row">
+        <div class="goal-telemetry-item">
+          <div class="goal-telemetry-label">Palabras</div>
+          <div class="goal-telemetry-val" id="telemetry-words">0</div>
+        </div>
+        <div class="goal-telemetry-item">
+          <div class="goal-telemetry-label">Páginas Est.</div>
+          <div class="goal-telemetry-val" id="telemetry-pages">0.0</div>
+        </div>
+        <div class="goal-telemetry-item">
+          <div class="goal-telemetry-label">Velocidad</div>
+          <div class="goal-telemetry-val" id="telemetry-speed">0.0 t/s</div>
+        </div>
+        <div class="goal-telemetry-item">
+          <div class="goal-telemetry-label">Tokens</div>
+          <div class="goal-telemetry-val" id="telemetry-tokens">0</div>
+        </div>
+      </div>
+      <div style="font-size:11px;font-weight:600;color:var(--fg-dim);text-transform:uppercase;letter-spacing:0.5px;margin:10px 0 4px">Stack Híbrido Cooperativo (GPU Master + CPU Pool)</div>
+      <div class="goal-slots-grid" id="goal-slots-container"></div>
+      <div class="goal-event-ticker" id="goal-ticker">
+        <i class="dot working"></i> <span id="goal-ticker-text">Descomponiendo objetivo en plan de tareas...</span>
+      </div>
+      <div id="goal-verification-container" style="display:none">
+        <div style="font-size:11.5px;font-weight:600;color:var(--fg-dim);text-transform:uppercase;margin:14px 0 6px">Auditoría Determinística de Evidencia en Disco</div>
+        <table class="goal-verification-table">
+          <thead>
+            <tr>
+              <th>Archivo</th>
+              <th>Estado</th>
+              <th>Palabras</th>
+              <th>Bytes</th>
+              <th>Páginas</th>
+            </tr>
+          </thead>
+          <tbody id="goal-verification-body"></tbody>
+        </table>
+      </div>
+    `;
+
+    content.innerHTML = "";
+    content.appendChild(card);
+
+    const badge = card.querySelector("#goal-status-badge");
+    const tasksRatio = card.querySelector("#goal-tasks-ratio");
+    const pctVal = card.querySelector("#goal-pct-val");
+    const barFill = card.querySelector("#goal-bar-fill");
+    const telWords = card.querySelector("#telemetry-words");
+    const telPages = card.querySelector("#telemetry-pages");
+    const telSpeed = card.querySelector("#telemetry-speed");
+    const telTokens = card.querySelector("#telemetry-tokens");
+    const slotsContainer = card.querySelector("#goal-slots-container");
+    const tickerText = card.querySelector("#goal-ticker-text");
+    const verifContainer = card.querySelector("#goal-verification-container");
+    const verifBody = card.querySelector("#goal-verification-body");
+
+    try {
+      const response = await fetch("/api/goal", {
+        method: "POST",
+        signal: controller.signal,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ objective }),
+      });
+
+      if (!response.ok) {
+        throw new Error("HTTP " + response.status + ": " + (await response.text()));
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const jsonStr = trimmed.slice(5).trim();
+          if (!jsonStr) continue;
+
+          let evt;
+          try { evt = JSON.parse(jsonStr); } catch (e) { continue; }
+
+          if (evt.type === "plan") {
+            badge.textContent = "RUNNING";
+            tasksRatio.textContent = "Plan: " + evt.plan.tasks.length + " tareas (" + evt.plan.topic + ")";
+            tickerText.textContent = "Plan generado: " + evt.plan.min_total_files + " capítulos requeridos en " + evt.plan.target_dir;
+          } else if (evt.type === "snapshot") {
+            const pct = Math.min(100, Math.max(0, evt.percent_complete || 0));
+            barFill.style.width = pct + "%";
+            pctVal.textContent = pct.toFixed(1) + "%";
+            tasksRatio.textContent = evt.completed_tasks + " / " + evt.total_tasks + " tareas completadas";
+            telWords.textContent = (evt.total_words_written || 0).toLocaleString();
+            telPages.textContent = ((evt.total_words_written || 0) / 250).toFixed(1);
+            telSpeed.textContent = (evt.current_speed_tok_s || 0).toFixed(1) + " t/s";
+            telTokens.textContent = (evt.total_tokens_consumed || 0).toLocaleString();
+            if (evt.latest_event) tickerText.textContent = evt.latest_event;
+
+            if (evt.worker_slots && evt.worker_slots.length) {
+              slotsContainer.innerHTML = evt.worker_slots.map(function (s) {
+                const isWorking = s.state === "working";
+                const isDone = s.state === "completed";
+                const isErr = s.state === "error";
+                const dotClass = isWorking ? "working" : (isDone ? "ok" : (isErr ? "err" : ""));
+                const cardClass = isWorking ? "working" : (isDone ? "done" : "");
+                return (
+                  '<div class="goal-slot-card ' + cardClass + '">' +
+                  '<div class="goal-slot-head">' +
+                  '<span class="goal-slot-name">' + escapeHtml(s.name) + '</span>' +
+                  '<span class="pill" style="font-size:10px"><i class="dot ' + dotClass + '"></i>' + escapeHtml(s.state.toUpperCase()) + '</span>' +
+                  '</div>' +
+                  '<div class="goal-slot-task" title="' + escapeHtml(s.current_task) + '">' + escapeHtml(s.current_task) + '</div>' +
+                  '<div style="font-size:10px;color:var(--fg-dim);margin-top:3px;font-family:var(--mono)">' +
+                  s.tokens_processed.toLocaleString() + ' tok · ' + (s.speed_tok_s ? s.speed_tok_s.toFixed(1) + ' t/s' : '—') +
+                  '</div>' +
+                  '</div>'
+                );
+              }).join("");
+            }
+          } else if (evt.type === "complete") {
+            barFill.style.width = "100%";
+            pctVal.textContent = "100%";
+            if (evt.success) {
+              badge.textContent = "ACCOMPLISHED";
+              badge.className = "goal-badge success";
+              tickerText.textContent = "✓ Objetivo completado exitosamente: todas las aserciones determinísticas verificadas en disco.";
+            } else {
+              badge.textContent = "INCOMPLETE";
+              badge.className = "goal-badge";
+              tickerText.textContent = "Auditoría finalizada: volumen alcanzado (" + evt.total_words.toLocaleString() + " palabras / " + evt.estimated_pages + " págs).";
+            }
+
+            if (evt.verification && evt.verification.details) {
+              verifContainer.style.display = "block";
+              verifBody.innerHTML = evt.verification.details.map(function (d) {
+                const isOk = d.status === "ok";
+                const pill = isOk ? '<span class="pill-pass">PASS</span>' : '<span class="pill-warn">UNDER_LENGTH</span>';
+                const estP = (d.words / 250).toFixed(1);
+                return (
+                  '<tr>' +
+                  '<td>' + escapeHtml(d.filename) + '</td>' +
+                  '<td>' + pill + '</td>' +
+                  '<td>' + d.words.toLocaleString() + '</td>' +
+                  '<td>' + d.bytes.toLocaleString() + ' B</td>' +
+                  '<td>' + estP + '</td>' +
+                  '</tr>'
+                );
+              }).join("");
+            }
+          } else if (evt.type === "error") {
+            badge.textContent = "ERROR";
+            badge.className = "goal-badge pill-err";
+            tickerText.textContent = "Error durante ejecución: " + evt.error;
+          }
+          scrollToBottom(false);
+        }
+      }
+    } catch (err) {
+      if (err.name !== "AbortError") {
+        badge.textContent = "ERROR";
+        tickerText.textContent = "Falla de conexión: " + err.message;
+      }
+    } finally {
+      node.classList.remove("streaming");
+      setStreaming(false);
+      assistant.content = "🎯 **Objetivo ejecutado:** `" + objective + "` (Ver tarjeta de telemetría arriba)";
+      saveThreads();
+    }
+  }
+
+  async function refreshClusterStatus() {
+    try {
+      const resp = await fetch("/api/cluster/status");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (el.pillGpu && data.gpu_master) {
+        const dot = el.pillGpu.querySelector(".dot");
+        if (dot) dot.className = "dot " + (data.gpu_master.online ? "ok" : "err");
+      }
+      if (el.pillCpu && data.cpu_pool) {
+        const dot = el.pillCpu.querySelector(".dot");
+        const anyBusy = data.cpu_pool.slots && data.cpu_pool.slots.some(function (s) { return s.is_processing; });
+        if (dot) dot.className = "dot " + (anyBusy ? "working" : (data.cpu_pool.online ? "ok" : "err"));
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  setInterval(refreshClusterStatus, 8000);
+
   async function send(text) {
     if (state.streaming || (!text.trim() && !state.pendingAttachments.length)) return;
 
@@ -2832,8 +3507,24 @@
 
     el.prompt.value = "";
     autoGrow();
+    if (el.slashMenu) el.slashMenu.style.display = "none";
 
-    await streamAssistantTurn(thread, assistant, node);
+    const trimmedCmd = text.trim();
+    if (trimmedCmd.startsWith("/goal")) {
+      await streamGoalTurn(thread, assistant, node, trimmedCmd);
+    } else if (trimmedCmd.startsWith("/cluster")) {
+      await showClusterStatus(thread, assistant, node);
+    } else if (trimmedCmd.startsWith("/stats")) {
+      await showGraphStats(thread, assistant, node);
+    } else if (trimmedCmd.startsWith("/help")) {
+      showHelpCard(thread, assistant, node);
+    } else if (trimmedCmd.startsWith("/clear")) {
+      thread.messages = [];
+      saveThreads();
+      renderConversation();
+    } else {
+      await streamAssistantTurn(thread, assistant, node);
+    }
   }
 
   function generationBudget() {
@@ -2910,11 +3601,45 @@
     el.prompt.style.height = Math.min(el.prompt.scrollHeight, 210) + "px";
   }
 
-  el.prompt.addEventListener("input", autoGrow);
+  el.prompt.addEventListener("input", function () {
+    autoGrow();
+    updateSlashMenu();
+  });
   el.prompt.addEventListener("keydown", function (event) {
+    if (el.slashMenu && el.slashMenu.style.display !== "none" && activeSlashFiltered.length > 0) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        slashSelectedIndex = (slashSelectedIndex + 1) % activeSlashFiltered.length;
+        updateSlashMenu();
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        slashSelectedIndex = (slashSelectedIndex - 1 + activeSlashFiltered.length) % activeSlashFiltered.length;
+        updateSlashMenu();
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+        if (el.prompt.value.startsWith("/") && !el.prompt.value.includes(" ")) {
+          event.preventDefault();
+          selectSlashItem(slashSelectedIndex);
+          return;
+        }
+      }
+      if (event.key === "Escape") {
+        el.slashMenu.style.display = "none";
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       send(el.prompt.value);
+    }
+  });
+
+  document.addEventListener("click", function (e) {
+    if (el.slashMenu && el.composer && !el.composer.contains(e.target)) {
+      el.slashMenu.style.display = "none";
     }
   });
 
@@ -2951,8 +3676,10 @@
   refreshHealth();
   refreshUniverses();
   refreshStats();
+  refreshClusterStatus();
   setInterval(refreshHealth, 15000);
   setInterval(refreshStats, 10000);
+  setInterval(refreshClusterStatus, 8000);
   el.prompt.focus();
 })();
 </script>
