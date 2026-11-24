@@ -107,8 +107,13 @@ Ejecución real de un plan de 4 capítulos contra el stack híbrido
 | Evidencia | Resultado |
 | :--- | --- |
 | Concurrencia real | **GPU :8081 con 1 petición + CPU :8082 con 3 en vuelo** a la vez: el pool de CPU queda saturado mientras el master trabaja |
-| Capítulos escritos | 4/4 en disco, con 1.257 / 2.250 / 1.571 / 1.146 palabras |
-| Tasa de acierto del caché del clúster tras la corrida | **70,8 %** (GPU 74,6 %, CPU 40,0 %) |
+| Capítulos escritos | 4/4 en disco, con 1.257 / 2.250 / 1.571 / 1.146 palabras (6.224 en total) |
+| Tasa de acierto del caché del clúster tras la corrida | **73,6 %** (282.438 tokens cacheados / 101.537 procesados) |
+
+Artefacto: `data/audit/staff_audit_goal_dispatch_live.json`. La fase principal de
+despacho se completó (4/4 capítulos); la fase de refinamiento se detuvo por
+alargarse, de modo que las cifras del artefacto se reconstruyeron desde el
+estado observable en disco y los contadores Prometheus de ambos servidores.
 
 ---
 
