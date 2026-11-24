@@ -980,11 +980,12 @@ class GoalOrchestrator:
         try:
             file_path = Path(task.path)
             file_path.parent.mkdir(parents=True, exist_ok=True)
+            clean_content = self._sanitize_markdown_output(content)
             with open(file_path, "w", encoding="utf-8") as f:
-                f.write(content)
+                f.write(clean_content)
 
-            words = len(content.split())
-            bytes_len = len(content.encode("utf-8"))
+            words = len(clean_content.split())
+            bytes_len = len(clean_content.encode("utf-8"))
 
             task.status = "completed"
             task.words_written = words
@@ -1147,8 +1148,9 @@ class GoalOrchestrator:
                 "\n\n---\n\n"
                 "### Secciones Avanzadas y Ejercicios Resueltos Adicionales (Revisión Editorial)\n\n"
             )
+            clean_content = self._sanitize_markdown_output(content)
             with open(file_path, "a", encoding="utf-8") as f:
-                f.write(sep + content)
+                f.write(sep + clean_content)
 
             total_content = file_path.read_text(encoding="utf-8")
             task.words_written = len(total_content.split())
@@ -1545,6 +1547,24 @@ class GoalOrchestrator:
             estimated_pages=estimated_pages,
             details=details,
         )
+
+    @staticmethod
+    def _sanitize_markdown_output(content: str) -> str:
+        """Strip accidental wrapping code block fences emitted by models."""
+        text = content.strip()
+        if text.startswith("```"):
+            first_newline = text.find("\n")
+            if first_newline != -1:
+                first_line = text[:first_newline].strip()
+                if re.match(r"^```(?:markdown|md|latex|{=latex}|text)?$", first_line, re.IGNORECASE):
+                    trailing_fence = text.rfind("\n```")
+                    if trailing_fence > first_newline:
+                        text = text[first_newline + 1 : trailing_fence].strip()
+                    elif text.endswith("```"):
+                        text = text[first_newline + 1 : -3].strip()
+                    else:
+                        text = text[first_newline + 1 :].strip()
+        return text
 
     # ------------------------------------------------------------------
     # Extraction & Parsing Helpers

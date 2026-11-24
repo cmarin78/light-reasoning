@@ -1015,3 +1015,20 @@ def test_dispatcher_runner_waits_instead_of_shrinking_the_pool() -> None:
     dispatcher.release(first[1].slot_id)
     thread.join(timeout=5)
     assert outcome and outcome[0] is not None, "the waiter must get the pending task"
+
+
+def test_sanitize_markdown_output_strips_outer_fences() -> None:
+    """Accidental outer code fences emitted by LLMs must be stripped."""
+    orchestrator = GoalOrchestrator()
+
+    # Case 1: ```markdown ... ```
+    raw_md = "```markdown\n# Capítulo 2\nContenido de prueba\n```"
+    assert orchestrator._sanitize_markdown_output(raw_md) == "# Capítulo 2\nContenido de prueba"
+
+    # Case 2: ```{=latex} ... ```
+    raw_latex = "```{=latex}\n# Capítulo 4\nEcuación: $\\nabla f$\n```"
+    assert orchestrator._sanitize_markdown_output(raw_latex) == "# Capítulo 4\nEcuación: $\\nabla f$"
+
+    # Case 3: Clean markdown without outer fences preserved untouched
+    clean_text = "# Capítulo 1\n```python\nprint('code block inside')\n```"
+    assert orchestrator._sanitize_markdown_output(clean_text) == clean_text

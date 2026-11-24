@@ -599,50 +599,49 @@ def _stream_gateway_turn(
         },
     )
     try:
-        response = urllib.request.urlopen(req, timeout=120)
-    except Exception as exc:
-        console.print(Text(f"Gateway request error: {exc}", style="red"))
+        response = urllib.request.urlopen(req, timeout=180)
+        last_synap_meta: dict[str, Any] = {}
+        with render_markdown_stream(console) as streamer:
+            for raw_line in response:
+                line = raw_line.decode("utf-8").strip()
+                if not line or not line.startswith("data: "):
+                    continue
+                data_str = line[len("data: ") :].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+
+                event_type = event.get("type")
+                if event_type == "tool_call_start":
+                    tool = event.get("tool")
+                    args = event.get("arguments", {})
+                    console.print(
+                        f"\n[bold magenta]⚡ Invocando herramienta:[/bold magenta] "
+                        f"[bold cyan]{tool}[/bold cyan] [dim]{json.dumps(args, default=str)}[/dim]"
+                    )
+                elif event_type == "tool_call_result":
+                    tool = event.get("tool")
+                    status = event.get("status")
+                    dur = event.get("duration_ms")
+                    console.print(
+                        f"[dim]✓ {tool} completó en {dur}ms (status: {status})[/dim]\n"
+                    )
+
+                if "synap" in event and isinstance(event["synap"], dict):
+                    last_synap_meta.update(event["synap"])
+
+                choices = event.get("choices") or []
+                for choice in choices:
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content")
+                    if content:
+                        streamer.write(content)
+    except (TimeoutError, urllib.error.URLError, OSError) as exc:
+        console.print(Text(f"\n[Error en el stream del Gateway: {exc}]", style="bold red"))
         return
-
-    last_synap_meta: dict[str, Any] = {}
-    with render_markdown_stream(console) as streamer:
-        for raw_line in response:
-            line = raw_line.decode("utf-8").strip()
-            if not line or not line.startswith("data: "):
-                continue
-            data_str = line[len("data: ") :].strip()
-            if data_str == "[DONE]":
-                break
-            try:
-                event = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-
-            event_type = event.get("type")
-            if event_type == "tool_call_start":
-                tool = event.get("tool")
-                args = event.get("arguments", {})
-                console.print(
-                    f"\n[bold magenta]⚡ Invocando herramienta:[/bold magenta] "
-                    f"[bold cyan]{tool}[/bold cyan] [dim]{json.dumps(args, default=str)}[/dim]"
-                )
-            elif event_type == "tool_call_result":
-                tool = event.get("tool")
-                status = event.get("status")
-                dur = event.get("duration_ms")
-                console.print(
-                    f"[dim]✓ {tool} completó en {dur}ms (status: {status})[/dim]\n"
-                )
-
-            if "synap" in event and isinstance(event["synap"], dict):
-                last_synap_meta.update(event["synap"])
-
-            choices = event.get("choices") or []
-            for choice in choices:
-                delta = choice.get("delta") or {}
-                content = delta.get("content")
-                if content:
-                    streamer.write(content)
 
     if last_synap_meta:
         ttft = last_synap_meta.get("ttft_ms", 0.0)
