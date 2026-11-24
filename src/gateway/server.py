@@ -505,11 +505,28 @@ _STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+_BLOCKER_OR_NOT_FOUND_PATTERNS: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"no\s+se\s+encontr[óoóa-z]*\b"
+    r"|no\s+existe\b"
+    r"|archivo\s+no\s+encontrado\b"
+    r"|no\s+pude\s+encontrar\b"
+    r"|file\s+not\s+found\b"
+    r"|not\s+found\b"
+    r"|no\s+tengo\s+acceso\b"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def _is_premature_conversational_stall(text: str) -> bool:
     """Detect if the assistant finished turn by asking whether to continue rather than completing the task."""
     clean = text.strip()
     if not clean:
+        return False
+    # If the assistant is legitimately reporting a missing file, error, or access blocker,
+    # asking the user for clarification is not a premature task stall.
+    if _BLOCKER_OR_NOT_FOUND_PATTERNS.search(clean):
         return False
     tail = clean[-350:] if len(clean) > 350 else clean
     return bool(_STALL_PATTERNS.search(tail))
@@ -1074,6 +1091,21 @@ def create_app(
         session.reset_universe(universe_id)
         return {"status": "ok", "universe_id": universe_id}
 
+    @app.post("/api/universes/{universe_id}/context")
+    async def record_universe_context(universe_id: str, request: Request) -> dict[str, Any]:
+        """Record contextual information (e.g. completed goal results, active workspace) into a universe."""
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        text = str(payload.get("text", "") if isinstance(payload, dict) else "").strip()
+        role = str(payload.get("role", "SYSTEM") if isinstance(payload, dict) else "SYSTEM").strip().upper()
+        if not text:
+            raise HTTPException(status_code=400, detail="text is required")
+        session = session_manager.session()
+        session.record_turn(role, text, universe_id)
+        return {"status": "ok", "universe_id": universe_id}
+
     @app.get("/api/universes/{universe_id}/timeline")
     async def universe_timeline(
         universe_id: str,
@@ -1499,6 +1531,13 @@ def create_app(
         def worker_runner() -> None:
             try:
                 res = orchestrator.execute(plan, progress_callback=on_progress)
+                if res.success and plan.target_dir:
+                    try:
+                        from workspace.indexer import default_workspace_indexer
+
+                        default_workspace_indexer.index_workspace(plan.target_dir)
+                    except Exception:
+                        pass
                 complete_data = {
                     "type": "complete",
                     "success": res.success,

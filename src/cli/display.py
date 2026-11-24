@@ -185,6 +185,12 @@ class MarkdownStreamer:
         if self._live is not None:
             self._live.update(self._renderable())
 
+    def reset(self) -> None:
+        """Clear accumulated buffer when speculative pre-tool text is wiped by the gateway."""
+        self._buffer.clear()
+        if self._live is not None:
+            self._live.update(self._renderable())
+
     def flush(self) -> None:
         """Finish the live region and print the final markdown."""
         if self._live is not None:

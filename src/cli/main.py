@@ -636,6 +636,9 @@ def _stream_gateway_turn(
                 choices = event.get("choices") or []
                 for choice in choices:
                     delta = choice.get("delta") or {}
+                    if delta.get("reset"):
+                        streamer.reset()
+                        continue
                     content = delta.get("content")
                     if content:
                         streamer.write(content)
@@ -742,7 +745,7 @@ def _execute_goal_command(
     master_url: str = DEFAULT_SERVER_URL,
     worker_url: str = DEFAULT_CPU_SERVER_URL,
     gateway_url: str = DEFAULT_GATEWAY_URL,
-) -> None:
+) -> tuple[GoalPlan, GoalExecutionResult] | None:
     """Execute an autonomous long-running goal with live UI and deterministic audit."""
     console.print()
     console.print(
@@ -875,6 +878,7 @@ def _execute_goal_command(
             box=rich.box.ROUNDED,
         )
     )
+    return plan, result
 
 
 def _run_gateway_single_turn(
@@ -935,7 +939,31 @@ def _run_gateway_repl(
                 console.print(Text("usage: /goal <objective>", style="yellow"))
                 continue
             objective = parts[1].strip()
-            _execute_goal_command(objective, console, gateway_url=gateway_url)
+            goal_res = _execute_goal_command(objective, console, gateway_url=gateway_url)
+            if goal_res is not None:
+                plan, result = goal_res
+                if result.success and plan.target_dir:
+                    try:
+                        from workspace.indexer import default_workspace_indexer
+
+                        default_workspace_indexer.index_workspace(plan.target_dir)
+                    except Exception:
+                        pass
+                    try:
+                        file_names = ", ".join(t.filename for t in plan.tasks)
+                        ctx_text = (
+                            f"[Objetivo completado: '{plan.topic}'. "
+                            f"Directorio de trabajo activo: {plan.target_dir}. "
+                            f"Archivos generados: {file_names}]"
+                        )
+                        _gateway_json(
+                            f"/api/universes/{current_universe}/context",
+                            method="POST",
+                            data={"text": ctx_text, "role": "SYSTEM"},
+                            url=gateway_url,
+                        )
+                    except Exception:
+                        pass
             continue
         _stream_gateway_turn(user_input, current_universe, console, gateway_url)
 
@@ -1119,7 +1147,27 @@ def _run_repl(session: ChatSession, console: Console) -> None:
                 console.print(Text("usage: /goal <objective>", style="yellow"))
                 continue
             objective = parts[1].strip()
-            _execute_goal_command(objective, console, master_url=session.server_url)
+            goal_res = _execute_goal_command(objective, console, master_url=session.server_url)
+            if goal_res is not None:
+                plan, result = goal_res
+                if result.success and plan.target_dir:
+                    try:
+                        from workspace.indexer import default_workspace_indexer
+
+                        default_workspace_indexer.index_workspace(plan.target_dir)
+                    except Exception:
+                        pass
+                    try:
+                        file_names = ", ".join(t.filename for t in plan.tasks)
+                        session.record_turn(
+                            "SYSTEM",
+                            f"[Objetivo completado: '{plan.topic}'. "
+                            f"Directorio de trabajo activo: {plan.target_dir}. "
+                            f"Archivos generados: {file_names}]",
+                            session.universe_id,
+                        )
+                    except Exception:
+                        pass
             continue
         _run_single_turn(session, user_input, console)
 

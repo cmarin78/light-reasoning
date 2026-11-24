@@ -1712,8 +1712,15 @@ class WorkspaceIndexer:
         candidate = Path(file_path).expanduser()
         target = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
 
+        if not target.exists() and self._active_root is not None:
+            # Fallback 1: try active workspace root if set
+            active_target = (self._active_root / candidate).resolve()
+            if active_target.exists() and active_target.is_file():
+                target = active_target
+                root = self._active_root
+
         if not target.exists():
-            # Fallback: try resolving file_path across HOME / CWD / ancestors
+            # Fallback 2: try resolving file_path across HOME / CWD / ancestors
             alt = self._resolve_root(file_path)
             if alt.is_file():
                 target = alt

@@ -149,3 +149,21 @@ async def test_goal_endpoint_rejects_spurious_plan_via_semantic_gate() -> None:
         data = json.loads(body.decode("utf-8"))
         assert "detail" in data
         assert data["detail"]["error"] == "SemanticSanityError"
+
+
+@pytest.mark.anyio
+async def test_universe_context_endpoint() -> None:
+    """POST /api/universes/{universe_id}/context records context turn without LLM call."""
+    status, _, body = await _call(
+        "POST",
+        "/api/universes/univ-default/context",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps({
+            "text": "[Objetivo completado: 'Vector Gradiente'. Directorio activo: ~/Documents/synap/Gradient]",
+            "role": "SYSTEM",
+        }).encode("utf-8"),
+    )
+    assert status == 200
+    data = json.loads(body.decode("utf-8"))
+    assert data["status"] == "ok"
+    assert data["universe_id"] == "univ-default"

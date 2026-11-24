@@ -1435,6 +1435,14 @@ class GoalOrchestrator:
 
             verification = self.verify(plan)
 
+        if verification.passed and plan.target_dir:
+            try:
+                from workspace.indexer import default_workspace_indexer
+
+                default_workspace_indexer.index_workspace(plan.target_dir)
+            except Exception:
+                pass
+
         elapsed = time.perf_counter() - start_time
         completed_count = sum(1 for t in plan.tasks if t.status == "completed")
         failed_count = sum(1 for t in plan.tasks if t.status == "failed")
