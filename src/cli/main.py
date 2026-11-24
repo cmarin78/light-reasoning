@@ -2061,6 +2061,7 @@ def _worker_start(
     model: str = DEFAULT_WORKER_MODEL,
     host: str = "127.0.0.1",
     port: int = 8082,
+    ctx_size: int = 32768,
     timeout: float = 30.0,
     console: Console | None = None,
 ) -> None:
@@ -2080,7 +2081,7 @@ def _worker_start(
         draft_model_path=None,
         host=host,
         port=port,
-        ctx_size=8192,
+        ctx_size=ctx_size,
         threads=16,
         gpu_layers=0,
         parallel=4,
@@ -2197,6 +2198,7 @@ def start(
                 model=worker_model,
                 host=host,
                 port=worker_port,
+                ctx_size=ctx_size,
                 timeout=min(timeout, 30.0),
                 console=console,
             )

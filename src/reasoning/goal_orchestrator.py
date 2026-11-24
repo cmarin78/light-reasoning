@@ -225,18 +225,25 @@ class GoalOrchestrator:
             {"role": "user", "content": task.prompt},
         ]
 
+        is_gpu = (target_url == self.master_url)
+        model_name = (
+            "Qwen2.5-14B-Instruct-Q4_K_M" if is_gpu else "qwen2.5-3b-instruct-q8_0"
+        )
+
         payload = {
-            "model": "qwen2.5-3b-instruct-q8_0",
+            "model": model_name,
             "messages": messages,
             "max_tokens": 4096,
             "temperature": 0.3,
             "stream": False,
         }
 
-        # Try designated worker pool first, fallback to master if needed
+        # Try designated worker pool first, fallback to opposite endpoint if needed
         urls_to_try = [target_url]
-        if target_url != self.master_url:
-            urls_to_try.append(self.master_url)
+        fallback_url = (
+            self.worker_url if target_url == self.master_url else self.master_url
+        )
+        urls_to_try.append(fallback_url)
 
         content = ""
         last_error = ""
@@ -308,30 +315,32 @@ class GoalOrchestrator:
         plan: GoalPlan,
         progress_callback: Callable[..., None] | None = None,
     ) -> GoalExecutionResult:
-        """Execute the plan using the worker pool and verify deterministic evidence."""
+        """Execute the plan using the hybrid cooperative stack (GPU Master + CPU pool)."""
         start_time = time.perf_counter()
         Path(plan.target_dir).mkdir(parents=True, exist_ok=True)
 
         lock = threading.Lock()
         slot_queue: queue.Queue[int] = queue.Queue()
+        # Enqueue GPU Master (slot 0) first so it immediately takes a heavy chapter
+        slot_queue.put(0)
         for i in range(1, self.max_workers + 1):
             slot_queue.put(i)
 
         slots_state: dict[int, WorkerSlotState] = {
-            i: WorkerSlotState(
+            0: WorkerSlotState(
+                slot_id=0,
+                name="GPU Master (:8081)",
+                state="idle",
+                current_task="[Waiting]",
+            )
+        }
+        for i in range(1, self.max_workers + 1):
+            slots_state[i] = WorkerSlotState(
                 slot_id=i,
                 name=f"CPU Slot {i} (:8082)",
                 state="idle",
                 current_task="[Waiting]",
             )
-            for i in range(1, self.max_workers + 1)
-        }
-        master_slot = WorkerSlotState(
-            slot_id=0,
-            name="GPU Master (:8081)",
-            state="standby",
-            current_task="[Supervising & Invariants]",
-        )
 
         def emit_snapshot(event: str) -> None:
             if not progress_callback:
@@ -354,8 +363,7 @@ class GoalOrchestrator:
                 total_words_written=sum(t.words_written for t in plan.tasks),
                 total_tokens_consumed=sum(t.total_tokens for t in plan.tasks),
                 current_speed_tok_s=avg_speed,
-                worker_slots=[master_slot]
-                + [slots_state[i] for i in range(1, self.max_workers + 1)],
+                worker_slots=[slots_state[i] for i in range(self.max_workers + 1)],
                 latest_event=event,
             )
             try:
@@ -366,14 +374,21 @@ class GoalOrchestrator:
         def run_worker_task(task: GoalTask) -> bool:
             slot_id = slot_queue.get()
             try:
-                task.assigned_worker = f"CPU Slot {slot_id} (:8082)"
+                is_gpu = (slot_id == 0)
+                worker_label = (
+                    "GPU Master (:8081) [14B]"
+                    if is_gpu
+                    else f"CPU Slot {slot_id} (:8082) [3B]"
+                )
+                target_url = self.master_url if is_gpu else self.worker_url
+                task.assigned_worker = worker_label
                 task.activity = "Generating markdown content"
                 with lock:
                     slots_state[slot_id].state = "working"
                     slots_state[slot_id].current_task = f"{task.title[:32]}..."
-                    emit_snapshot(f"Delegated {task.filename} to Slot {slot_id}")
+                    emit_snapshot(f"Delegated {task.filename} to {worker_label}")
 
-                res = self.execute_task(task, plan)
+                res = self.execute_task(task, plan, endpoint_url=target_url)
 
                 with lock:
                     slots_state[slot_id].tokens_processed += task.total_tokens
@@ -382,15 +397,15 @@ class GoalOrchestrator:
                     slots_state[slot_id].current_task = (
                         f"{task.filename} ({task.words_written}w)"
                     )
-                    emit_snapshot(f"Slot {slot_id} finished {task.filename}")
+                    emit_snapshot(f"{worker_label} finished {task.filename}")
                 return res
             finally:
                 slot_queue.put(slot_id)
 
-        emit_snapshot("Initialized worker pool (4 CPU slots, 0 MB VRAM)")
+        emit_snapshot("Initialized hybrid cooperative stack (GPU Master 14B + 4x CPU slots 3B)")
 
-        # Dispatch tasks across CPU Worker Pool (4 slots)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+        # Dispatch tasks across Hybrid Stack (1 GPU + 4 CPU = 5 concurrent workers)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers + 1) as executor:
             future_to_task = {
                 executor.submit(run_worker_task, task): task for task in plan.tasks
             }
@@ -407,6 +422,11 @@ class GoalOrchestrator:
                     except TypeError:
                         pass
 
+        # Reset GPU slot state to standby supervision when tasks complete
+        with lock:
+            slots_state[0].state = "standby"
+            slots_state[0].current_task = "[Supervising & Invariants]"
+
         # Deterministic Verification Gate
         verification = self.verify(plan)
 
@@ -417,12 +437,12 @@ class GoalOrchestrator:
         if failed_tasks:
             emit_snapshot(f"Retrying {len(failed_tasks)} incomplete tasks via GPU Master")
             for task in failed_tasks:
-                master_slot.state = "working"
-                master_slot.current_task = f"Retrying {task.filename}"
+                slots_state[0].state = "working"
+                slots_state[0].current_task = f"Retrying {task.filename}"
                 emit_snapshot(f"GPU Master retrying {task.filename}")
                 self.execute_task(task, plan, endpoint_url=self.master_url)
-                master_slot.state = "standby"
-                master_slot.current_task = "[Supervising & Invariants]"
+                slots_state[0].state = "standby"
+                slots_state[0].current_task = "[Supervising & Invariants]"
                 emit_snapshot(f"Master finished retry for {task.filename}")
             verification = self.verify(plan)
 

@@ -295,3 +295,40 @@ def test_execute_plan_emits_snapshots_and_telemetry(tmp_path: Path) -> None:
     last_snap = snapshots[-1]
     assert last_snap.completed_tasks == 2
     assert len(last_snap.worker_slots) >= 3
+
+
+def test_hybrid_stack_dispatches_gpu_and_cpu(tmp_path: Path) -> None:
+    """Hybrid stack must dispatch tasks to both GPU Master (:8081) and CPU workers (:8082)."""
+    orchestrator = GoalOrchestrator(max_workers=2)
+    target_dir = str(tmp_path / "test_hybrid")
+    t1 = GoalTask("t1", "Capítulo 1", "capitulo_01.md", "prompt", f"{target_dir}/capitulo_01.md", min_words=10)
+    t2 = GoalTask("t2", "Capítulo 2", "capitulo_02.md", "prompt", f"{target_dir}/capitulo_02.md", min_words=10)
+    t3 = GoalTask("t3", "Capítulo 3", "capitulo_03.md", "prompt", f"{target_dir}/capitulo_03.md", min_words=10)
+    plan = GoalPlan(
+        objective="test",
+        topic="Test Topic",
+        target_dir=target_dir,
+        tasks=[t1, t2, t3],
+        min_total_files=3,
+        min_total_words=30,
+        estimated_pages=1,
+    )
+
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = json.dumps({
+        "choices": [{
+            "message": {
+                "content": "Contenido generado en stack hibrido con suficientes palabras tecnicas para satisfacer el requerimiento minimo de verificacion rigurosa."
+            }
+        }],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 150, "total_tokens": 200},
+    }).encode("utf-8")
+    mock_resp.__enter__.return_value = mock_resp
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        res = orchestrator.execute(plan)
+
+    assert res.success
+    assigned = [t.assigned_worker for t in plan.tasks]
+    assert any("GPU Master" in a for a in assigned)
+    assert any("CPU Slot" in a for a in assigned)
