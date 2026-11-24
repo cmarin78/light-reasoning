@@ -19,6 +19,33 @@ def test_detects_spanish_conversational_stalls() -> None:
 
 
 def test_ignores_genuine_answers_and_normal_text() -> None:
+    substantive_tutorial = """
+Para analizar el estado de varias instancias EC2 en AWS, puedes usar tanto el AWS CLI como Python.
+Aquí te muestro cómo hacerlo con ambos métodos:
+
+### Usando AWS CLI
+Ejecutar el comando `aws ec2 describe-instances`:
+```bash
+aws ec2 describe-instances --query "Reservations[*].Instances[*].[InstanceId,State.Name]" --output table
+```
+
+### Usando Python con Boto3
+```python
+import boto3
+
+def get_ec2_instance_status():
+    ec2 = boto3.client('ec2')
+    return ec2.describe_instances()
+```
+
+### Automatización
+Puedes programar el script con cron en Linux:
+```bash
+0 * * * * /usr/bin/python3 /ruta/ec2_status.py >> /var/log/ec2.log 2>&1
+```
+
+¿Te gustaría que desarrolle y ejecute un script de ejemplo para ti?
+"""
     legitimate = [
         "La respuesta final es 26 ovejas vivas en el corral.",
         "El resultado del cálculo de Bayes arroja un 9.05% de probabilidad.",
@@ -28,6 +55,30 @@ def test_ignores_genuine_answers_and_normal_text() -> None:
         "No se encontraron los archivos capitulo_02.md y capitulo_04.md en el directorio actual. Asegúrate de que los nombres de los archivos sean correctos y que estén en el directorio adecuado. Si necesitas ayuda con la formateo de estos archivos, avísame y continuaré ayudándote.",
         "El archivo capitulo_02.md no existe en la ruta especificada. Por favor indícame la ruta correcta o avísame.",
         "File not found: 'capitulo_02.md'. Let me know where the file is stored.",
+        substantive_tutorial,
     ]
     for text in legitimate:
         assert not _is_premature_conversational_stall(text), f"False positive stall on: {text}"
+
+
+def test_detects_substantive_pipeline_stall() -> None:
+    substantive_pipeline_stall = """
+# Capítulo 1: Fundamentos de Redes Neuronales y Espacios Convolucionales
+
+En este primer capítulo abordamos la estructura matemática de los grafos acíclicos dirigidos
+que componen una red neuronal feedforward. Analizamos las transformaciones afines combinadas
+con funciones de activación no lineales como ReLU, GELU y Swish. Demostramos la propiedad
+de aproximación universal y derivamos las ecuaciones de backpropagation usando la regla de
+la cadena matricial. Concluimos con una discusión detallada sobre la regularización L2 y el
+fenómeno del desvanecimiento del gradiente en arquitecturas profundas.
+
+```python
+import numpy as np
+
+def relu(x):
+    return np.maximum(0, x)
+```
+
+He completado el desarrollo teórico de este primer módulo. ¿Deseas que comience con el siguiente capítulo?
+"""
+    assert _is_premature_conversational_stall(substantive_pipeline_stall), "Failed to detect pipeline stall"

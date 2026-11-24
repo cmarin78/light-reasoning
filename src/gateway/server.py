@@ -518,6 +518,19 @@ _BLOCKER_OR_NOT_FOUND_PATTERNS: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
+_PIPELINE_STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"¿(?:deseas|quieres|te\s+gustar[íi]a)\s+que\s+(?:contin[uú]e|siga|proceda|comience|avance|genere)\s+(?:con\s+)?(?:el\s+|la\s+)?(?:siguiente|pr[óo]xim[oa])\b"
+    r"|¿(?:procedo|comienzo|contin[uú]o|continuamos|seguimos)\s+(?:con\s+)?(?:el\s+|la\s+)?(?:siguiente|pr[óo]xim[oa]|cap[íi]tulo|secci[óo]n|paso|parte)\b"
+    r"|¿(?:comienzo|procedo)\s+con\s+el\s+paso\b"
+    r"|shall\s+i\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r"|would\s+you\s+like\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r"|do\s+you\s+want\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r")"
+    r".*?[.?!¿?]?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
 
 def _is_premature_conversational_stall(text: str) -> bool:
     """Detect if the assistant finished turn by asking whether to continue rather than completing the task."""
@@ -528,8 +541,23 @@ def _is_premature_conversational_stall(text: str) -> bool:
     # asking the user for clarification is not a premature task stall.
     if _BLOCKER_OR_NOT_FOUND_PATTERNS.search(clean):
         return False
+
     tail = clean[-350:] if len(clean) > 350 else clean
-    return bool(_STALL_PATTERNS.search(tail))
+    if not _STALL_PATTERNS.search(tail):
+        return False
+
+    # Substantive delivery check:
+    # If the response already delivered substantial technical content (e.g. code blocks or >= 120 words),
+    # an open-ended offer for follow-up help (e.g. "¿Te gustaría que desarrolle un script de ejemplo?")
+    # is a courteous conversational closing, NOT an incomplete task stall.
+    # On substantive deliveries, only flag if explicitly asking permission to halt an ongoing sequence.
+    word_count = len(clean.split())
+    has_code_blocks = "```" in clean
+    is_substantive = word_count >= 120 or (has_code_blocks and word_count >= 80)
+    if is_substantive:
+        return bool(_PIPELINE_STALL_PATTERNS.search(tail))
+
+    return True
 
 
 def _tool_names(schemas: Sequence[Mapping[str, Any]] | None) -> tuple[str, ...]:
