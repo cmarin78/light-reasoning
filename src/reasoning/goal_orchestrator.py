@@ -364,6 +364,8 @@ class GoalOrchestrator:
                     "content": (
                         "Eres el Arquitecto de Planificación de Synap. Tu rol es analizar cualquier objetivo "
                         "complejo de redacción técnica, académica o literaria, y estructurar un plan de ejecución riguroso.\n"
+                        "Corrige sutilmente errores tipográficos evidentes en el tema (ej. 'teoria de curdas' -> 'Teoría de Cuerdas') "
+                        "para preservar el rigor del plan.\n"
                         "Responde ÚNICAMENTE con un objeto JSON válido con este esquema exacto:\n"
                         "{\n"
                         '  "topic": "Nombre preciso y profesional del tema principal",\n'
@@ -379,7 +381,7 @@ class GoalOrchestrator:
                 {"role": "user", "content": objective},
             ],
             "temperature": 0.1,
-            "max_tokens": 1024,
+            "max_tokens": 600,
         }
         try:
             req = urllib.request.Request(
@@ -388,7 +390,7 @@ class GoalOrchestrator:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=12.0) as resp:
+            with urllib.request.urlopen(req, timeout=45.0) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
                 choices = res.get("choices") or []
                 if not choices:
@@ -1217,21 +1219,9 @@ class GoalOrchestrator:
         """Strip directory paths and location clauses from objective text."""
         # 1. Match 'en el directorio <path>', 'dejar en <path>', 'en <path>'
         stripped = re.sub(
-            r"(?:en(?:\s+el)?\s+directorio|dejar(?:\s+el\s+resultado)?\s+en)\s+[~/.][^\s,;]+",
+            r"(?:\s+en(?:\s+el)?\s+directorio|\s+dejar(?:\s+el\s+resultado)?\s+en|\s+en)\s+(?:~[a-zA-Z0-9_./-]*|/[a-zA-Z0-9_./-]+|\./[a-zA-Z0-9_./-]+|[a-zA-Z0-9_.-]+/[a-zA-Z0-9_./-]+)",
             "",
             text,
-            flags=re.IGNORECASE,
-        )
-        stripped = re.sub(
-            r"\s+en\s+[~/][a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*",
-            "",
-            stripped,
-            flags=re.IGNORECASE,
-        )
-        stripped = re.sub(
-            r"\s+en\s+el\s+directorio\s+[a-zA-Z0-9_./-]+",
-            "",
-            stripped,
             flags=re.IGNORECASE,
         )
         return stripped.strip()
@@ -1274,7 +1264,7 @@ class GoalOrchestrator:
         """Extract the main technical subject matter from prompt without directory paths."""
         # 1. Subject markers: "sobre el vector gradiente", "acerca de X", "del tema X"
         subject_match = re.search(
-            r"(?:sobre|acerca\s+de|del\s+tema|centrado\s+en)\s+(?:el\s+|la\s+|los\s+|las\s+|un\s+|una\s+)?([a-zA-ZáéíóúÁÉÍÓÚñÑ0-9\s_-]+?)(?=\s+con\s+rigor|\s+con\s+|\s+en\s+formato|\s+de\s+\d+|\s+en\s+el\s+directorio|$|\.|\,)",
+            r"(?:sobre|acerca\s+de|del\s+tema|centrado\s+en)\s+(?:el\s+|la\s+|los\s+|las\s+|un\s+|una\s+)?([a-zA-ZáéíóúÁÉÍÓÚñÑ0-9\s_-]+?)(?=\s+de\s+(?:no\s+menos\s+de\s+)?\d+|\s+con\s+|\s+en\s+formato|$|\.|\,)",
             text,
             re.IGNORECASE,
         )
@@ -1286,7 +1276,7 @@ class GoalOrchestrator:
 
         # 2. Document markers: "libro de X", "guía de X", "manual de X", "texto de X"
         doc_match = re.search(
-            r"(?:libro|gu[íi]a(?:\s+de\s+estudio)?|manual|curso|tratado|texto|ensayo|monograf[íi]a|documentaci[óo]n)\s+(?:de\s+|sobre\s+)+([a-zA-ZáéíóúÁÉÍÓÚñÑ0-9\s_-]+?)(?=\s+de\s+\d+|\s+con\s+|\s+en\s+formato|\s+en\s+el\s+directorio|$|\.|\,)",
+            r"(?:libro|gu[íi]a(?:\s+de\s+estudio)?|manual|curso|tratado|texto|documento|ensayo|monograf[íi]a|documentaci[óo]n)\s+(?:de\s+|sobre\s+)+([a-zA-ZáéíóúÁÉÍÓÚñÑ0-9\s_-]+?)(?=\s+de\s+(?:no\s+menos\s+de\s+)?\d+|\s+con\s+|\s+en\s+formato|$|\.|\,)",
             text,
             re.IGNORECASE,
         )

@@ -118,6 +118,25 @@ def test_decompose_specific_topic_vector_gradiente() -> None:
     assert "límites y continuidad" not in chapter_titles
 
 
+def test_decompose_teoria_cuerdas_astrofisica() -> None:
+    """Verify topic extraction with typo ('curdas' -> Cuerdas) and standalone path isolation."""
+    orchestrator = GoalOrchestrator()
+    objective = "crear un documento de 25 paginas sobre teoria de curdas en ~/Documents/Astrofisica"
+    plan = orchestrator.decompose(objective)
+
+    assert any(p in plan.target_dir for p in ("Documents/Astrofisica", "Documents/Astrofísica"))
+    assert any(w in plan.topic.lower() for w in ("cuerdas", "curdas"))
+    assert "desarrollo temático" not in plan.topic.lower()
+    assert plan.estimated_pages == 25
+    assert len(plan.tasks) >= 5
+
+    # Fallback path test (ensures regex also never falls back to generic theme)
+    det_plan = orchestrator._decompose_deterministic(objective)
+    assert det_plan.target_dir.endswith("Documents/Astrofisica")
+    assert any(w in det_plan.topic.lower() for w in ("cuerdas", "curdas"))
+    assert "desarrollo temático" not in det_plan.topic.lower()
+
+
 def test_verification_gate_detects_empty_and_missing_files(tmp_path: Path) -> None:
     """Deterministic verification gate must fail on empty or missing files."""
     orchestrator = GoalOrchestrator()
