@@ -59,6 +59,7 @@ from reasoning.goal_orchestrator import (
     GoalPlan,
     GoalProgressSnapshot,
     GoalTask,
+    SemanticSanityError,
     WorkerSlotState,
 )
 from storage.episodic_log import EpisodicWAL
@@ -768,7 +769,19 @@ def _execute_goal_command(
     )
 
     console.print(Text("Decomposing objective into structured task plan...", style="dim cyan"))
-    plan = orchestrator.decompose(objective)
+    try:
+        plan = orchestrator.decompose(objective)
+    except SemanticSanityError as error:
+        # The plan does not identify a real subject: nothing is dispatched.
+        console.print(
+            Panel(
+                Text(str(error), style="bold red"),
+                title="[bold red]Plan rejected by the semantic gate[/bold red]",
+                border_style="red",
+                box=rich.box.ROUNDED,
+            )
+        )
+        return
 
     # Show decomposition plan table
     plan_table = Table(title=f"Plan Decomposition: {plan.topic}", box=rich.box.ROUNDED)
@@ -796,7 +809,18 @@ def _execute_goal_command(
             if isinstance(snapshot_or_task, GoalProgressSnapshot):
                 live.update(_render_goal_live_monitor(snapshot_or_task))
 
-        result = orchestrator.execute(plan, progress_callback=on_task_progress)
+        try:
+            result = orchestrator.execute(plan, progress_callback=on_task_progress)
+        except SemanticSanityError as error:
+            console.print(
+                Panel(
+                    Text(str(error), style="bold red"),
+                    title="[bold red]Execution aborted by the semantic gate[/bold red]",
+                    border_style="red",
+                    box=rich.box.ROUNDED,
+                )
+            )
+            return
 
     console.print()
 

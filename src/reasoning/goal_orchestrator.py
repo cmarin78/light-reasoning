@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import threading
 import time
+import unicodedata
 from typing import Any, Callable, Final, Sequence
 import urllib.error
 import urllib.request
@@ -34,21 +35,134 @@ DEFAULT_GPU_SPEED: Final[float] = 38.0
 #: Observed throughput of a single CPU worker slot (3B) in tokens per second.
 DEFAULT_CPU_SPEED: Final[float] = 10.0
 
-#: Shared prefix of every task prompt: the author persona, the LaTeX and
-#: formatting rules and the delivery contract. It is byte-identical for every
-#: chapter, so llama-server serves it from the prefix cache and only the
-#: trailing chapter specification has to be prefilled.
-SHARED_AUTHOR_PREFIX: Final[str] = (
-    "Eres un profesor universitario y autor académico senior. Redacta material "
-    "educativo y técnico exhaustivo de la más alta calidad, con rigor matemático "
-    "y notación formal en LaTeX ($...$ en línea y $$...$$ en bloque).\n"
-    "Incluye: definiciones formales, teoremas, propiedades y demostraciones "
-    "paso a paso; explicaciones conceptuales profundas de las interpretaciones "
-    "geométricas y algebraicas; al menos cinco ejercicios prácticos y teóricos "
-    "resueltos de forma exhaustiva; y aplicaciones computacionales o prácticas "
-    "en ingeniería y ciencia de datos.\n"
-    "Entrega directamente el texto en Markdown, sin preámbulo, sin listas de "
-    "planes, sin placeholders y sin pedir permiso para continuar.\n"
+#: Minimum wall-clock budget of a planning call against the GPU master.
+MIN_PLANNING_TIMEOUT_SEC: Final[float] = 45.0
+
+#: Default wall-clock budget of a planning call against the GPU master.
+DEFAULT_PLANNING_TIMEOUT_SEC: Final[float] = 120.0
+
+
+@dataclass(frozen=True)
+class DomainProfile:
+    """The authoring profile deduced for a plan.
+
+    A profile carries the directives the workers must follow. They are
+    domain-specific on purpose: a treatise on astrophysics is not a software
+    manual and neither is a critical essay, so the directives never impose a
+    formalism that does not belong to the subject.
+    """
+
+    key: str
+    label: str
+    directives: str
+    requires_math: bool = False
+    requires_code: bool = False
+    requires_citations: bool = False
+
+
+#: Authoring profiles, keyed by the identifier the planner returns.
+DOMAIN_PROFILES: Final[dict[str, DomainProfile]] = {
+    "stem": DomainProfile(
+        key="stem",
+        label="Rigor científico-matemático",
+        directives=(
+            "Eres un profesor universitario y autor académico senior en una disciplina "
+            "científico-matemática. Redacta material exhaustivo y riguroso con notación "
+            "formal en LaTeX ($...$ en línea y $$...$$ en bloque).\n"
+            "Incluye: definiciones formales, propiedades, teoremas y demostraciones paso a "
+            "paso; interpretación conceptual de los resultados; al menos cinco ejercicios "
+            "teóricos y prácticos resueltos de forma exhaustiva; y aplicaciones "
+            "computacionales o de laboratorio.\n"
+        ),
+        requires_math=True,
+    ),
+    "software": DomainProfile(
+        key="software",
+        label="Ingeniería de software",
+        directives=(
+            "Eres un ingeniero de software senior y autor técnico. Redacta material "
+            "técnico exhaustivo y verificable.\n"
+            "Incluye: arquitectura y componentes; código ejecutable en Python con tipos "
+            "explícitos; contratos de API y manejo de errores; casos de uso reales; "
+            "pruebas automatizadas con su salida esperada; y operación de dependencias, "
+            "rendimiento y despliegue.\n"
+        ),
+        requires_code=True,
+    ),
+    "humanities": DomainProfile(
+        key="humanities",
+        label="Análisis crítico y fuentes",
+        directives=(
+            "Eres un investigador y escritor académico en humanidades. Redacta un "
+            "análisis crítico y documentado.\n"
+            "Incluye: contexto histórico e intelectual; tesis y posiciones en "
+            "contraste; análisis de fuentes primarias y secundarias citadas de forma "
+            "explícita; casos de estudio; y una bibliografía con referencias "
+            "verificables.\n"
+        ),
+        requires_citations=True,
+    ),
+    "general": DomainProfile(
+        key="general",
+        label="Exposición rigurosa transversal",
+        directives=(
+            "Eres un autor académico senior. Redacta material educativo y técnico "
+            "exhaustivo, con rigor y ejemplos.\n"
+            "Incluye: conceptos y definiciones precisas; explicaciones conceptuales "
+            "profundas; al menos cinco ejemplos y ejercicios resueltos de forma "
+            "exhaustiva; y aplicaciones prácticas.\n"
+        ),
+    ),
+}
+
+#: Profile used when nothing can be deduced: it never imposes a formalism.
+DEFAULT_DOMAIN_PROFILE_KEY: Final[str] = "general"
+
+#: Phrases that mean "the subject was not identified": a plan built on them
+#: would be a template, not a work.
+META_PLACEHOLDER_TOPICS: Final[frozenset[str]] = frozenset({
+    "desarrollo tematico y especializado",
+    "desarrollo temático y especializado",
+    "tema general",
+    "desarrollo",
+    "tema",
+    "contenido",
+    "contenido general",
+    "documento",
+    "obra",
+    "texto",
+    "material",
+    "asunto",
+    "sin titulo",
+    "sin título",
+    "untitled",
+    "topic",
+    "general",
+})
+
+#: Minimum number of meaningful tokens an objective must carry for the
+#: semantic cross-check of the deduced topic to apply.
+MIN_OBJECTIVE_TOKENS_FOR_CROSSCHECK: Final[int] = 4
+
+#: Function words ignored when a literal topic is extracted from an objective.
+TOPIC_STOPWORDS: Final[frozenset[str]] = frozenset({
+    "para", "como", "donde", "cuando", "este", "esta", "esto", "todo", "toda",
+    "todos", "todas", "otro", "otra", "otros", "otras", "solo", "sobre", "entre",
+    "cada", "cual", "cuales", "mas", "muy", "sin", "con", "por", "para", "del",
+    "the", "and", "with", "from", "that", "this", "these", "those", "into",
+})
+
+#: Words that name the form of the work instead of its subject.
+GENERIC_TOPIC_WORDS: Final[frozenset[str]] = frozenset({
+    "libro", "documento", "general", "generico", "tema", "temas", "contenido",
+    "obra", "texto", "material", "asunto", "especifico", "especializado",
+    "desarrollo", "varios", "distintos", "multiples", "completo", "integral",
+})
+
+#: Delivery contract shared by every profile: the format of the answer.
+DELIVERY_CONTRACT: Final[str] = (
+    "Entrega directamente el texto en Markdown, sin preámbulo, sin listas de planes, "
+    "sin placeholders y sin pedir permiso para continuar.\n"
 )
 
 #: System block shared by every task of a plan, on every backend. It is the
@@ -56,10 +170,90 @@ SHARED_AUTHOR_PREFIX: Final[str] = (
 #: prefix cache hit.
 SHARED_SYSTEM_PROMPT: Final[str] = (
     "Eres un autor académico senior. Tu labor es redactar material educativo y "
-    "técnico exhaustivo de la más alta calidad, con rigor matemático, ejemplos y "
-    "ejercicios resueltos paso a paso. Entrega directamente el texto en formato "
-    "Markdown."
+    "técnico exhaustivo de la más alta calidad, con ejemplos y ejercicios "
+    "resueltos paso a paso. Entrega directamente el texto en formato Markdown."
 )
+
+
+class SemanticSanityError(RuntimeError):
+    """Raised when a plan does not identify a real, verifiable subject.
+
+    The gate exists to stop the cluster from burning compute on a template: a
+    plan whose topic is a meta-placeholder ("Tema General") would generate
+    blind text for hours.
+    """
+
+
+def _semantic_tokens(text: str) -> set[str]:
+    """Return the meaningful tokens of a text, without accents.
+
+    The comparison between the objective and the deduced topic must survive
+    the spelling of the writer: "quimica" and "Química" are the same subject.
+    """
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    plain = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return {
+        token
+        for token in re.findall(r"[a-z]{4,}", plain)
+        if token not in TOPIC_STOPWORDS
+    }
+
+
+def profile_for(key: str | None) -> DomainProfile:
+    """Return the authoring profile identified by ``key``."""
+    normalized = (key or "").strip().lower()
+    return DOMAIN_PROFILES.get(normalized, DOMAIN_PROFILES[DEFAULT_DOMAIN_PROFILE_KEY])
+
+
+def _any_marker(haystack: str, markers: tuple[str, ...]) -> bool:
+    """Return True when a marker appears as a whole word.
+
+    The match is anchored on a word boundary: "api" must not be found inside
+    "capitulos", and a stem such as "matemátic" must match "matemáticas".
+    """
+    for marker in markers:
+        if re.search(rf"\b{re.escape(marker)}\w*", haystack):
+            return True
+    return False
+
+
+def detect_domain_profile(text: str, topic: str = "") -> DomainProfile:
+    """Deduce the authoring profile from the objective and the topic.
+
+    The heuristic is only a fallback: when the GPU master is reachable the
+    planner decides the profile, and the objective is never truncated before
+    that decision.
+    """
+    haystack = f"{topic} {text}".lower()
+    software_markers = (
+        "código", "codigo", "api", "software", "programación", "programacion",
+        "python", "javascript", "typescript", "rust", "golang", "backend",
+        "frontend", "servicio", "microservicio", "base de datos", "sql",
+        "devops", "contenedor", "docker", "kubernetes", "framework",
+        "librería", "libreria", "sdk", "compilador", "compiler", "refactor",
+    )
+    humanities_markers = (
+        "historia", "histórico", "historico", "filosofía", "filosofia", "literatura",
+        "novela", "ensayo", "crítica", "critica", "sociología", "sociologia",
+        "antropología", "antropologia", "derecho", "política", "politica",
+        "economía", "economia", "religión", "religion", "arte", "música", "musica",
+        "teatro", "cine", "narrativa", "mitología", "mitologia",
+    )
+    stem_markers = (
+        "matemátic", "matematic", "físic", "fisic", "químic", "quimic",
+        "algebra", "álgebra", "cálculo", "calculo", "teorema", "demostración",
+        "demostracion", "ecuación", "ecuacion", "probabilidad", "estadística",
+        "estadistica", "biología", "biologia", "genética", "genetica", "cosmolog",
+        "astrofísic", "astrofisic", "termodinámic", "termodinamic", "integral",
+        "derivada", "topolog", "geometr",
+    )
+    if _any_marker(haystack, software_markers):
+        return DOMAIN_PROFILES["software"]
+    if _any_marker(haystack, humanities_markers):
+        return DOMAIN_PROFILES["humanities"]
+    if _any_marker(haystack, stem_markers):
+        return DOMAIN_PROFILES["stem"]
+    return DOMAIN_PROFILES[DEFAULT_DOMAIN_PROFILE_KEY]
 
 
 @dataclass
@@ -263,6 +457,14 @@ class GoalPlan:
     min_total_words: int
     estimated_pages: int
     created_at: float = field(default_factory=time.time)
+    #: Authoring profile deduced for the plan (see :data:`DOMAIN_PROFILES`).
+    domain_profile: str = DEFAULT_DOMAIN_PROFILE_KEY
+    #: Human label of the profile, shown in the live monitor.
+    domain_label: str = ""
+
+    def profile(self) -> DomainProfile:
+        """Return the authoring profile of the plan."""
+        return profile_for(self.domain_profile)
 
 
 @dataclass
@@ -328,6 +530,7 @@ class GoalOrchestrator:
         max_workers: int = 4,
         gpu_speed: float = DEFAULT_GPU_SPEED,
         cpu_speed: float = DEFAULT_CPU_SPEED,
+        planning_timeout_sec: float = DEFAULT_PLANNING_TIMEOUT_SEC,
     ) -> None:
         self.master_url = master_url.rstrip("/")
         self.worker_url = worker_url.rstrip("/")
@@ -338,6 +541,126 @@ class GoalOrchestrator:
         # CPU slot, so it must absorb proportionally more chapters.
         self.gpu_speed = max(0.01, float(gpu_speed))
         self.cpu_speed = max(0.01, float(cpu_speed))
+        # A planning call reasons over the whole objective: it needs a
+        # generous budget, never a short one that silently falls back.
+        self.planning_timeout_sec = max(
+            MIN_PLANNING_TIMEOUT_SEC, float(planning_timeout_sec)
+        )
+
+    @staticmethod
+    def _plan_header(
+        profile: DomainProfile, topic: str, words_per_chapter: int
+    ) -> str:
+        """Return the shared prefix of every task of a plan.
+
+        The block is byte-identical for all the chapters of the plan (the
+        domain directives, the delivery contract, the topic and the length
+        budget), so llama-server serves it from the prefix cache; only the
+        trailing chapter specification varies.
+        """
+        return (
+            f"{profile.directives}"
+            f"{DELIVERY_CONTRACT}"
+            f"Tema de la obra: {topic}\n"
+            f"Longitud mínima requerida: no menos de {words_per_chapter} palabras. "
+            f"No resumas ni uses placeholders.\n"
+        )
+
+    # ------------------------------------------------------------------
+    # Semantic helpers: path anchor, literal topic, sanity gate
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _path_anchor(target_dir: str) -> str:
+        """Return the last meaningful component of the destination directory.
+
+        The destination is the user's own naming of the work: it is a
+        first-level contextual anchor ("~/Documents/Astrofisica" anchors the
+        subject even when the objective text is ambiguous).
+        """
+        if not target_dir:
+            return ""
+        name = Path(target_dir).name.strip()
+        name = re.sub(r"[_\-]+", " ", name)
+        name = re.sub(r"\s+", " ", name).strip()
+        return name
+
+    @staticmethod
+    def _literal_topic(text: str) -> str:
+        """Return the literal subject of an objective, without inventing labels.
+
+        The fallback mirrors the user's own words: it never substitutes an
+        abstract mould ("Tema General") for the subject that was asked for.
+        """
+        cleaned = text.strip()
+        cleaned = re.sub(
+            r"^\s*(?:escribe|escribir|crea|crear|genera|generar|redacta|redactar|"
+            r"elabora|elaborar|produce|producir|prepara|preparar|quiero que|"
+            r"necesito que|necesito)\s+",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r"\bde\s+no\s+menos\s+de\s+\d+\s+\w+", " ", cleaned, flags=re.IGNORECASE
+        )
+        cleaned = re.sub(
+            r"\bcon\s+\d+\s+(?:p[aá]ginas|cap[ií]tulos|secciones|partes)\b",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"\ben\s+formato\s+\.?\w+", " ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(
+            r"\b(?:un|una|el|la|los|las)\s+"
+            r"(?:libro|manual|gu[ií]a|curso|tratado|texto|documento|ensayo|obra|"
+            r"aplicaci[óo]n|monograf[ií]a)\s+(?:de|sobre)\s+",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"[^\w\sáéíóúüÁÉÍÓÚÜñÑ-]", " ", cleaned)
+        words = [
+            word
+            for word in cleaned.split()
+            if len(word) > 2 and word.lower() not in TOPIC_STOPWORDS
+        ]
+        return " ".join(words[:8]).strip()
+
+    def _assert_plan_semantics(self, plan: GoalPlan, objective: str) -> None:
+        """Validate that the plan identifies a real, verifiable subject.
+
+        The gate runs before any task is dispatched: a plan whose topic is a
+        meta-placeholder would burn the cluster writing a template.
+        """
+        topic = (plan.topic or "").strip()
+        if not topic:
+            raise SemanticSanityError(
+                "El plan no identificó un tema: el objetivo no contiene una materia "
+                "reconocible. Reformula el objetivo nombrando el tema y la ruta de destino."
+            )
+        normalized = re.sub(r"\s+", " ", topic).strip().lower()
+        substantive = _semantic_tokens(normalized) - GENERIC_TOPIC_WORDS
+        if normalized in META_PLACEHOLDER_TOPICS or not substantive:
+            raise SemanticSanityError(
+                f"El plan quedó con un tema genérico ({topic!r}) en lugar de una materia real. "
+                "No se ejecuta nada: reformula el objetivo nombrando la materia concreta "
+                "(por ejemplo, 'libro de teoría de cuerdas' en lugar de 'libro de X')."
+            )
+        # The topic must be verifiable against the objective or its anchor.
+        anchor = self._path_anchor(plan.target_dir)
+        objective_tokens = _semantic_tokens(objective)
+        topic_tokens = _semantic_tokens(normalized)
+        anchor_tokens = _semantic_tokens(anchor)
+        # The cross-check needs something to compare against: a very short
+        # objective carries no semantic evidence either way, so only the
+        # meta-placeholder rule applies to it.
+        if len(objective_tokens) >= MIN_OBJECTIVE_TOKENS_FOR_CROSSCHECK:
+            if not (topic_tokens & objective_tokens) and not (topic_tokens & anchor_tokens):
+                raise SemanticSanityError(
+                    f"El tema deducido ({topic!r}) no es verificable frente al objetivo "
+                    "ni frente a la ruta de destino: no hay evidencia semántica de que "
+                    "sea la materia pedida. No se ejecuta nada."
+                )
 
     def decompose(self, objective: str) -> GoalPlan:
         """Decompose an objective into a structured goal plan.
@@ -362,13 +685,22 @@ class GoalOrchestrator:
                 {
                     "role": "system",
                     "content": (
-                        "Eres el Arquitecto de Planificación de Synap. Tu rol es analizar cualquier objetivo "
-                        "complejo de redacción técnica, académica o literaria, y estructurar un plan de ejecución riguroso.\n"
-                        "Corrige sutilmente errores tipográficos evidentes en el tema (ej. 'teoria de curdas' -> 'Teoría de Cuerdas') "
-                        "para preservar el rigor del plan.\n"
+                        "Eres el Arquitecto de Planificación de Synap. Tu rol es analizar CUALQUIER objetivo "
+                        "de redacción (técnica, académica, literaria o de software) y estructurar un plan de "
+                        "ejecución riguroso y coherente con la materia.\n"
+                        "Reglas de anclaje semántico:\n"
+                        "- Analiza el objetivo COMPLETO, incluida la ruta de destino. La ruta es un ancla "
+                        "contextual de primer nivel: úsala para resolver ambigüedades, desambiguar el tema y "
+                        "corregir errores tipográficos (ej. 'teoria de curdas' en '~/Documents/Astrofisica' -> "
+                        "'Teoría de Cuerdas' en astrofísica).\n"
+                        "- NO inventes rótulos abstractos: el tema debe ser el asunto real solicitado.\n"
+                        "- Elige el perfil de dominio que corresponde a la materia: 'stem' (formalismo "
+                        "matemático y demostraciones), 'software' (código ejecutable y verificación), "
+                        "'humanities' (análisis crítico y fuentes citadas) o 'general'.\n"
                         "Responde ÚNICAMENTE con un objeto JSON válido con este esquema exacto:\n"
                         "{\n"
                         '  "topic": "Nombre preciso y profesional del tema principal",\n'
+                        '  "domain_profile": "stem|software|humanities|general",\n'
                         '  "target_dir": "Ruta solicitada por el usuario (o null si no especificó)",\n'
                         '  "estimated_pages": número entero de páginas pedidas o inferidas,\n'
                         '  "num_chapters": cantidad lógica de capítulos acorde a la extensión,\n'
@@ -390,7 +722,9 @@ class GoalOrchestrator:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=45.0) as resp:
+            with urllib.request.urlopen(
+                req, timeout=self.planning_timeout_sec
+            ) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
                 choices = res.get("choices") or []
                 if not choices:
@@ -419,15 +753,28 @@ class GoalOrchestrator:
                 if not isinstance(chapters_data, list) or not chapters_data:
                     return None
 
-                num_chapters = len(chapters_data)
+                requested_chapters = int(
+                    parsed.get("num_chapters") or len(chapters_data)
+                )
+                num_chapters = max(1, requested_chapters)
+                if len(chapters_data) < num_chapters:
+                    # The planner asked for more chapters than it wrote: the
+                    # request of the user wins, so the outline is completed.
+                    missing = num_chapters - len(chapters_data)
+                    chapters_data = list(chapters_data) + [
+                        {"title": title, "focus": focus}
+                        for title, focus in self._deterministic_stages(
+                            topic, missing, offset=len(chapters_data)
+                        )
+                    ]
                 words_per_chapter = max(1000, min_words // num_chapters)
 
-                plan_header = (
-                    f"{SHARED_AUTHOR_PREFIX}"
-                    f"Tema de la obra: {topic}\n"
-                    f"Longitud mínima requerida: no menos de {words_per_chapter} palabras. "
-                    f"No resumas ni uses placeholders.\n"
-                )
+                profile = profile_for(str(parsed.get("domain_profile") or ""))
+                if profile.key == DEFAULT_DOMAIN_PROFILE_KEY:
+                    # The planner did not pick a profile: deduce it from the
+                    # objective and the topic it did return.
+                    profile = detect_domain_profile(objective, topic)
+                plan_header = self._plan_header(profile, topic, words_per_chapter)
 
                 tasks: list[GoalTask] = []
                 for i, ch in enumerate(chapters_data, start=1):
@@ -455,7 +802,7 @@ class GoalOrchestrator:
                         )
                     )
 
-                return GoalPlan(
+                plan = GoalPlan(
                     objective=objective.strip(),
                     topic=topic,
                     target_dir=target_dir,
@@ -463,42 +810,49 @@ class GoalOrchestrator:
                     min_total_files=num_chapters,
                     min_total_words=min_words,
                     estimated_pages=pages,
+                    domain_profile=profile.key,
+                    domain_label=profile.label,
                 )
+                self._assert_plan_semantics(plan, objective)
+                return plan
+        except SemanticSanityError:
+            # A deliberate refusal is not a transient failure: it must reach the
+            # caller instead of silently falling back to a weaker plan.
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.debug("Reasoning-based goal decomposition bypassed: %s", exc)
             return None
 
     def _decompose_deterministic(self, clean_obj: str) -> GoalPlan:
-        """Deterministic domain-agnostic decomposition fallback."""
-        # 1. Extract Target Directory
+        """Deterministic decomposition fallback.
+
+        The objective is analysed as the user wrote it: the destination path is
+        kept as a contextual anchor instead of being cut away, and the topic
+        mirrors the literal wording of the request.
+        """
+        # 1. Extract Target Directory (kept as a contextual anchor, not removed)
         target_dir = self._extract_target_directory(clean_obj)
+        anchor = self._path_anchor(target_dir)
 
-        # 2. Strip directory clause from prompt to isolate topic and parameters
-        obj_without_dir = self._strip_directory_clause(clean_obj)
+        # 2. Extract Page and Word Budgets from the objective text
+        min_pages, min_words = self._extract_page_budget(clean_obj)
 
-        # 3. Extract Page and Word Budgets
-        min_pages, min_words = self._extract_page_budget(obj_without_dir)
+        # 3. Extract Chapter Count (using min_pages if unspecified)
+        num_chapters = self._extract_chapter_count(clean_obj, min_pages)
 
-        # 4. Extract Chapter Count (using min_pages if unspecified)
-        num_chapters = self._extract_chapter_count(obj_without_dir, min_pages)
-
-        # 5. Extract Topic from clean prompt
-        topic = self._extract_topic(obj_without_dir)
+        # 4. Extract the topic: the literal subject, anchored by the path
+        topic = self._extract_topic(clean_obj, anchor=anchor)
 
         # 6. Build Sub-Tasks
         words_per_chapter = max(1000, min_words // num_chapters)
         tasks: list[GoalTask] = []
 
         # The shared header is identical for every chapter of the plan (the
-        # persona, the LaTeX and formatting rules, the topic and the length
+        # domain directives, the delivery contract, the topic and the length
         # budget), so llama-server serves it from the prefix cache. Only the
         # trailing chapter specification varies.
-        plan_header = (
-            f"{SHARED_AUTHOR_PREFIX}"
-            f"Tema de la obra: {topic}\n"
-            f"Longitud mínima requerida: no menos de {words_per_chapter} palabras. "
-            f"No resumas ni uses placeholders.\n"
-        )
+        profile = detect_domain_profile(clean_obj, topic)
+        plan_header = self._plan_header(profile, topic, words_per_chapter)
 
         subtopics = self._generate_subtopics(topic, num_chapters)
         for i, (ch_title, ch_focus) in enumerate(subtopics, start=1):
@@ -520,7 +874,7 @@ class GoalOrchestrator:
                 )
             )
 
-        return GoalPlan(
+        plan = GoalPlan(
             objective=clean_obj,
             topic=topic,
             target_dir=target_dir,
@@ -528,7 +882,11 @@ class GoalOrchestrator:
             min_total_files=num_chapters,
             min_total_words=min_words,
             estimated_pages=min_pages,
+            domain_profile=profile.key,
+            domain_label=profile.label,
         )
+        self._assert_plan_semantics(plan, clean_obj)
+        return plan
 
     def execute_task(
         self,
@@ -806,6 +1164,9 @@ class GoalOrchestrator:
         progress_callback: Callable[..., None] | None = None,
     ) -> GoalExecutionResult:
         """Execute the plan using the hybrid cooperative stack (GPU Master + CPU pool)."""
+        # Semantic gate: never burn the cluster on a plan that does not name a
+        # verifiable subject.
+        self._assert_plan_semantics(plan, plan.objective)
         start_time = time.perf_counter()
         Path(plan.target_dir).mkdir(parents=True, exist_ok=True)
 
@@ -1215,17 +1576,6 @@ class GoalOrchestrator:
         # Fallback default
         return str(Path("./synap_goal_output").resolve())
 
-    def _strip_directory_clause(self, text: str) -> str:
-        """Strip directory paths and location clauses from objective text."""
-        # 1. Match 'en el directorio <path>', 'dejar en <path>', 'en <path>'
-        stripped = re.sub(
-            r"(?:\s+en(?:\s+el)?\s+directorio|\s+dejar(?:\s+el\s+resultado)?\s+en|\s+en)\s+(?:~[a-zA-Z0-9_./-]*|/[a-zA-Z0-9_./-]+|\./[a-zA-Z0-9_./-]+|[a-zA-Z0-9_.-]+/[a-zA-Z0-9_./-]+)",
-            "",
-            text,
-            flags=re.IGNORECASE,
-        )
-        return stripped.strip()
-
     def _extract_chapter_count(self, text: str, min_pages: int = 50) -> int:
         """Extract requested chapter or task count, or derive a balanced count from pages."""
         match = re.search(
@@ -1260,8 +1610,12 @@ class GoalOrchestrator:
         total_words = pages * WORDS_PER_PAGE
         return pages, total_words
 
-    def _extract_topic(self, text: str) -> str:
-        """Extract the main technical subject matter from prompt without directory paths."""
+    def _extract_topic(self, text: str, anchor: str = "") -> str:
+        """Extract the subject of an objective, anchored by the destination path.
+
+        The path is never used to mutilate the text: it is an additional
+        signal, used only when the wording alone does not name a subject.
+        """
         # 1. Subject markers: "sobre el vector gradiente", "acerca de X", "del tema X"
         subject_match = re.search(
             r"(?:sobre|acerca\s+de|del\s+tema|centrado\s+en)\s+(?:el\s+|la\s+|los\s+|las\s+|un\s+|una\s+)?([a-zA-ZáéíóúÁÉÍÓÚñÑ0-9\s_-]+?)(?=\s+de\s+(?:no\s+menos\s+de\s+)?\d+|\s+con\s+|\s+en\s+formato|$|\.|\,)",
@@ -1287,7 +1641,12 @@ class GoalOrchestrator:
             if len(raw_topic) >= 3:
                 return raw_topic.title()
 
-        return "Desarrollo Temático y Especializado"
+        # 3. The destination directory is the user's own naming of the work.
+        if anchor:
+            return anchor
+
+        # 4. The literal subject of the objective (never an abstract label).
+        return self._literal_topic(text)
 
     def _generate_subtopics_from_llm(self, topic: str, count: int) -> list[tuple[str, str]] | None:
         """Query GPU Master (:8081) to generate a tailored chapter outline for any topic."""
@@ -1318,7 +1677,9 @@ class GoalOrchestrator:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
+            with urllib.request.urlopen(
+                req, timeout=self.planning_timeout_sec
+            ) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 choices = data.get("choices") or []
                 if choices:
@@ -1343,6 +1704,13 @@ class GoalOrchestrator:
         llm_outline = self._generate_subtopics_from_llm(topic, count)
         if llm_outline:
             return llm_outline
+        return self._deterministic_stages(topic, count)
+
+    @staticmethod
+    def _deterministic_stages(
+        topic: str, count: int, offset: int = 0
+    ) -> list[tuple[str, str]]:
+        """Return the domain-agnostic pedagogical stages of a topic."""
 
         # Domain-agnostic pedagogical stages for any arbitrary subject
         pedagogical_stages = [
@@ -1369,13 +1737,15 @@ class GoalOrchestrator:
         ]
 
         result: list[tuple[str, str]] = []
-        for i in range(1, count + 1):
-            if i <= len(pedagogical_stages):
-                title, focus = pedagogical_stages[i - 1]
-                result.append((f"Capítulo {i}: {title}", focus))
+        for index in range(count):
+            number = offset + index + 1
+            if index < len(pedagogical_stages):
+                title, focus = pedagogical_stages[index]
             else:
-                result.append((
-                    f"Capítulo {i}: Temas Avanzados y Casos Especializados en {topic} (Parte {i})",
-                    f"Profundización analítica, desarrollos contemporáneos y análisis crítico en {topic}.",
-                ))
+                title = f"Temas Avanzados y Casos Especializados en {topic} (Parte {number})"
+                focus = (
+                    f"Profundización analítica, desarrollos contemporáneos y "
+                    f"análisis crítico en {topic}."
+                )
+            result.append((f"Capítulo {number}: {title}", focus))
         return result
