@@ -48,6 +48,7 @@ from reasoning.goal_orchestrator import (
     GoalOrchestrator,
     GoalPlan,
     GoalProgressSnapshot,
+    SemanticSanityError,
 )
 
 from .react import (
@@ -1429,7 +1430,13 @@ def create_app(
             worker_url=request.worker_url or DEFAULT_WORKER_URL,
         )
 
-        plan = orchestrator.decompose(request.objective)
+        try:
+            plan = orchestrator.decompose(request.objective)
+        except SemanticSanityError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "SemanticSanityError", "message": str(exc)},
+            ) from exc
         event_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         loop = asyncio.get_running_loop()
 

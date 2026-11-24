@@ -130,3 +130,22 @@ async def test_goal_endpoint_streams_plan_and_complete() -> None:
     text = body.decode("utf-8")
     assert "data: " in text
     assert '"type": "plan"' in text
+
+
+@pytest.mark.anyio
+async def test_goal_endpoint_rejects_spurious_plan_via_semantic_gate() -> None:
+    """POST /api/goal returns 422 when the semantic sanity gate rejects a meta-placeholder."""
+    with patch("reasoning.goal_orchestrator.GoalOrchestrator.decompose") as mock_decompose:
+        from reasoning.goal_orchestrator import SemanticSanityError
+
+        mock_decompose.side_effect = SemanticSanityError("Refusing meta-placeholder topic")
+        status, _, body = await _call(
+            "POST",
+            "/api/goal",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"objective": "crear algo abstracto"}).encode("utf-8"),
+        )
+        assert status == 422
+        data = json.loads(body.decode("utf-8"))
+        assert "detail" in data
+        assert data["detail"]["error"] == "SemanticSanityError"
