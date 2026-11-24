@@ -682,6 +682,14 @@ def _render_goal_live_monitor(snapshot: GoalProgressSnapshot) -> Group:
             f"4x CPU Slots active (0 MB VRAM)",
             "cyan",
         ),
+        ("⚖️  Cluster Balance: ", "bold magenta"),
+        (
+            f"GPU absorbed {snapshot.gpu_tasks_absorbed} tasks | "
+            f"CPU absorbed {snapshot.cpu_tasks_absorbed} tasks | "
+            f"Effective speedup {snapshot.effective_speedup_ratio:.2f}x vs single worker | "
+            f"Prefix cache hit {snapshot.prefix_cache_hit_rate * 100:.1f}%",
+            "cyan",
+        ),
     )
     header_panel = Panel(
         header_text,

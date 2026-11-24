@@ -14,11 +14,10 @@ import json
 import logging
 import os
 from pathlib import Path
-import queue
 import re
 import threading
 import time
-from typing import Any, Callable, Final
+from typing import Any, Callable, Final, Sequence
 import urllib.error
 import urllib.request
 
@@ -28,6 +27,191 @@ DEFAULT_MASTER_URL: Final[str] = "http://127.0.0.1:8081"
 DEFAULT_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
 DEFAULT_GATEWAY_URL: Final[str] = "http://127.0.0.1:8000"
 WORDS_PER_PAGE: Final[int] = 250
+
+#: Observed throughput of the GPU master (14B) in tokens per second.
+DEFAULT_GPU_SPEED: Final[float] = 38.0
+
+#: Observed throughput of a single CPU worker slot (3B) in tokens per second.
+DEFAULT_CPU_SPEED: Final[float] = 10.0
+
+#: Shared prefix of every task prompt: the author persona, the LaTeX and
+#: formatting rules and the delivery contract. It is byte-identical for every
+#: chapter, so llama-server serves it from the prefix cache and only the
+#: trailing chapter specification has to be prefilled.
+SHARED_AUTHOR_PREFIX: Final[str] = (
+    "Eres un profesor universitario y autor académico senior. Redacta material "
+    "educativo y técnico exhaustivo de la más alta calidad, con rigor matemático "
+    "y notación formal en LaTeX ($...$ en línea y $$...$$ en bloque).\n"
+    "Incluye: definiciones formales, teoremas, propiedades y demostraciones "
+    "paso a paso; explicaciones conceptuales profundas de las interpretaciones "
+    "geométricas y algebraicas; al menos cinco ejercicios prácticos y teóricos "
+    "resueltos de forma exhaustiva; y aplicaciones computacionales o prácticas "
+    "en ingeniería y ciencia de datos.\n"
+    "Entrega directamente el texto en Markdown, sin preámbulo, sin listas de "
+    "planes, sin placeholders y sin pedir permiso para continuar.\n"
+)
+
+#: System block shared by every task of a plan, on every backend. It is the
+#: first thing llama-server sees, so keeping it stable is what makes the
+#: prefix cache hit.
+SHARED_SYSTEM_PROMPT: Final[str] = (
+    "Eres un autor académico senior. Tu labor es redactar material educativo y "
+    "técnico exhaustivo de la más alta calidad, con rigor matemático, ejemplos y "
+    "ejercicios resueltos paso a paso. Entrega directamente el texto en formato "
+    "Markdown."
+)
+
+
+@dataclass
+class DispatchSlot:
+    """A physical worker slot with its relative throughput weight."""
+
+    slot_id: int
+    name: str
+    endpoint_url: str
+    weight: float = 1.0
+    is_gpu: bool = False
+    busy: bool = False
+    tasks_done: int = 0
+    deficit: float = 0.0
+    speed_tok_s: float = 0.0
+
+
+def probe_prefix_cache(base_urls: Sequence[str]) -> float:
+    """Return the prefix-cache hit rate of the given llama-server endpoints.
+
+    The rate is ``cached / (cached + freshly processed)`` prompt tokens, read
+    from the Prometheus counters each server exposes.
+    """
+    cached_total = 0.0
+    processed_total = 0.0
+    for base_url in base_urls:
+        try:
+            request = urllib.request.Request(f"{base_url.rstrip('/')}/metrics")
+            with urllib.request.urlopen(request, timeout=5) as response:
+                body = response.read().decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001 - telemetry must never break a run
+            logger.debug("prefix cache probe failed for %s: %s", base_url, exc)
+            continue
+        for line in body.splitlines():
+            if line.startswith("llamacpp:prompt_tokens_cached_total "):
+                cached_total += _metric_value(line)
+            elif line.startswith("llamacpp:prompt_tokens_total "):
+                processed_total += _metric_value(line)
+    denominator = cached_total + processed_total
+    if denominator <= 0:
+        return 0.0
+    return round(cached_total / denominator, 4)
+
+
+def _metric_value(line: str) -> float:
+    """Return the numeric value of a Prometheus counter line."""
+    parts = line.rsplit(" ", 1)
+    if len(parts) != 2:
+        return 0.0
+    try:
+        return float(parts[1])
+    except ValueError:
+        return 0.0
+
+
+class ThroughputDispatcher:
+    """Weighted dispatcher for the hybrid GPU/CPU pool.
+
+    Tasks wait in a single pending queue and every free slot competes for the
+    next one through a weighted fair-queueing virtual clock: finishing a task
+    advances the slot's virtual time by ``1 / weight``. A slot three times
+    faster therefore absorbs three times as many tasks, while the slower slots
+    keep a fair share and never starve.
+
+    A slot that frees up while tasks are pending takes one immediately, so the
+    GPU master never idles with work waiting.
+    """
+
+    def __init__(self, slots: list[DispatchSlot]) -> None:
+        self._slots: dict[int, DispatchSlot] = {slot.slot_id: slot for slot in slots}
+        self._pending: list[GoalTask] = []
+        self._inflight = 0
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._gpu_tasks = 0
+        self._cpu_tasks = 0
+
+    @property
+    def slots(self) -> list[DispatchSlot]:
+        """Return the known slots."""
+        return list(self._slots.values())
+
+    @property
+    def gpu_tasks_absorbed(self) -> int:
+        """Number of tasks dispatched to the GPU master."""
+        return self._gpu_tasks
+
+    @property
+    def cpu_tasks_absorbed(self) -> int:
+        """Number of tasks dispatched to the CPU pool."""
+        return self._cpu_tasks
+
+    @property
+    def pending(self) -> int:
+        """Number of tasks waiting for a slot."""
+        return len(self._pending)
+
+    def submit(self, task: GoalTask) -> None:
+        """Enqueue a task for dispatch."""
+        with self._cv:
+            self._pending.append(task)
+            self._cv.notify_all()
+
+    def acquire(self, timeout: float = 30.0) -> tuple[GoalTask, DispatchSlot] | None:
+        """Take the next task and the slot that should run it.
+
+        Blocks until a slot frees up, or returns ``None`` when the queue is
+        drained and nothing is in flight.
+        """
+        deadline = time.monotonic() + timeout
+        with self._cv:
+            while True:
+                free = [slot for slot in self._slots.values() if not slot.busy]
+                if self._pending and free:
+                    slot = min(free, key=lambda item: (item.deficit, item.slot_id))
+                    task = self._pending.pop(0)
+                    slot.busy = True
+                    slot.deficit += 1.0 / max(slot.weight, 0.01)
+                    slot.tasks_done += 1
+                    self._inflight += 1
+                    if slot.is_gpu:
+                        self._gpu_tasks += 1
+                    else:
+                        self._cpu_tasks += 1
+                    return task, slot
+                if not self._pending and self._inflight == 0:
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._cv.wait(min(remaining, 0.25))
+
+    def release(self, slot_id: int) -> None:
+        """Return a slot to the pool and wake the waiting runners."""
+        with self._cv:
+            slot = self._slots.get(slot_id)
+            if slot is not None:
+                slot.busy = False
+            self._inflight = max(0, self._inflight - 1)
+            self._cv.notify_all()
+
+    def effective_speedup(self) -> float:
+        """Return the cluster throughput ratio against the fastest single slot.
+
+        The value is the aggregate throughput of every busy slot divided by the
+        throughput of the fastest slot: 1.0 means the cluster is no faster than
+        one worker, 2.0 means it is twice as fast.
+        """
+        speeds = [slot.speed_tok_s for slot in self._slots.values() if slot.speed_tok_s > 0]
+        if not speeds:
+            return 1.0
+        return round(sum(speeds) / max(speeds), 2)
 
 
 @dataclass
@@ -91,6 +275,13 @@ class GoalProgressSnapshot:
     current_speed_tok_s: float
     worker_slots: list[WorkerSlotState]
     latest_event: str
+    #: Tasks absorbed by the GPU master and by the CPU pool.
+    gpu_tasks_absorbed: int = 0
+    cpu_tasks_absorbed: int = 0
+    #: Cluster throughput ratio against the fastest single worker.
+    effective_speedup_ratio: float = 1.0
+    #: Prefix-cache hit rate of the inference endpoints (0.0-1.0).
+    prefix_cache_hit_rate: float = 0.0
 
 
 @dataclass
@@ -133,11 +324,18 @@ class GoalOrchestrator:
         worker_url: str = DEFAULT_WORKER_URL,
         gateway_url: str = DEFAULT_GATEWAY_URL,
         max_workers: int = 4,
+        gpu_speed: float = DEFAULT_GPU_SPEED,
+        cpu_speed: float = DEFAULT_CPU_SPEED,
     ) -> None:
         self.master_url = master_url.rstrip("/")
         self.worker_url = worker_url.rstrip("/")
         self.gateway_url = gateway_url.rstrip("/")
         self.max_workers = max_workers
+        # Relative throughput of the two backends, used by the weighted
+        # dispatcher: the GPU master is roughly three times faster than one
+        # CPU slot, so it must absorb proportionally more chapters.
+        self.gpu_speed = max(0.01, float(gpu_speed))
+        self.cpu_speed = max(0.01, float(cpu_speed))
 
     def decompose(self, objective: str) -> GoalPlan:
         """Decompose an objective string into a structured GoalPlan.
@@ -163,22 +361,25 @@ class GoalOrchestrator:
         words_per_chapter = max(1000, min_words // num_chapters)
         tasks: list[GoalTask] = []
 
+        # The shared header is identical for every chapter of the plan (the
+        # persona, the LaTeX and formatting rules, the topic and the length
+        # budget), so llama-server serves it from the prefix cache. Only the
+        # trailing chapter specification varies.
+        plan_header = (
+            f"{SHARED_AUTHOR_PREFIX}"
+            f"Tema de la obra: {topic}\n"
+            f"Longitud mínima requerida: no menos de {words_per_chapter} palabras. "
+            f"No resumas ni uses placeholders.\n"
+        )
+
         subtopics = self._generate_subtopics(topic, num_chapters)
         for i, (ch_title, ch_focus) in enumerate(subtopics, start=1):
             filename = f"capitulo_{i:02d}.md"
             file_path = str(Path(target_dir) / filename)
             prompt = (
-                f"Eres un profesor universitario y autor académico senior especializado en {topic}.\n"
-                f"Escribe el contenido COMPLETO, riguroso y exhaustivo de:\n"
-                f"## {ch_title}\n"
-                f"Eje temático principal: {ch_focus}\n\n"
-                f"Requisitos de formato y contenido:\n"
-                f"- Notación matemática formal y rigurosa en LaTeX ($...$ para inline, $$...$$ para bloques).\n"
-                f"- Definiciones formales, teoremas, propiedades y demostraciones paso a paso.\n"
-                f"- Explicación conceptual profunda de las interpretaciones geométricas y algebraicas.\n"
-                f"- Al menos 5 ejercicios prácticos y teóricos resueltos de forma exhaustiva.\n"
-                f"- Aplicaciones computacionales o prácticas en ingeniería y ciencia de datos.\n"
-                f"- Longitud mínima requerida: no menos de {words_per_chapter} palabras. No resumas ni uses placeholders."
+                f"{plan_header}"
+                f"## Capítulo: {ch_title}\n"
+                f"Eje temático principal: {ch_focus}\n"
             )
             tasks.append(
                 GoalTask(
@@ -212,15 +413,13 @@ class GoalOrchestrator:
         task.status = "running"
         start_time = time.perf_counter()
 
-        # Prepare messages
+        # Prepare messages. The system block is byte-identical for every task
+        # and for both backends, so the first tokens of the prompt are served
+        # from the llama-server prefix cache.
         messages = [
             {
                 "role": "system",
-                "content": (
-                    "Eres un autor académico senior. Tu labor es redactar material educativo "
-                    "y técnico exhaustivo de la más alta calidad, con rigor matemático, ejemplos "
-                    "y ejercicios resueltos paso a paso. Entrega directamente el texto en formato Markdown."
-                ),
+                "content": SHARED_SYSTEM_PROMPT,
             },
             {"role": "user", "content": task.prompt},
         ]
@@ -483,27 +682,38 @@ class GoalOrchestrator:
         Path(plan.target_dir).mkdir(parents=True, exist_ok=True)
 
         lock = threading.Lock()
-        slot_queue: queue.Queue[int] = queue.Queue()
-        # Enqueue GPU Master (slot 0) first so it immediately takes a heavy chapter
-        slot_queue.put(0)
-        for i in range(1, self.max_workers + 1):
-            slot_queue.put(i)
-
-        slots_state: dict[int, WorkerSlotState] = {
-            0: WorkerSlotState(
+        # Throughput-weighted dispatch: one pending queue, every physical slot
+        # competes for the next task through a virtual clock, so the GPU master
+        # absorbs proportionally more work without starving the CPU pool.
+        dispatch_slots: list[DispatchSlot] = [
+            DispatchSlot(
                 slot_id=0,
                 name="GPU Master (:8081)",
-                state="idle",
-                current_task="[Waiting]",
+                endpoint_url=self.master_url,
+                weight=self.gpu_speed,
+                is_gpu=True,
             )
-        }
+        ]
         for i in range(1, self.max_workers + 1):
-            slots_state[i] = WorkerSlotState(
-                slot_id=i,
-                name=f"CPU Slot {i} (:8082)",
+            dispatch_slots.append(
+                DispatchSlot(
+                    slot_id=i,
+                    name=f"CPU Slot {i} (:8082)",
+                    endpoint_url=self.worker_url,
+                    weight=self.cpu_speed,
+                )
+            )
+        dispatcher = ThroughputDispatcher(dispatch_slots)
+
+        slots_state: dict[int, WorkerSlotState] = {
+            slot.slot_id: WorkerSlotState(
+                slot_id=slot.slot_id,
+                name=slot.name,
                 state="idle",
                 current_task="[Waiting]",
             )
+            for slot in dispatch_slots
+        }
 
         def emit_snapshot(event: str) -> None:
             if not progress_callback:
@@ -528,62 +738,77 @@ class GoalOrchestrator:
                 current_speed_tok_s=avg_speed,
                 worker_slots=[slots_state[i] for i in range(self.max_workers + 1)],
                 latest_event=event,
+                gpu_tasks_absorbed=dispatcher.gpu_tasks_absorbed,
+                cpu_tasks_absorbed=dispatcher.cpu_tasks_absorbed,
+                effective_speedup_ratio=dispatcher.effective_speedup(),
+                prefix_cache_hit_rate=probe_prefix_cache(
+                    (self.master_url, self.worker_url)
+                ),
             )
             try:
                 progress_callback(snapshot)
             except TypeError:
                 pass
 
-        def run_worker_task(task: GoalTask) -> bool:
-            slot_id = slot_queue.get()
-            try:
-                is_gpu = (slot_id == 0)
-                worker_label = (
-                    "GPU Master (:8081) [14B]"
-                    if is_gpu
-                    else f"CPU Slot {slot_id} (:8082) [3B]"
+        def run_slot_task(task: GoalTask, slot: DispatchSlot) -> bool:
+            """Execute a task on the slot the dispatcher selected."""
+            worker_label = (
+                "GPU Master (:8081) [14B]"
+                if slot.is_gpu
+                else f"CPU Slot {slot.slot_id} (:8082) [3B]"
+            )
+            task.assigned_worker = worker_label
+            task.activity = "Generating markdown content"
+            with lock:
+                slots_state[slot.slot_id].state = "working"
+                slots_state[slot.slot_id].current_task = f"{task.title[:32]}..."
+                emit_snapshot(f"Delegated {task.filename} to {worker_label}")
+
+            res = self.execute_task(task, plan, endpoint_url=slot.endpoint_url)
+
+            with lock:
+                slots_state[slot.slot_id].tokens_processed += task.total_tokens
+                slots_state[slot.slot_id].speed_tok_s = task.tokens_per_sec
+                slot.speed_tok_s = task.tokens_per_sec
+                slots_state[slot.slot_id].state = "completed" if res else "error"
+                slots_state[slot.slot_id].current_task = (
+                    f"{task.filename} ({task.words_written}w)"
                 )
-                target_url = self.master_url if is_gpu else self.worker_url
-                task.assigned_worker = worker_label
-                task.activity = "Generating markdown content"
-                with lock:
-                    slots_state[slot_id].state = "working"
-                    slots_state[slot_id].current_task = f"{task.title[:32]}..."
-                    emit_snapshot(f"Delegated {task.filename} to {worker_label}")
+                emit_snapshot(f"{worker_label} finished {task.filename}")
+            return res
 
-                res = self.execute_task(task, plan, endpoint_url=target_url)
-
-                with lock:
-                    slots_state[slot_id].tokens_processed += task.total_tokens
-                    slots_state[slot_id].speed_tok_s = task.tokens_per_sec
-                    slots_state[slot_id].state = "completed" if res else "error"
-                    slots_state[slot_id].current_task = (
-                        f"{task.filename} ({task.words_written}w)"
-                    )
-                    emit_snapshot(f"{worker_label} finished {task.filename}")
-                return res
-            finally:
-                slot_queue.put(slot_id)
-
-        emit_snapshot("Initialized hybrid cooperative stack (GPU Master 14B + 4x CPU slots 3B)")
-
-        # Dispatch tasks across Hybrid Stack (1 GPU + 4 CPU = 5 concurrent workers)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers + 1) as executor:
-            future_to_task = {
-                executor.submit(run_worker_task, task): task for task in plan.tasks
-            }
-            for future in concurrent.futures.as_completed(future_to_task):
-                task = future_to_task[future]
+        def run_runner() -> None:
+            """Runner loop: take the next (task, slot) pair until the plan drains."""
+            while True:
+                assignment = dispatcher.acquire()
+                if assignment is None:
+                    return
+                task, slot = assignment
                 try:
-                    future.result()
-                except Exception as exc:  # noqa: BLE001
+                    run_slot_task(task, slot)
+                except Exception as exc:  # noqa: BLE001 - a failed task is data
                     task.status = "failed"
                     task.error = str(exc)
-                if progress_callback:
-                    try:
-                        progress_callback(task, plan)
-                    except TypeError:
-                        pass
+                finally:
+                    dispatcher.release(slot.slot_id)
+
+        emit_snapshot("Initialized hybrid cooperative stack (GPU Master 14B + 4x CPU slots 3B)")
+        for task in plan.tasks:
+            dispatcher.submit(task)
+
+        # Dispatch tasks across the Hybrid Stack (1 GPU + 4 CPU = 5 slots).
+        # Every runner competes for the pending queue, so the GPU master takes
+        # a chapter the moment it frees its slot.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers + 1) as executor:
+            futures = [executor.submit(run_runner) for _ in range(self.max_workers + 1)]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+        if progress_callback:
+            for task in plan.tasks:
+                try:
+                    progress_callback(task, plan)
+                except TypeError:
+                    pass
 
         # Reset GPU slot state to standby supervision when tasks complete
         with lock:
@@ -639,53 +864,66 @@ class GoalOrchestrator:
                 f"Dispatching refinement across worker pool for {len(tasks_needing_improvement)} chapters"
             )
 
-            def run_refinement_task(task: GoalTask) -> bool:
-                slot_id = slot_queue.get()
-                try:
-                    is_gpu = (slot_id == 0)
-                    worker_label = (
-                        "GPU Master (:8081) [14B]"
-                        if is_gpu
-                        else f"CPU Slot {slot_id} (:8082) [3B]"
+            def run_refinement_slot(task: GoalTask, slot: DispatchSlot) -> bool:
+                """Refine a chapter on the slot the dispatcher selected."""
+                worker_label = (
+                    "GPU Master (:8081) [14B]"
+                    if slot.is_gpu
+                    else f"CPU Slot {slot.slot_id} (:8082) [3B]"
+                )
+                task.assigned_worker = worker_label
+                task.activity = "Expanding and refining chapter content"
+                with lock:
+                    slots_state[slot.slot_id].state = "working"
+                    slots_state[slot.slot_id].current_task = (
+                        f"Refining {task.title[:24]}..."
                     )
-                    target_url = self.master_url if is_gpu else self.worker_url
-                    task.assigned_worker = worker_label
-                    task.activity = "Expanding and refining chapter content"
-                    with lock:
-                        slots_state[slot_id].state = "working"
-                        slots_state[slot_id].current_task = (
-                            f"Refining {task.title[:24]}..."
-                        )
-                        emit_snapshot(
-                            f"Delegated refinement of {task.filename} to {worker_label}"
-                        )
-
-                    res = self.execute_refinement_task(
-                        task,
-                        plan,
-                        refined_prompt=task.prompt,
-                        endpoint_url=target_url,
+                    emit_snapshot(
+                        f"Delegated refinement of {task.filename} to {worker_label}"
                     )
 
-                    with lock:
-                        slots_state[slot_id].tokens_processed += task.total_tokens
-                        slots_state[slot_id].speed_tok_s = task.tokens_per_sec
-                        slots_state[slot_id].state = "completed"
-                        slots_state[slot_id].current_task = (
-                            f"{task.filename} ({task.words_written}w)"
-                        )
-                        emit_snapshot(
-                            f"{worker_label} finished refinement of {task.filename}"
-                        )
-                    return res
-                finally:
-                    slot_queue.put(slot_id)
+                res = self.execute_refinement_task(
+                    task,
+                    plan,
+                    refined_prompt=task.prompt,
+                    endpoint_url=slot.endpoint_url,
+                )
+
+                with lock:
+                    slots_state[slot.slot_id].tokens_processed += task.total_tokens
+                    slots_state[slot.slot_id].speed_tok_s = task.tokens_per_sec
+                    slot.speed_tok_s = task.tokens_per_sec
+                    slots_state[slot.slot_id].state = "completed"
+                    slots_state[slot.slot_id].current_task = (
+                        f"{task.filename} ({task.words_written}w)"
+                    )
+                    emit_snapshot(
+                        f"{worker_label} finished refinement of {task.filename}"
+                    )
+                return res
+
+            def run_refinement_runner() -> None:
+                """Refinement runner loop over the shared dispatcher."""
+                while True:
+                    assignment = dispatcher.acquire()
+                    if assignment is None:
+                        return
+                    task, slot = assignment
+                    try:
+                        run_refinement_slot(task, slot)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Refinement failed for %s: %s", task.filename, exc)
+                    finally:
+                        dispatcher.release(slot.slot_id)
+
+            for t in tasks_needing_improvement:
+                dispatcher.submit(t)
 
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=self.max_workers + 1
             ) as executor:
                 refine_futures = {
-                    executor.submit(run_refinement_task, t): t
+                    executor.submit(run_refinement_runner): t
                     for t in tasks_needing_improvement
                 }
                 for future in concurrent.futures.as_completed(refine_futures):

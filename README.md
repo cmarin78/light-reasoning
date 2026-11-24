@@ -201,6 +201,7 @@ Explore the complete foundational architecture and development guides:
 - [13. Multimodal Sensory & Biometric Architecture](docs/architecture/13_multimodal_sensory_and_biometric_architecture.md) - Asymmetric CPU sensory peripherals for audition (STT/TTS), vision, and biometric identity grounding.
 - [14. Universal Workspace Indexer & Multi-Format Explorer](docs/architecture/14_universal_workspace_indexer_architecture.md) - Tri-modal indexing (KùzuDB + DuckDB + USearch) and 3-tier progressive zoom for exploring massive codebases, CSV, JSON, and text datasets.
 - [15. Repository Audit Tooling](docs/architecture/15_repository_audit_tooling.md) - GitHub ingestion tools (`git_clone`, `git_inspect`), a configurable ReAct iteration budget, and PDF documentation parsing.
+- [16. Hybrid Goal Dispatch & Prefix Cache](docs/architecture/16_hybrid_goal_dispatch_and_prefix_cache.md) - Throughput-weighted dispatcher for the GPU master + CPU pool, shared prompt prefix for KV cache hits, and cluster efficiency telemetry.
 - [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - Phased rollout and KPI metrics.
 - [Staff Code Audit (2026-11-23)](docs/audit/01_staff_code_audit_2026-11-23.md) - Measured architecture, test-health, latency and risk review of the whole engine, with reproducible evidence scripts.
 - [Cognitive Axes Benchmark](docs/benchmark/cognitive_axes_comparison.md) - Comparative 8-axis battery (tool-calling, logic, stability, Bayes, memory, debugging, anti-hallucination, semantics) between two local GGUF engines.

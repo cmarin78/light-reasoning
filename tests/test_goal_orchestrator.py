@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -377,3 +379,240 @@ def test_audit_and_refinement_loop_expands_underlength_chapters(tmp_path: Path) 
     c1 = Path(t1.path).read_text(encoding="utf-8")
     assert "Secciones Avanzadas y Ejercicios Resueltos Adicionales" in c1
 
+
+
+# --------------------------------------------------------------------------
+# Adaptive throughput dispatch
+# --------------------------------------------------------------------------
+def _dispatcher(
+    gpu_speed: float = 38.0, cpu_speed: float = 10.0, cpu_slots: int = 4
+) -> Any:
+    """Build a dispatcher with one GPU slot and N CPU slots."""
+    from reasoning.goal_orchestrator import DispatchSlot, ThroughputDispatcher
+
+    slots = [
+        DispatchSlot(
+            slot_id=0,
+            name="GPU Master (:8081)",
+            endpoint_url="http://gpu",
+            weight=gpu_speed,
+            is_gpu=True,
+        )
+    ]
+    for index in range(1, cpu_slots + 1):
+        slots.append(
+            DispatchSlot(
+                slot_id=index,
+                name=f"CPU Slot {index} (:8082)",
+                endpoint_url="http://cpu",
+                weight=cpu_speed,
+            )
+        )
+    return ThroughputDispatcher(slots)
+
+
+def _task(index: int) -> GoalTask:
+    """Build a minimal task."""
+    return GoalTask(
+        task_id=f"task_{index:02d}",
+        title=f"Capítulo {index}",
+        filename=f"capitulo_{index:02d}.md",
+        prompt="prompt",
+        path=f"/tmp/capitulo_{index:02d}.md",
+    )
+
+
+def test_throughput_dispatcher_gives_the_gpu_more_tasks() -> None:
+    """A slot three times faster must absorb proportionally more tasks."""
+    dispatcher = _dispatcher(gpu_speed=30.0, cpu_speed=10.0)
+    for index in range(10):
+        dispatcher.submit(_task(index))
+
+    per_slot: dict[int, int] = {}
+    while True:
+        assignment = dispatcher.acquire(timeout=1.0)
+        if assignment is None:
+            break
+        task, slot = assignment
+        per_slot[slot.slot_id] = per_slot.get(slot.slot_id, 0) + 1
+        dispatcher.release(slot.slot_id)
+
+    assert sum(per_slot.values()) == 10
+    assert dispatcher.gpu_tasks_absorbed == per_slot.get(0, 0)
+    assert dispatcher.cpu_tasks_absorbed == 10 - dispatcher.gpu_tasks_absorbed
+
+    gpu_tasks = per_slot.get(0, 0)
+    cpu_tasks = [count for slot_id, count in per_slot.items() if slot_id != 0]
+    assert gpu_tasks > max(cpu_tasks), (
+        f"the GPU must absorb more tasks than any CPU slot: {per_slot}"
+    )
+    # The CPU pool keeps a share and no slot starves.
+    assert all(count >= 1 for count in cpu_tasks), f"a CPU slot starved: {per_slot}"
+    assert dispatcher.gpu_tasks_absorbed >= 3, (
+        f"the GPU must absorb at least a 3:1 share: {per_slot}"
+    )
+
+
+def test_throughput_dispatcher_keeps_cpu_slots_busy() -> None:
+    """The dispatcher must never leave a CPU slot idle while work waits."""
+    dispatcher = _dispatcher(gpu_speed=30.0, cpu_speed=10.0)
+    for index in range(5):
+        dispatcher.submit(_task(index))
+
+    first = dispatcher.acquire(timeout=1.0)
+    assert first is not None
+    task, slot = first
+    dispatcher.release(slot.slot_id)
+
+    # The four CPU slots are still free and must get the pending work.
+    cpu_slots_taken = 0
+    for _ in range(4):
+        assignment = dispatcher.acquire(timeout=1.0)
+        assert assignment is not None
+        _, cpu_slot = assignment
+        if not cpu_slot.is_gpu:
+            cpu_slots_taken += 1
+        dispatcher.release(cpu_slot.slot_id)
+    assert cpu_slots_taken >= 3, "the CPU pool must not be starved"
+
+
+def test_throughput_dispatcher_returns_none_when_drained() -> None:
+    """An empty plan must release every runner."""
+    dispatcher = _dispatcher()
+    assert dispatcher.acquire(timeout=0.5) is None
+    dispatcher.submit(_task(1))
+    assignment = dispatcher.acquire(timeout=1.0)
+    assert assignment is not None
+    dispatcher.release(assignment[1].slot_id)
+    assert dispatcher.acquire(timeout=0.5) is None
+
+
+def test_effective_speedup_ratio_reports_the_cluster_gain() -> None:
+    """The cluster speedup is the aggregate throughput over the fastest slot."""
+    dispatcher = _dispatcher()
+    for slot in dispatcher.slots:
+        slot.speed_tok_s = 10.0
+    dispatcher.slots[0].speed_tok_s = 38.0
+    assert dispatcher.effective_speedup() == 2.05
+
+
+def test_shared_prompt_prefix_is_identical_across_chapters() -> None:
+    """Every task must share the same prefix so the prefix cache hits."""
+    from reasoning.goal_orchestrator import SHARED_AUTHOR_PREFIX
+
+    orchestrator = GoalOrchestrator()
+    plan = orchestrator.decompose(
+        "escribir un libro de algebra lineal de 15 capitulos en formato .md"
+    )
+    assert len(plan.tasks) >= 2
+    prefixes = {task.prompt[: len(SHARED_AUTHOR_PREFIX)] for task in plan.tasks}
+    assert prefixes == {SHARED_AUTHOR_PREFIX}, "the shared prefix must be identical"
+    # The variable part lives at the end, after the shared block.
+    assert all(task.prompt.startswith(SHARED_AUTHOR_PREFIX) for task in plan.tasks)
+    assert len({task.prompt for task in plan.tasks}) == len(plan.tasks)
+
+
+def test_snapshot_reports_the_cluster_balance_metrics() -> None:
+    """The live snapshot must carry the dispatch and cache telemetry."""
+    orchestrator = GoalOrchestrator(max_workers=2)
+    target_dir = "/tmp/snapshot_balance"
+    tasks = [_task(index) for index in range(4)]
+    plan = GoalPlan(
+        objective="test",
+        topic="Test",
+        target_dir=target_dir,
+        tasks=tasks,
+        min_total_files=4,
+        min_total_words=40,
+        estimated_pages=1,
+    )
+
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = json.dumps({
+        "choices": [{"message": {"content": "contenido"}}],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 150, "total_tokens": 200},
+    }).encode("utf-8")
+    mock_resp.__enter__.return_value = mock_resp
+
+    snapshots: list[GoalProgressSnapshot] = []
+
+    def on_snapshot(snap: Any, *args: Any) -> None:
+        if isinstance(snap, GoalProgressSnapshot):
+            snapshots.append(snap)
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        orchestrator.execute(plan, progress_callback=on_snapshot)
+
+    assert snapshots
+    last = snapshots[-1]
+    # The counters are cumulative across the execution phases (a refinement
+    # pass re-dispatches the under-length chapters), so they count every
+    # dispatch, not only the first one.
+    assert last.gpu_tasks_absorbed + last.cpu_tasks_absorbed >= len(plan.tasks)
+    assert last.gpu_tasks_absorbed >= 1
+    assert last.effective_speedup_ratio >= 1.0
+    assert 0.0 <= last.prefix_cache_hit_rate <= 1.0
+
+
+def test_prefix_cache_probe_reads_the_prometheus_counters() -> None:
+    """The cache probe must turn the server counters into a hit rate."""
+    from reasoning.goal_orchestrator import probe_prefix_cache
+
+    body = (
+        "# HELP llamacpp:prompt_tokens_total x\n"
+        "llamacpp:prompt_tokens_total 100\n"
+        "llamacpp:prompt_tokens_cached_total 300\n"
+    )
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = body.encode("utf-8")
+    mock_resp.__enter__.return_value = mock_resp
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        rate = probe_prefix_cache(["http://worker:8082"])
+    assert rate == 0.75
+
+
+def test_execute_dispatches_more_work_to_the_faster_gpu(tmp_path: Path) -> None:
+    """Ten tasks with a 3x faster GPU: the GPU absorbs more, the CPU never starves."""
+    orchestrator = GoalOrchestrator(max_workers=4, gpu_speed=30.0, cpu_speed=10.0)
+    target_dir = str(tmp_path / "dispatch")
+    tasks = [_task(index) for index in range(10)]
+    for task in tasks:
+        task.path = str(Path(target_dir) / task.filename)
+    plan = GoalPlan(
+        objective="test",
+        topic="Test",
+        target_dir=target_dir,
+        tasks=tasks,
+        min_total_files=10,
+        min_total_words=100,
+        estimated_pages=1,
+    )
+
+    # Simulate the speed disparity: a task on the GPU takes a third of the time
+    # of the same task on a CPU slot.
+    def fake_execute_task(
+        task: GoalTask, plan: GoalPlan, endpoint_url: str | None = None
+    ) -> bool:
+        delay = 0.03 if endpoint_url == orchestrator.master_url else 0.09
+        time.sleep(delay)
+        task.status = "completed"
+        task.words_written = 1200
+        task.total_tokens = 1000
+        task.tokens_per_sec = 30.0 if endpoint_url == orchestrator.master_url else 10.0
+        Path(task.path).write_text("contenido " * 300, encoding="utf-8")
+        return True
+
+    with patch.object(GoalOrchestrator, "execute_task", side_effect=fake_execute_task):
+        with patch("urllib.request.urlopen"):
+            orchestrator.execute(plan)
+
+    gpu_tasks = [t for t in plan.tasks if "GPU Master" in t.assigned_worker]
+    cpu_tasks = [t for t in plan.tasks if "CPU Slot" in t.assigned_worker]
+    assert len(gpu_tasks) + len(cpu_tasks) == 10
+    assert len(gpu_tasks) >= 3, (
+        f"the 3x faster GPU must absorb proportionally more tasks: {len(gpu_tasks)}"
+    )
+    # No CPU slot starves: every CPU slot took at least one chapter.
+    used_slots = {t.assigned_worker for t in cpu_tasks}
+    assert len(used_slots) == 4, f"a CPU slot starved: {used_slots}"
