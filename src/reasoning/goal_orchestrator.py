@@ -230,10 +230,11 @@ class GoalOrchestrator:
             "Qwen2.5-14B-Instruct-Q4_K_M" if is_gpu else "qwen2.5-3b-instruct-q8_0"
         )
 
+        max_tokens = 8192 if is_gpu else 7168
         payload = {
             "model": model_name,
             "messages": messages,
-            "max_tokens": 4096,
+            "max_tokens": max_tokens,
             "temperature": 0.3,
             "stream": False,
         }
