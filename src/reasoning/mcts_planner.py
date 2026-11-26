@@ -133,6 +133,11 @@ BRANCH_SYSTEM_PROMPT: Final[str] = (
     "concretos: nombra los mecanismos exactos que usarias (por ejemplo buffers "
     "lock-free, DMA, barreras de memoria, zero-copy, cachelines, pinning de "
     "memoria) y justifica por que aceleran la via de datos.\n"
+    "REGLA DE HARDWARE: Si el problema involucra GPU, CUDA o memoria compartida "
+    "heterogenea, utiliza exclusivamente primitivas validas de ese hardware "
+    "(cuda::atomic con scopes, memory orders, streams, pinned host memory). "
+    "Jamas propongas librerias exclusivas de CPU (como Folly, Pthreads o Java) "
+    "para ejecutar en GPU, ni invoques APIs de host dentro de kernels __global__.\n"
     "Responde UNICAMENTE con un objeto JSON valido, sin texto alrededor:\n"
     '{"approach": "resumen de la via explorada (una frase)", "answer": "la '
     'respuesta o el plan concreto con las primitivas exactas", "tool_calls": '

@@ -172,8 +172,8 @@ def _mcts_scaffold(outcome: MCTSResult) -> str:
     The scaffold carries the hypothesis of the branch as *material to develop*,
     never as an answer to repeat: the master model must turn it into a
     definitive answer with the rigour of a 14B engineer. The raw draft of the
-    3B branch is deliberately **not** recorded as an assistant turn, because it
-    would anchor the master to a shallow draft.
+    3B branch is explicitly flagged as unverified to avoid anchoring the master
+    to shallow drafts or hardware hallucinations.
     """
     winner = outcome.winner
     if winner is None:
@@ -182,10 +182,16 @@ def _mcts_scaffold(outcome: MCTSResult) -> str:
     return (
         f"[Exploración MCTS previa - Estrategia ganadora: {strategy}]\n"
         f"Hipótesis evaluada: {winner.approach}\n"
-        f"Puntos clave explorados: {winner.answer}\n"
+        f"Borrador preliminar explorado (no verificado): {winner.answer}\n"
         "Directiva de síntesis: Desarrolla la respuesta definitiva con máximo "
         "rigor técnico, primitivas exactas de hardware/código y justificación "
-        "causal. Prohibido usar evasivas o recomendar buscar en la web."
+        "causal. ADVERTENCIA CRÍTICA: El borrador preliminar proviene de un modelo "
+        "ligero (3B) y puede contener alucinaciones, código inválido o librerías "
+        "de software de CPU (como Folly, Pthreads o colecciones Java) que NO "
+        "aplican a la GPU. Si la hipótesis propone mecanismos no compatibles con el "
+        "hardware, descártalos y deduce e implementa las primitivas de bajo nivel "
+        "reales (por ejemplo cuda::atomic con scope de sistema, memory orders, "
+        "fences, cachelines o streams). Prohibido usar evasivas o recomendar buscar en la web."
     )
 
 
