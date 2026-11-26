@@ -38,6 +38,11 @@ from reasoning.reflective_investigator import (
     ReflectiveEvaluator,
     ReflectiveSynthesisScore,
 )
+from reasoning.curiosity_engine import (
+    CuriosityEngine,
+    CuriosityExplorationReport,
+    CuriositySeed,
+)
 from reasoning.rules import (
     Fact,
     InferenceResult,
@@ -80,4 +85,7 @@ __all__ = [
     "InvestigationPlanner",
     "ReflectiveEvaluator",
     "ReflectiveSynthesisScore",
+    "CuriosityEngine",
+    "CuriosityExplorationReport",
+    "CuriositySeed",
 ]

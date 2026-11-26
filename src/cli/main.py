@@ -1031,6 +1031,62 @@ def _run_gateway_repl(
                 )
             )
             continue
+        if user_input.startswith("/curiosity"):
+            parts = user_input.split(maxsplit=2)
+            subcmd = parts[1].lower() if len(parts) > 1 else "status"
+            if subcmd == "harvest":
+                res = _gateway_json(
+                    "/api/curiosity/harvest",
+                    method="POST",
+                    data={"universe_id": current_universe},
+                    url=gateway_url,
+                )
+                harvested = int(res.get("harvested_count", 0))
+                console.print(
+                    Text(
+                        f"\n  ✓ Cosechadas {harvested} nueva(s) semilla(s) de curiosidad a partir de brechas técnicas.\n",
+                        style="bold green" if harvested > 0 else "dim",
+                    )
+                )
+            elif subcmd == "explore":
+                cue_id = parts[2].strip() if len(parts) > 2 else ""
+                console.print(Text("\n  🔍 Explorando autónomamente en CPU Pool (:8082) y SearXNG...", style="bold cyan"))
+                res = _gateway_json(
+                    "/api/curiosity/explore",
+                    method="POST",
+                    data={"cue_id": cue_id} if cue_id else {},
+                    url=gateway_url,
+                )
+                if res.get("status") == "ok":
+                    elapsed = float(res.get("elapsed_ms", 0.0))
+                    console.print(
+                        Text(
+                            f"\n  ✓ Exploración completada: '{res.get('topic')}'\n"
+                            f"  ✓ Concepto destilado: {res.get('concept_id')} en KùzuDB\n"
+                            f"  ✓ Heurística procedural indexada: {res.get('heuristic_id')} ({elapsed:.0f}ms)\n",
+                            style="bold green",
+                        )
+                    )
+                else:
+                    msg = str(res.get("message") or res.get("error") or "No se pudo explorar la semilla")
+                    console.print(Text(f"\n  ℹ {msg}\n", style="yellow"))
+            else:
+                res = _gateway_json("/api/curiosity/cues", method="GET", url=gateway_url)
+                cues = res.get("cues") or []
+                if not cues:
+                    console.print(Text("\n  ℹ No hay semillas de curiosidad registradas. Usa '/curiosity harvest' para cosechar brechas.\n", style="dim"))
+                else:
+                    console.print(Text(f"\n  === Semillas de Curiosidad Epistémica ({len(cues)}) ===", style="bold cyan"))
+                    for cue in cues[:10]:
+                        state_style = "bold green" if cue.get("state") == "RESOLVED" else "bold yellow"
+                        console.print(
+                            Text(
+                                f"  • [{cue.get('state')}] {cue.get('topic')} (prioridad: {cue.get('priority', 0.0):.2f}, dominio: {cue.get('domain')})\n"
+                                f"    Razón: {cue.get('rationale')}\n",
+                                style=state_style,
+                            )
+                        )
+            continue
         if user_input == "/reflect":
             _consolidate_via_gateway(current_universe, console, gateway_url)
             continue
@@ -1415,6 +1471,53 @@ def _run_repl(session: ChatSession, console: Console) -> None:
                     style="bold green",
                 )
             )
+            continue
+        if user_input.startswith("/curiosity"):
+            parts = user_input.split(maxsplit=2)
+            subcmd = parts[1].lower() if len(parts) > 1 else "status"
+            from reasoning.curiosity_engine import CuriosityEngine
+            curiosity = CuriosityEngine(session.graph, session.procedural)
+            if subcmd == "harvest":
+                monitor = session.monitor_for(session.universe_id)
+                turns = monitor.get_active_buffer()
+                cues = curiosity.harvest_cues_from_turns(turns, universe_id=session.universe_id)
+                console.print(
+                    Text(
+                        f"\n  ✓ Cosechadas {len(cues)} nueva(s) semilla(s) de curiosidad a partir de brechas técnicas.\n",
+                        style="bold green" if len(cues) > 0 else "dim",
+                    )
+                )
+            elif subcmd == "explore":
+                cue_id = parts[2].strip() if len(parts) > 2 else ""
+                console.print(Text("\n  🔍 Explorando autónomamente en CPU Pool (:8082) y SearXNG...", style="bold cyan"))
+                report = curiosity.explore_cue(cue_id) if cue_id else curiosity.explore_next_pending_cue()
+                if report and report.success:
+                    console.print(
+                        Text(
+                            f"\n  ✓ Exploración completada: '{report.topic}'\n"
+                            f"  ✓ Concepto destilado: {report.concept_id} en KùzuDB\n"
+                            f"  ✓ Heurística procedural indexada: {report.heuristic_id} ({report.elapsed_ms:.0f}ms)\n",
+                            style="bold green",
+                        )
+                    )
+                else:
+                    err = report.error if report else "No hay semillas pendientes para explorar."
+                    console.print(Text(f"\n  ℹ {err}\n", style="yellow"))
+            else:
+                cues = session.graph.fetch_curiosity_cues(limit=20)
+                if not cues:
+                    console.print(Text("\n  ℹ No hay semillas de curiosidad registradas. Usa '/curiosity harvest' para cosechar brechas.\n", style="dim"))
+                else:
+                    console.print(Text(f"\n  === Semillas de Curiosidad Epistémica ({len(cues)}) ===", style="bold cyan"))
+                    for cue in cues[:10]:
+                        state_style = "bold green" if cue.get("state") == "RESOLVED" else "bold yellow"
+                        console.print(
+                            Text(
+                                f"  • [{cue.get('state')}] {cue.get('topic')} (prioridad: {cue.get('priority', 0.0):.2f}, dominio: {cue.get('domain')})\n"
+                                f"    Razón: {cue.get('rationale')}\n",
+                                style=state_style,
+                            )
+                        )
             continue
         if user_input == "/reflect":
             _consolidate_session(session, console)

@@ -1767,6 +1767,66 @@ def create_app(
             "status": "ok",
         }
 
+    @app.get("/api/curiosity/cues")
+    async def list_curiosity_cues(
+        state: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List active or resolved curiosity cues from KùzuDB."""
+        session = session_manager.session()
+        cues = session.graph.fetch_curiosity_cues(state=state, limit=limit)
+        return {
+            "count": len(cues),
+            "state_filter": state,
+            "cues": cues,
+        }
+
+    @app.post("/api/curiosity/harvest")
+    async def harvest_curiosity(
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Harvest curiosity cues from recent conversation turns in a universe."""
+        session = session_manager.session()
+        universe_id = str((payload or {}).get("universe_id", "")).strip() if payload else ""
+        target_universe = universe_id or session.universe_id
+        monitor = session.monitor_for(target_universe)
+        turns = monitor.get_active_buffer()
+        from reasoning.curiosity_engine import CuriosityEngine
+        curiosity = CuriosityEngine(session.graph, session.procedural)
+        cues = curiosity.harvest_cues_from_turns(turns, universe_id=target_universe)
+        return {
+            "universe_id": target_universe,
+            "harvested_count": len(cues),
+            "cues": cues,
+            "status": "ok",
+        }
+
+    @app.post("/api/curiosity/explore")
+    async def explore_curiosity(
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Autonomously research a curiosity cue and distill concepts/heuristics."""
+        session = session_manager.session()
+        cue_id = str((payload or {}).get("cue_id", "")).strip() if payload else ""
+        from reasoning.curiosity_engine import CuriosityEngine
+        curiosity = CuriosityEngine(session.graph, session.procedural)
+        if cue_id:
+            report = curiosity.explore_cue(cue_id)
+        else:
+            report = curiosity.explore_next_pending_cue()
+        if report is None:
+            return {"status": "empty", "message": "No pending curiosity cues to explore."}
+        return {
+            "status": "ok" if report.success else "error",
+            "cue_id": report.cue_id,
+            "topic": report.topic,
+            "concept_id": report.concept_id,
+            "heuristic_id": report.heuristic_id,
+            "sources": report.sources,
+            "elapsed_ms": report.elapsed_ms,
+            "error": report.error,
+        }
+
     @app.post("/api/universes/{universe_id}/rollback")
     async def rollback_universe(
         universe_id: str,
