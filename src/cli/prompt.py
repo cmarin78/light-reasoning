@@ -8,7 +8,7 @@ for slash commands in Synap chat REPL.
 from __future__ import annotations
 
 import sys
-from typing import Any, Final, Iterable
+from typing import Any, Callable, Final, Iterable
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
@@ -16,6 +16,7 @@ from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.lexers import Lexer
+from prompt_toolkit.mouse_events import MouseEvent
 from prompt_toolkit.styles import Style
 import rich.box
 from rich.console import Console

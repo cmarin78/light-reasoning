@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Mapping
 
 import typer
 import rich.box
@@ -545,10 +545,23 @@ def _gateway_online(url: str = DEFAULT_GATEWAY_URL, timeout: float = 0.4) -> boo
         return False
 
 
-def _gateway_json(path: str, url: str = DEFAULT_GATEWAY_URL, timeout: float = 2.0) -> Any:
-    """Fetch a JSON document from the gateway, or ``None`` when unreachable."""
+def _gateway_json(
+    path: str,
+    url: str = DEFAULT_GATEWAY_URL,
+    timeout: float = 2.0,
+    method: str = "GET",
+    data: Mapping[str, Any] | None = None,
+) -> Any:
+    """Call the gateway and return its JSON document, or ``None`` when unreachable."""
+    body_bytes = json.dumps(data).encode("utf-8") if data is not None else None
+    request = urllib.request.Request(
+        f"{url.rstrip('/')}{path}",
+        data=body_bytes,
+        headers={"Content-Type": "application/json"} if body_bytes else {},
+        method=method.upper(),
+    )
     try:
-        with urllib.request.urlopen(f"{url.rstrip('/')}{path}", timeout=timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             if int(response.status) != 200:
                 return None
             raw = response.read().decode("utf-8")
@@ -804,6 +817,14 @@ def _execute_goal_command(
             f"Prefix cache hit {snapshot.prefix_cache_hit_rate * 100:.1f}%",
             "cyan",
         ),
+        ("⚖️  Cluster Balance: ", "bold magenta"),
+        (
+            f"GPU absorbed {snapshot.gpu_tasks_absorbed} tasks | "
+            f"CPU absorbed {snapshot.cpu_tasks_absorbed} tasks | "
+            f"Effective speedup {snapshot.effective_speedup_ratio:.2f}x vs single worker | "
+            f"Prefix cache hit {snapshot.prefix_cache_hit_rate * 100:.1f}%",
+            "cyan",
+        ),
     for i, task in enumerate(plan.tasks, start=1):
         plan_table.add_row(str(i), task.title, task.filename, f"{task.min_words:,}")
 
@@ -835,6 +856,7 @@ def _execute_goal_command(
                 )
             )
             return
+            return None
 
     console.print()
 
@@ -1118,6 +1140,7 @@ def _run_repl(session: ChatSession, console: Console) -> None:
     while True:
         try:
             user_input = read_user_input(prompt_session, console, universe_id=current_universe)
+            user_input = read_user_input(prompt_session, console, universe_id=session.universe_id)
         except (EOFError, KeyboardInterrupt):
             console.print()
             return
