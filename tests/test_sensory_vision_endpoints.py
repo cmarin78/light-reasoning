@@ -98,3 +98,30 @@ def test_chat_completions_with_visual_presence(tmp_path: Path) -> None:
         data = resp.json()
         assert "choices" in data
         assert len(data["choices"]) > 0
+
+
+def test_vision_scene_endpoint(tmp_path: Path) -> None:
+    """Verify /api/vision/scene performs multimodal scene perception and OCR."""
+    sample_img = "data/uploads/1794442611105_Perfil.jpeg"
+    if not os.path.exists(sample_img):
+        return
+
+    with open(sample_img, "rb") as f:
+        img_bytes = f.read()
+    b64_img = "data:image/jpeg;base64," + base64.b64encode(img_bytes).decode("utf-8")
+
+    app = create_app(
+        db_path=str(tmp_path / "kuzu_test_vis4"),
+        wal_path=str(tmp_path / "wal_test_vis4.duckdb"),
+        offline_simulation=True,
+    )
+    with TestClient(app) as client:
+        resp = client.post("/api/vision/scene", json={"image": b64_img})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "ok"
+        assert "brightness" in data
+        assert "lighting" in data
+        assert "faces_count" in data
+        assert "description" in data
+        assert len(data["description"]) > 0

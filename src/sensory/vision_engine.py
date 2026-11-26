@@ -511,6 +511,71 @@ class VisionEngine:
                 users_by_id[uid] = entry
         return sorted(users_by_id.values(), key=lambda u: u.get("last_seen", 0), reverse=True)
 
+    def analyze_scene(self, image_input: str | bytes | np.ndarray) -> dict[str, Any]:
+        """Perform multimodal scene perception: faces, OCR text/diagrams, and lighting."""
+        import tempfile
+        import cv2  # type: ignore[import-untyped]
+        from mcp.tools.ocr import ocr
+
+        img = self._read_image(image_input)
+        h, w = img.shape[:2]
+
+        # 1. Luminance & Lighting
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        brightness = float(np.mean(gray))
+        lighting_desc = (
+            "óptima"
+            if 90 <= brightness <= 200
+            else ("tenue/oscura" if brightness < 90 else "sobreexpuesta")
+        )
+
+        # 2. Facial perception
+        faces = self.identify_faces(img)
+        recognized_names = [f["name"] for f in faces if f.get("identified") and f.get("name")]
+        unknown_faces = len(faces) - len(recognized_names)
+
+        # 3. OCR Text & Diagram extraction
+        ocr_text = ""
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            cv2.imwrite(tf.name, img)
+            temp_path = tf.name
+        try:
+            ocr_res = ocr(temp_path, language="eng+spa")
+            if ocr_res.get("status") == "success":
+                ocr_text = ocr_res.get("text", "").strip()
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+        # 4. Synthesize scene summary
+        parts: list[str] = []
+        if recognized_names:
+            parts.append(f"Persona identificada en cámara: {', '.join(recognized_names)}")
+        elif unknown_faces > 0:
+            parts.append(f"{unknown_faces} rostro(s) detectado(s) sin registrar")
+        else:
+            parts.append("No se detectaron rostros en la escena")
+
+        parts.append(f"Iluminación {lighting_desc} (brillo medio: {brightness:.1f}/255)")
+
+        if ocr_text:
+            parts.append(f"Texto/diagrama detectado: '{ocr_text}'")
+
+        description = " · ".join(parts)
+
+        return {
+            "status": "ok",
+            "resolution": [w, h],
+            "brightness": round(brightness, 1),
+            "lighting": lighting_desc,
+            "faces_count": len(faces),
+            "faces": faces,
+            "recognized_users": recognized_names,
+            "ocr_text": ocr_text,
+            "has_text": bool(ocr_text),
+            "description": description,
+        }
+
 
 _GLOBAL_VISION_ENGINE: VisionEngine | None = None
 

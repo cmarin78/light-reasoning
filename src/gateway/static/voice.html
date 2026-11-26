@@ -281,6 +281,126 @@
     box-shadow: 0 0 20px rgba(34, 211, 238, 0.5);
   }
 
+  /* Emerging Data Cards Drawer */
+  .emerging-cards {
+    width: 100%;
+    max-width: 640px;
+    margin-top: 14px;
+    background: rgba(18, 18, 21, 0.88);
+    backdrop-filter: blur(24px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 16px;
+    padding: 14px 18px;
+    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.6);
+    transition: all 0.3s ease;
+    max-height: 240px;
+    overflow-y: auto;
+    z-index: 15;
+  }
+
+  .emerging-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .emerging-title {
+    font-size: 11px;
+    font-weight: 700;
+    color: #22d3ee;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+  }
+
+  .emerging-close-btn {
+    background: transparent;
+    border: none;
+    color: rgba(255, 255, 255, 0.5);
+    cursor: pointer;
+    font-size: 13px;
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .emerging-close-btn:hover {
+    color: #fff;
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .emerging-item {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .emerging-link {
+    color: #38bdf8;
+    text-decoration: none;
+    font-size: 13px;
+    word-break: break-all;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .emerging-link:hover {
+    text-decoration: underline;
+    color: #7dd3fc;
+  }
+
+  .copy-btn {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    color: #f4f4f6;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+    cursor: pointer;
+    transition: all 0.2s;
+    white-space: nowrap;
+  }
+  .copy-btn:hover {
+    background: rgba(34, 211, 238, 0.2);
+    border-color: #22d3ee;
+    color: #22d3ee;
+  }
+  .copy-btn.copied {
+    background: rgba(16, 185, 129, 0.25);
+    border-color: #10b981;
+    color: #34d399;
+  }
+
+  .emerging-code-block {
+    font-family: ui-monospace, monospace;
+    font-size: 11px;
+    background: #0d0d11;
+    padding: 8px 10px;
+    border-radius: 8px;
+    color: #e2e8f0;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    width: 100%;
+    margin-top: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .glass-btn.active-continuous {
+    background: rgba(34, 211, 238, 0.2);
+    border-color: #22d3ee;
+    color: #22d3ee;
+    box-shadow: 0 0 14px rgba(34, 211, 238, 0.35);
+  }
+
   .hint-text {
     position: absolute;
     bottom: 12px;
@@ -305,6 +425,9 @@
   </a>
 
   <div class="controls-group">
+    <button id="continuous-toggle-btn" class="glass-btn" title="Activar Diálogo Continuo (Manos Libres sin clics)">
+      🎙️ Manos Libres: OFF
+    </button>
     <select id="voice-select" class="glass-select" title="Voz de Kokoro TTS">
       <option value="af_heart">Voz: Heart (Español/Multilingual)</option>
     </select>
@@ -328,6 +451,21 @@
   <div class="subtitles-pane">
     <div class="caption-user" id="caption-user"></div>
     <div class="caption-synap" id="caption-synap">"Hola. Estoy escuchando."</div>
+  </div>
+
+  <!-- Emerging Data Cards (Links, Citations, Code, Copyable Info) -->
+  <div class="emerging-cards" id="emerging-cards" style="display: none;">
+    <div class="emerging-header">
+      <span class="emerging-title">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        Datos y Enlaces Emergentes
+      </span>
+      <div style="display: flex; gap: 8px;">
+        <button class="copy-btn" id="copy-full-btn" title="Copiar toda la respuesta">📋 Copiar Todo</button>
+        <button class="emerging-close-btn" id="emerging-close-btn" title="Ocultar">✕</button>
+      </div>
+    </div>
+    <div class="emerging-body" id="emerging-body"></div>
   </div>
 
   <div class="bottom-dock">
@@ -385,6 +523,17 @@
   let currentAudio = null;
   let camStream = null;
   let audioData = new Uint8Array(64);
+
+  // Continuous Hands-Free Dialogue State
+  let continuousMode = false;
+  let userSpokeInCurrentTurn = false;
+  let silenceStartTs = null;
+  const continuousToggleBtn = document.getElementById("continuous-toggle-btn");
+  const emergingCards = document.getElementById("emerging-cards");
+  const emergingBody = document.getElementById("emerging-body");
+  const emergingCloseBtn = document.getElementById("emerging-close-btn");
+  const copyFullBtn = document.getElementById("copy-full-btn");
+  let lastSynapFullText = "";
 
   // Load Voices from Gateway
   async function loadVoices() {
@@ -455,6 +604,25 @@
       let sum = 0;
       for (let i = 0; i < audioData.length; i++) sum += audioData[i];
       volume = (sum / audioData.length) / 255;
+
+      // Continuous Hands-Free VAD (Voice Activity & Silence Detection)
+      if (continuousMode && currentState === "listening") {
+        const SPEECH_THRESHOLD = 0.045; // energy threshold for human speech
+        const SILENCE_TIMEOUT_MS = 1250; // pause threshold to submit question (1.25s)
+
+        if (volume > SPEECH_THRESHOLD) {
+          userSpokeInCurrentTurn = true;
+          silenceStartTs = null;
+        } else if (userSpokeInCurrentTurn) {
+          if (silenceStartTs === null) {
+            silenceStartTs = Date.now();
+          } else if (Date.now() - silenceStartTs > SILENCE_TIMEOUT_MS) {
+            silenceStartTs = null;
+            userSpokeInCurrentTurn = false;
+            stopListening();
+          }
+        }
+      }
     }
 
     phase += (currentState === "thinking" ? 0.08 : 0.02) + (volume * 0.05);
@@ -582,6 +750,33 @@
         return;
       }
 
+      let userPrompt = userText;
+
+      // 1.5. Multimodal Scene Perception if user asks about what's visible
+      const visualKeywords = /(veo|ves|viendo|cámara|pantalla|diagrama|mirá|mira|leé|lee|qué hay|quién está)/i;
+      if (camStream && visualKeywords.test(userText) && webcamVideo.readyState >= 2) {
+        try {
+          const offCanvas = document.createElement("canvas");
+          offCanvas.width = 640;
+          offCanvas.height = 480;
+          offCanvas.getContext("2d").drawImage(webcamVideo, 0, 0, 640, 480);
+          const sceneB64 = offCanvas.toDataURL("image/jpeg", 0.75);
+          const sceneResp = await fetch("/api/vision/scene", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ image: sceneB64 })
+          });
+          if (sceneResp.ok) {
+            const sceneData = await sceneResp.json();
+            if (sceneData.description) {
+              userPrompt += `\n[PERCEPCIÓN VISUAL DE ESCENA Y TEXTO OCR: ${sceneData.description}]`;
+            }
+          }
+        } catch (err) {
+          console.warn("Scene analysis error:", err);
+        }
+      }
+
       captionUser.textContent = `"${userText}"`;
 
       // 2. Query Synap via Gateway Chat
@@ -603,7 +798,7 @@
               role: "system",
               content: "Sos Synap en modo voz interactivo. Responde en español rioplatense conciso, claro, cálido y directo (máximo 2 a 3 oraciones por respuesta) para que fluya natural al hablar."
             },
-            { role: "user", content: userText }
+            { role: "user", content: userPrompt }
           ],
           temperature: 0.3,
           max_tokens: 220
@@ -616,6 +811,10 @@
         : "No pude procesar la respuesta.";
 
       captionSynap.textContent = synapReply;
+      lastSynapFullText = synapReply;
+
+      // 2.5. Extract and render Emerging Data Cards (Links, Citations, Code)
+      renderEmergingCards(extractEmergingData(synapReply));
 
       // 3. Synthesize Speech via Kokoro-82M
       await speakReply(synapReply);
@@ -625,6 +824,103 @@
       captionSynap.textContent = "Error al procesar: " + err.message;
       setState("idle");
     }
+  }
+
+  function escapeHtml(str) {
+    return str
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+  }
+
+  function extractEmergingData(text) {
+    const links = [];
+    const codeBlocks = [];
+
+    // 1. Markdown links [title](url)
+    const mdLinkRegex = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+    let match;
+    while ((match = mdLinkRegex.exec(text)) !== null) {
+      links.push({ title: match[1], url: match[2] });
+    }
+
+    // 2. Bare URLs
+    const bareUrlRegex = /(https?:\/\/[^\s<)]+)/g;
+    while ((match = bareUrlRegex.exec(text)) !== null) {
+      const url = match[1];
+      if (!links.some(l => l.url === url)) {
+        try {
+          const domain = new URL(url).hostname;
+          links.push({ title: domain, url: url });
+        } catch (_) {
+          links.push({ title: url, url: url });
+        }
+      }
+    }
+
+    // 3. Code blocks ```lang\ncode\n```
+    const codeRegex = /```([a-zA-Z0-9_\-\.]*)\n([\s\S]*?)```/g;
+    while ((match = codeRegex.exec(text)) !== null) {
+      codeBlocks.push({ lang: match[1] || "código", code: match[2].trim() });
+    }
+
+    return { links, codeBlocks, fullText: text };
+  }
+
+  function renderEmergingCards(data) {
+    emergingBody.innerHTML = "";
+    const hasContent = data.links.length > 0 || data.codeBlocks.length > 0;
+    if (!hasContent) {
+      emergingCards.style.display = "none";
+      return;
+    }
+
+    data.links.forEach(link => {
+      const item = document.createElement("div");
+      item.className = "emerging-item";
+      item.innerHTML = `
+        <a href="${link.url}" target="_blank" rel="noopener noreferrer" class="emerging-link">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          ${link.title}
+        </a>
+        <button class="copy-btn" data-copy="${link.url}">Copiar Enlace</button>
+      `;
+      emergingBody.appendChild(item);
+    });
+
+    data.codeBlocks.forEach(block => {
+      const item = document.createElement("div");
+      item.style.flexDirection = "column";
+      item.style.alignItems = "stretch";
+      item.className = "emerging-item";
+      item.innerHTML = `
+        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
+          <span style="font-size: 11px; color: #a1a1aa; text-transform: uppercase;">${block.lang}</span>
+          <button class="copy-btn" data-copy="${encodeURIComponent(block.code)}">Copiar Código</button>
+        </div>
+        <pre class="emerging-code-block"><code>${escapeHtml(block.code)}</code></pre>
+      `;
+      emergingBody.appendChild(item);
+    });
+
+    emergingBody.querySelectorAll(".copy-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const toCopy = btn.getAttribute("data-copy");
+        const text = toCopy.includes("%") ? decodeURIComponent(toCopy) : toCopy;
+        navigator.clipboard.writeText(text);
+        const originalText = btn.textContent;
+        btn.textContent = "✓ Copiado!";
+        btn.classList.add("copied");
+        setTimeout(() => {
+          btn.textContent = originalText;
+          btn.classList.remove("copied");
+        }, 1500);
+      });
+    });
+
+    emergingCards.style.display = "block";
   }
 
   // Speech Output Playback via Kokoro-82M
@@ -667,6 +963,13 @@
       currentAudio.onended = () => {
         currentAudio = null;
         setState("idle");
+        if (continuousMode) {
+          setTimeout(() => {
+            if (continuousMode && currentState === "idle") {
+              startListening();
+            }
+          }, 450);
+        }
       };
 
       currentAudio.onerror = () => {
@@ -707,6 +1010,44 @@
   orbTrigger.addEventListener("click", toggleSpeech);
   micToggleBtn.addEventListener("click", toggleSpeech);
   interruptBtn.addEventListener("click", interrupt);
+
+  continuousToggleBtn.addEventListener("click", () => {
+    continuousMode = !continuousMode;
+    if (continuousMode) {
+      continuousToggleBtn.textContent = "🎙️ Manos Libres: ON";
+      continuousToggleBtn.classList.add("active-continuous");
+      stateLabel.textContent = "Modo Manos Libres activo · Habla normalmente";
+      if (currentState === "idle") {
+        startListening();
+      }
+    } else {
+      continuousToggleBtn.textContent = "🎙️ Manos Libres: OFF";
+      continuousToggleBtn.classList.remove("active-continuous");
+      stateLabel.textContent = "Toca la esfera para hablar";
+      silenceStartTs = null;
+      userSpokeInCurrentTurn = false;
+      if (currentState === "listening") {
+        stopListening();
+      }
+    }
+  });
+
+  copyFullBtn.addEventListener("click", () => {
+    if (lastSynapFullText) {
+      navigator.clipboard.writeText(lastSynapFullText);
+      const prev = copyFullBtn.textContent;
+      copyFullBtn.textContent = "✓ Copiado!";
+      copyFullBtn.classList.add("copied");
+      setTimeout(() => {
+        copyFullBtn.textContent = prev;
+        copyFullBtn.classList.remove("copied");
+      }, 1500);
+    }
+  });
+
+  emergingCloseBtn.addEventListener("click", () => {
+    emergingCards.style.display = "none";
+  });
 
   document.addEventListener("keydown", e => {
     if (e.code === "Space" && e.target.tagName !== "INPUT" && e.target.tagName !== "SELECT") {

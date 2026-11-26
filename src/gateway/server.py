@@ -2088,6 +2088,44 @@ def create_app(
         users = engine.list_users()
         return {"status": "ok", "users": users, "count": len(users)}
 
+    @app.post("/api/vision/scene")
+    async def analyze_scene_endpoint(request: Request) -> dict[str, Any]:
+        """Multimodal scene perception endpoint: analyzes faces, OCR text, and visual context."""
+        from sensory.vision_engine import get_vision_engine
+
+        content_type = request.headers.get("content-type", "")
+        image_data: Any = None
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            file_item = form.get("file")
+            if not isinstance(file_item, (FastAPIUploadFile, StarletteUploadFile)):
+                raise HTTPException(status_code=400, detail="Missing 'file' field in multipart form")
+            image_data = await file_item.read()
+        elif "application/json" in content_type:
+            try:
+                body = await request.json()
+                image_data = body.get("image")
+                if not image_data:
+                    raise HTTPException(status_code=400, detail="Missing 'image' in JSON body")
+            except Exception as e:
+                if isinstance(e, HTTPException):
+                    raise
+                raise HTTPException(status_code=400, detail="Invalid JSON body") from e
+        else:
+            image_data = await request.body()
+
+        if not image_data:
+            raise HTTPException(status_code=400, detail="Empty image payload")
+
+        session = session_manager.session()
+        engine = get_vision_engine(kuzu_engine=session.graph)
+        try:
+            return engine.analyze_scene(image_data)
+        except Exception as exc:
+            logger.error("scene analysis failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     @app.get("/api/dream/status")
     async def dream_status() -> dict[str, Any]:
         """Return the status of the autonomous dream loop."""
