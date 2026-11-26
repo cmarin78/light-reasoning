@@ -928,19 +928,21 @@ def _run_gateway_repl(
         if user_input.startswith("/fork"):
             parts = user_input.split()
             if len(parts) < 2:
-                console.print(Text("usage: /fork <new-universe-id>", style="red"))
+                console.print(Text("\n  usage: /fork <new-universe-id>\n", style="bold red"))
                 continue
             current_universe = parts[1]
-            console.print(Text(f"switched active universe to '{current_universe}'", style="green"))
+            console.print(Text(f"\n  ✓ switched active universe to '{current_universe}'\n", style="bold green"))
             continue
         if user_input == "/stats":
+            console.print()
             payload = _gateway_json("/api/universes", url=gateway_url)
             console.print_json(json.dumps(payload or {}, default=str))
+            console.print()
             continue
         if user_input.startswith("/goal"):
             parts = user_input.split(maxsplit=1)
             if len(parts) < 2:
-                console.print(Text("usage: /goal <objective>", style="yellow"))
+                console.print(Text("\n  usage: /goal <objective>\n", style="bold yellow"))
                 continue
             objective = parts[1].strip()
             goal_res = _execute_goal_command(objective, console, gateway_url=gateway_url)
@@ -1124,31 +1126,35 @@ def _run_repl(session: ChatSession, console: Console) -> None:
         if user_input.startswith("/fork"):
             parts = user_input.split()
             if len(parts) < 2:
-                console.print(Text("usage: /fork <new-universe-id> [name]", style="red"))
+                console.print(Text("\n  usage: /fork <new-universe-id> [name]\n", style="bold red"))
                 continue
             new_id = parts[1]
             new_name = parts[2] if len(parts) > 2 else f"Session {new_id}"
             try:
                 session.fork_universe(new_id, new_name)
             except ValueError as error:
-                console.print(Text(str(error), style="red"))
+                console.print(Text(f"\n  {error}\n", style="bold red"))
                 continue
-            console.print(Text(f"forked into universe {new_id}", style="green"))
+            console.print(Text(f"\n  ✓ forked into universe {new_id}\n", style="bold green"))
             continue
         if user_input == "/stats":
+            console.print()
             console.print_json(json.dumps(session.get_session_stats(), default=str))
+            console.print()
             continue
         if user_input == "/warnings":
+            console.print()
             prepared = session.last_prepared
             if prepared is None:
                 console.print(Text("no turn has been executed yet", style="dim"))
             else:
                 render_warning_banner(prepared.warnings, console)
+            console.print()
             continue
         if user_input.startswith("/goal"):
             parts = user_input.split(maxsplit=1)
             if len(parts) < 2:
-                console.print(Text("usage: /goal <objective>", style="yellow"))
+                console.print(Text("\n  usage: /goal <objective>\n", style="bold yellow"))
                 continue
             objective = parts[1].strip()
             goal_res = _execute_goal_command(objective, console, master_url=session.server_url)

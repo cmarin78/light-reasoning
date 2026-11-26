@@ -176,6 +176,7 @@ def render_turn_telemetry(
         expand=False,
     )
     target.print(panel)
+    target.print()
 
 
 def render_tool_call_start(
@@ -334,6 +335,7 @@ class MarkdownStreamer:
     def start(self) -> None:
         """Start the live rendering region."""
         if self._live is None:
+            self._console.print()
             self._live = Live(
                 Group(self._renderable()),
                 console=self._console,
@@ -365,6 +367,7 @@ class MarkdownStreamer:
         text = "".join(self._buffer)
         if text.strip():
             self._console.print(Markdown(text))
+            self._console.print()
         self._buffer.clear()
 
     @property
