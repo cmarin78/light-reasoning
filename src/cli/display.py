@@ -8,6 +8,7 @@ markdown surface.
 from __future__ import annotations
 
 import contextlib
+import json
 from typing import Any, Final, Iterator, Mapping
 
 from inference.client import InferenceMetrics
@@ -262,7 +263,7 @@ def render_tool_call_result(
     tool: str,
     status: str,
     duration_ms: float,
-    output: str | None = None,
+    output: Any = None,
     console: Console | None = None,
 ) -> None:
     """Render a clean tool completion badge with optional output preview."""
@@ -276,7 +277,18 @@ def render_tool_call_result(
 
     target.print(f"  {badge}")
     if output and not is_ok:
-        preview = output.strip().splitlines()
+        if isinstance(output, str):
+            out_str = output
+        elif isinstance(output, dict):
+            err = output.get("error") or output.get("message") or output.get("stderr") or output.get("detail")
+            if err:
+                out_str = str(err)
+            else:
+                out_str = json.dumps(output, indent=2, ensure_ascii=False)
+        else:
+            out_str = str(output)
+
+        preview = out_str.strip().splitlines()
         preview_text = "\n".join(preview[:4])
         if len(preview) > 4:
             preview_text += "\n[dim]... (salida truncada)[/dim]"

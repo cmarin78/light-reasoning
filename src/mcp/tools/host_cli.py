@@ -24,6 +24,7 @@ ALLOWED_COMMANDS: Final[frozenset[str]] = frozenset({
     "ip",
     "ls",
     "ps",
+    "pwd",
     "python",
     "python3",
     "sleep",

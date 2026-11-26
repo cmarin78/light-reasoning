@@ -218,6 +218,10 @@ def test_host_cli_allowlisted_commands() -> None:
     assert res_uname["status"] == "success"
     assert "Linux" in res_uname["stdout"]
 
+    res_pwd = host_cli("pwd")
+    assert res_pwd["status"] == "success"
+    assert len(res_pwd["stdout"].strip()) > 0
+
 
 def test_host_cli_blocked_dangerous_commands() -> None:
     """host_cli blocks dangerous destructive commands."""

@@ -7,6 +7,7 @@ Run with ``python tests/test_cli.py`` (no test runner required) or with
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import sys
@@ -16,10 +17,16 @@ from typing import Callable, Any
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+from rich.console import Console  # noqa: E402
 from typer.testing import CliRunner  # noqa: E402
 
 from cli.chat_session import ChatSession, LocalHashEmbedder  # noqa: E402
-from cli.display import render_metrics, render_warning_banner  # noqa: E402
+from cli.display import (
+    render_metrics,
+    render_tool_call_result,
+    render_tool_call_start,
+    render_warning_banner,
+)  # noqa: E402
 from cli.main import app  # noqa: E402
 from inference.client import InferenceMetrics  # noqa: E402
 
@@ -216,6 +223,21 @@ def test_display_helpers() -> None:
         render_warning_banner([]) is None,
         "an empty warning list must not render a panel",
     )
+
+    # Tool call rendering: ensure string, dict error, and None output do not raise
+    test_console = Console(file=io.StringIO())
+    render_tool_call_result("host_cli", "success", 12.5, "ok output", test_console)
+    render_tool_call_result(
+        "host_cli",
+        "error",
+        43.7,
+        {"error": "Security boundary: not allowed", "status": "error"},
+        test_console,
+    )
+    render_tool_call_result("terminal", "error", 10.0, None, test_console)
+    out_rendered = test_console.file.getvalue()
+    check("host_cli" in out_rendered, "tool name must be rendered in output")
+    check("Security boundary" in out_rendered, "dict error message must be formatted cleanly")
 
     embedder = LocalHashEmbedder(dimensions=32)
     vector = embedder.embed("spreading activation over the graph")
