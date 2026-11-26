@@ -47,6 +47,14 @@ def _paths(workdir: str) -> dict[str, str]:
     }
 
 
+def _console_text(console: Any) -> str:
+    """Return the text captured by a Rich test console."""
+    buffer = getattr(console, "file", None)
+    if buffer is None or not hasattr(buffer, "getvalue"):
+        return ""
+    return str(buffer.getvalue())
+
+
 def test_cli_chat_single_turn(workdir: str) -> None:
     """A single simulated turn must stream a reply and print the telemetry."""
     paths = _paths(workdir)
@@ -235,7 +243,7 @@ def test_display_helpers() -> None:
         test_console,
     )
     render_tool_call_result("terminal", "error", 10.0, None, test_console)
-    out_rendered = test_console.file.getvalue()
+    out_rendered = _console_text(test_console)
     check("host_cli" in out_rendered, "tool name must be rendered in output")
     check("Security boundary" in out_rendered, "dict error message must be formatted cleanly")
 
