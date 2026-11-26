@@ -10,3 +10,9 @@ models/
 bin/
 *.gguf
 llama-server
+benchmark_*.json
+tests/stress/*.json
+synap_goal_output/
+historia_computacion/
+hola_mundo.*
+
