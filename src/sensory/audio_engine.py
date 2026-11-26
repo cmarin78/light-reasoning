@@ -1,0 +1,154 @@
+"""Audio sensory engine for Synap (Hearing STT via Faster-Whisper, Voice TTS via Kokoro-ONNX).
+
+Operates strictly on the CPU pool using AVX-512, preserving 100% of GPU VRAM for the 14B Master LLM.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Final
+
+logger = logging.getLogger("synap.sensory.audio")
+
+DEFAULT_KOKORO_MODEL: Final[str] = "./data/models/audio/kokoro-v1.0.onnx"
+DEFAULT_KOKORO_VOICES: Final[str] = "./data/models/audio/voices-v1.0.bin"
+DEFAULT_WHISPER_MODEL: Final[str] = "tiny"
+DEFAULT_SPANISH_VOICE: Final[str] = "em_alex"
+
+
+class AudioEngine:
+    """Manages local acoustic perception (STT) and vocal articulation (TTS)."""
+
+    def __init__(
+        self,
+        kokoro_model_path: str = DEFAULT_KOKORO_MODEL,
+        kokoro_voices_path: str = DEFAULT_KOKORO_VOICES,
+        whisper_model_size: str = DEFAULT_WHISPER_MODEL,
+    ) -> None:
+        self.kokoro_model_path = Path(kokoro_model_path).resolve()
+        self.kokoro_voices_path = Path(kokoro_voices_path).resolve()
+        self.whisper_model_size = whisper_model_size
+
+        self._kokoro: Any | None = None
+        self._whisper: Any | None = None
+
+    def _ensure_kokoro(self) -> Any:
+        if self._kokoro is None:
+            if not self.kokoro_model_path.exists() or not self.kokoro_voices_path.exists():
+                raise FileNotFoundError(
+                    f"Kokoro model or voices missing: {self.kokoro_model_path}, {self.kokoro_voices_path}"
+                )
+            try:
+                from kokoro_onnx import Kokoro  # type: ignore[import-untyped]
+                logger.info("loading Kokoro TTS engine from %s", self.kokoro_model_path)
+                self._kokoro = Kokoro(
+                    model_path=str(self.kokoro_model_path),
+                    voices_path=str(self.kokoro_voices_path),
+                )
+            except Exception as exc:
+                logger.error("failed to initialize Kokoro ONNX: %s", exc)
+                raise
+        return self._kokoro
+
+    def _ensure_whisper(self) -> Any:
+        if self._whisper is None:
+            try:
+                from faster_whisper import WhisperModel  # type: ignore[import-untyped]
+                logger.info("loading Faster-Whisper (%s) on CPU", self.whisper_model_size)
+                self._whisper = WhisperModel(
+                    self.whisper_model_size,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=4,
+                )
+            except Exception as exc:
+                logger.error("failed to initialize Faster-Whisper: %s", exc)
+                raise
+        return self._whisper
+
+    def transcribe(
+        self,
+        audio_data: str | bytes | io.BytesIO,
+        language: str = "es",
+    ) -> dict[str, Any]:
+        """Transcribe an audio clip into text using Faster-Whisper on CPU."""
+        whisper = self._ensure_whisper()
+
+        temp_path: str | None = None
+        if isinstance(audio_data, str):
+            input_source = audio_data
+        elif isinstance(audio_data, (bytes, io.BytesIO)):
+            raw_bytes = audio_data.getvalue() if isinstance(audio_data, io.BytesIO) else audio_data
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                tf.write(raw_bytes)
+                temp_path = tf.name
+            input_source = temp_path
+        else:
+            raise ValueError(f"Unsupported audio source type: {type(audio_data)}")
+
+        try:
+            segments, info = whisper.transcribe(input_source, language=language)
+            text_chunks = [s.text.strip() for s in segments if s.text.strip()]
+            full_text = " ".join(text_chunks)
+            return {
+                "text": full_text,
+                "language": info.language,
+                "language_probability": float(getattr(info, "language_probability", 1.0)),
+                "duration": float(getattr(info, "duration", 0.0)),
+            }
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str = DEFAULT_SPANISH_VOICE,
+        speed: float = 1.0,
+        lang: str = "es",
+    ) -> bytes:
+        """Synthesize natural voice audio from text into WAV bytes."""
+        clean_text = text.strip()
+        if not clean_text:
+            raise ValueError("Text to synthesize cannot be empty")
+
+        kokoro = self._ensure_kokoro()
+        import soundfile as sf  # type: ignore[import-untyped]
+
+        # Verify voice availability or fallback to first available
+        available = kokoro.get_voices()
+        selected_voice = voice if voice in available else (available[0] if available else voice)
+
+        samples, sample_rate = kokoro.create(
+            clean_text,
+            voice=selected_voice,
+            speed=speed,
+            lang=lang,
+        )
+
+        buffer = io.BytesIO()
+        sf.write(buffer, samples, sample_rate, format="WAV")
+        return buffer.getvalue()
+
+    def list_voices(self) -> list[str]:
+        """Return the list of installed Kokoro voice profiles."""
+        kokoro = self._ensure_kokoro()
+        return list(kokoro.get_voices())
+
+
+_GLOBAL_AUDIO_ENGINE: AudioEngine | None = None
+
+
+def get_audio_engine() -> AudioEngine:
+    """Return the singleton instance of AudioEngine."""
+    global _GLOBAL_AUDIO_ENGINE
+    if _GLOBAL_AUDIO_ENGINE is None:
+        _GLOBAL_AUDIO_ENGINE = AudioEngine()
+    return _GLOBAL_AUDIO_ENGINE

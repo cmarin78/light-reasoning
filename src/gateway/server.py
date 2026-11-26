@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncGenerator, Final, Mapping, Sequence
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -1845,6 +1845,76 @@ def create_app(
             "elapsed_ms": report.elapsed_ms,
             "error": report.error,
         }
+
+    @app.post("/api/audio/transcribe")
+    async def transcribe_audio_endpoint(request: Request) -> dict[str, Any]:
+        """Transcribe uploaded audio (WAV/WebM/MP3/OGG) via Faster-Whisper on CPU."""
+        from sensory.audio_engine import get_audio_engine
+
+        content_type = request.headers.get("content-type", "")
+        language = request.query_params.get("language", "es")
+        raw_bytes = b""
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            file_item = form.get("file")
+            if not isinstance(file_item, (FastAPIUploadFile, StarletteUploadFile)):
+                raise HTTPException(status_code=400, detail="Missing 'file' field in multipart form")
+            raw_bytes = await file_item.read()
+        else:
+            raw_bytes = await request.body()
+
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Audio payload is empty")
+
+        engine = get_audio_engine()
+        try:
+            result = engine.transcribe(raw_bytes, language=language)
+            return {
+                "status": "ok",
+                "text": result.get("text", ""),
+                "language": result.get("language", language),
+                "duration": result.get("duration", 0.0),
+                "language_probability": result.get("language_probability", 1.0),
+            }
+        except Exception as exc:
+            logger.error("audio transcription failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/audio/synthesize")
+    async def synthesize_audio_endpoint(request: Request) -> Response:
+        """Synthesize text into natural WAV audio via Kokoro-ONNX on CPU."""
+        from sensory.audio_engine import get_audio_engine
+
+        try:
+            payload = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
+
+        text = str(payload.get("text", "")).strip()
+        voice = str(payload.get("voice", "af_heart")).strip()
+        speed = float(payload.get("speed", 1.0))
+        lang = str(payload.get("lang", "es")).strip()
+
+        if not text:
+            raise HTTPException(status_code=400, detail="text is required")
+
+        engine = get_audio_engine()
+        try:
+            wav_bytes = engine.synthesize(text, voice=voice, speed=speed, lang=lang)
+            return Response(content=wav_bytes, media_type="audio/wav")
+        except Exception as exc:
+            logger.error("audio synthesis failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/audio/voices")
+    async def list_audio_voices() -> dict[str, Any]:
+        """List installed voice profiles for speech synthesis."""
+        from sensory.audio_engine import get_audio_engine
+
+        engine = get_audio_engine()
+        voices = engine.list_voices()
+        return {"status": "ok", "voices": voices, "count": len(voices)}
 
     @app.get("/api/dream/status")
     async def dream_status() -> dict[str, Any]:

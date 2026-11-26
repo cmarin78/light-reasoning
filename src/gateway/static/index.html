@@ -567,13 +567,20 @@
   }
   .composer select:focus { border-color: var(--accent); color: var(--fg); }
 
-  .attach-btn {
+  .attach-btn, .mic-btn, .tts-toggle-btn {
     width: 34px; height: 34px; border-radius: 9px; flex: none;
     background: transparent; color: var(--fg-muted); border: 1px solid transparent;
     display: grid; place-items: center; cursor: pointer; align-self: flex-end; margin-bottom: 0;
     transition: all 0.15s ease;
   }
-  .attach-btn:hover { background: var(--surface-2); color: var(--accent); border-color: var(--border); }
+  .attach-btn:hover, .mic-btn:hover, .tts-toggle-btn:hover { background: var(--surface-2); color: var(--accent); border-color: var(--border); }
+  .mic-btn.recording { background: var(--danger-soft); color: var(--danger); border-color: var(--danger); animation: pulse-rec 1s infinite alternate; }
+  .tts-toggle-btn.active { color: var(--ok); background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.3); }
+
+  @keyframes pulse-rec {
+    0% { transform: scale(1); opacity: 1; }
+    100% { transform: scale(1.08); opacity: 0.8; }
+  }
   .composer.drag-over { border-color: var(--accent) !important; background: rgba(34, 211, 238, 0.05) !important; }
 
   .attachments-preview {
@@ -1215,8 +1222,23 @@
               <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
             </svg>
           </button>
+          <button class="mic-btn" id="mic-btn" type="button" title="Speak to Synap (Faster-Whisper STT)" aria-label="Microphone">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="23"/>
+              <line x1="8" y1="23" x2="16" y2="23"/>
+            </svg>
+          </button>
           <input type="file" id="file-input" style="display:none" accept="image/*,.txt,.md,.py,.json,.csv,.log,.yaml,.yml,.toml,.sh,.html,.js,.css,.sql" multiple>
-          <textarea id="prompt" rows="1" placeholder="Message Synap or drop images/files here…" autocomplete="off"></textarea>
+          <textarea id="prompt" rows="1" placeholder="Message Synap, speak, or drop images/files here…" autocomplete="off"></textarea>
+          <button class="tts-toggle-btn" id="tts-toggle-btn" type="button" title="Toggle Kokoro-82M Voice Output" aria-label="Toggle voice output">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+            </svg>
+          </button>
           <select id="length-preset" title="Generation length">
             <option value="128">128 tokens</option>
             <option value="2048">2048 tokens</option>
@@ -1256,6 +1278,7 @@
     frame: null,
     pendingAttachments: [],
     searchQuery: "",
+    ttsEnabled: false,
   };
 
   const el = {
@@ -1288,6 +1311,8 @@
     universesToggle: document.getElementById("universes-toggle"),
     universesBody: document.getElementById("universes-body"),
     attachBtn: document.getElementById("attach-btn"),
+    micBtn: document.getElementById("mic-btn"),
+    ttsToggleBtn: document.getElementById("tts-toggle-btn"),
     fileInput: document.getElementById("file-input"),
     attachmentsPreview: document.getElementById("attachments-preview"),
     composer: document.querySelector(".composer"),
@@ -2255,6 +2280,17 @@
         retryAssistantResponse(currentIdx >= 0 ? currentIdx : msgIdx);
       });
       actions.appendChild(retryBtn);
+
+      const speakBtn = document.createElement("button");
+      speakBtn.className = "msg-action-btn speak-btn";
+      speakBtn.type = "button";
+      speakBtn.title = "Escuchar con voz Kokoro";
+      speakBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg> <span>Escuchar</span>';
+      speakBtn.addEventListener("click", function () {
+        const raw = content.dataset.raw || message.content || "";
+        speakText(raw);
+      });
+      actions.appendChild(speakBtn);
     }
     bubble.appendChild(actions);
 
@@ -2478,6 +2514,9 @@
       thread.updated_at = Date.now();
       saveThreads();
       syncThreadToServer(thread);
+      if (state.ttsEnabled && assistant.content) {
+        speakText(assistant.content);
+      }
       renderThreads();
     }
   }
@@ -2923,6 +2962,9 @@
       thread.updated_at = Date.now();
       saveThreads();
       syncThreadToServer(thread);
+      if (state.ttsEnabled && assistant.content) {
+        speakText(assistant.content);
+      }
       if (assistant.telemetry) {
         const bar = bubble.querySelector(".telemetry");
         if (!bar) renderTelemetry(bubble, assistant.telemetry);
@@ -3658,6 +3700,116 @@
       send(chip.textContent);
     });
   });
+
+  /* ---------------------------------------------------------------- sensory audio (STT / TTS) */
+  let audioPlayer = null;
+  let mediaRecorder = null;
+  let audioChunks = [];
+  let isRecording = false;
+
+  async function speakText(text, voice = "af_heart") {
+    if (!text || !text.trim()) return;
+    const cleanText = text
+      .replace(/```[\s\S]*?```/g, "")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[#*_~>│─╭╰]/g, "")
+      .trim();
+    if (!cleanText) return;
+
+    try {
+      if (audioPlayer) {
+        audioPlayer.pause();
+        audioPlayer = null;
+      }
+      const resp = await fetch("/api/audio/synthesize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: cleanText.slice(0, 600), voice: voice, lang: "es" })
+      });
+      if (!resp.ok) return;
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      audioPlayer = new Audio(url);
+      audioPlayer.play();
+    } catch (err) {
+      console.warn("Speech synthesis error:", err);
+    }
+  }
+
+  async function toggleRecording() {
+    if (isRecording) {
+      if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        mediaRecorder.stop();
+      }
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioChunks = [];
+      mediaRecorder = new MediaRecorder(stream);
+      mediaRecorder.ondataavailable = function (e) {
+        if (e.data.size > 0) audioChunks.push(e.data);
+      };
+      mediaRecorder.onstop = async function () {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        isRecording = false;
+        if (el.micBtn) {
+          el.micBtn.classList.remove("recording");
+          el.micBtn.title = "Speak to Synap (Faster-Whisper STT)";
+        }
+        if (!audioChunks.length) return;
+
+        const audioBlob = new Blob(audioChunks, { type: "audio/webm" });
+        el.connStatus.innerHTML = '<i class="dot"></i>TRANSCRIBING';
+        el.connStatus.className = "pill";
+
+        try {
+          const resp = await fetch("/api/audio/transcribe", {
+            method: "POST",
+            headers: { "Content-Type": "audio/webm" },
+            body: audioBlob
+          });
+          const data = await resp.json();
+          if (data && data.text) {
+            el.prompt.value = (el.prompt.value ? el.prompt.value + " " : "") + data.text;
+            autoGrow();
+            el.prompt.focus();
+          }
+        } catch (err) {
+          console.error("Transcription error:", err);
+        } finally {
+          setStreaming(false);
+        }
+      };
+
+      mediaRecorder.start();
+      isRecording = true;
+      if (el.micBtn) {
+        el.micBtn.classList.add("recording");
+        el.micBtn.title = "Listening... Click to stop";
+      }
+      el.connStatus.innerHTML = '<i class="dot"></i>LISTENING';
+      el.connStatus.className = "pill";
+    } catch (err) {
+      alert("Microphone access denied or not available: " + (err && err.message ? err.message : err));
+    }
+  }
+
+  if (el.micBtn) {
+    el.micBtn.addEventListener("click", toggleRecording);
+  }
+
+  if (el.ttsToggleBtn) {
+    el.ttsToggleBtn.addEventListener("click", function () {
+      state.ttsEnabled = !state.ttsEnabled;
+      el.ttsToggleBtn.classList.toggle("active", state.ttsEnabled);
+      el.ttsToggleBtn.title = state.ttsEnabled
+        ? "Voice Output Active (Kokoro-82M) — Click to Mute"
+        : "Voice Output Muted — Click to Enable (Kokoro-82M)";
+    });
+  }
 
   /* ---------------------------------------------------------------- boot */
   loadThreads();
