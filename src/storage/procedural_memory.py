@@ -17,23 +17,46 @@ learn from execution outcomes (successes and errors).
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import re
 import unicodedata
-from typing import Any, Final, Sequence
+from typing import Any, Final, Mapping, Protocol, Sequence
 
 from storage.kuzu_graph import (
     STATE_FAILED_DEAD_END,
     STATE_VALIDATED,
     KuzuGraphEngine,
 )
+from storage.vector_index import VectorIndex
 
 logger = logging.getLogger("synap.procedural")
 
-__all__ = ["ProceduralMemoryEngine", "BASELINE_PATTERNS", "BASELINE_RECIPES"]
+__all__ = [
+    "ProceduralMemoryEngine",
+    "BASELINE_PATTERNS",
+    "BASELINE_RECIPES",
+    "HEURISTIC_MIN_CONFIDENCE",
+]
 
 #: Token splitting pattern for intent signature matching.
 _TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
+
+#: A heuristic below this confidence is never injected into a turn.
+HEURISTIC_MIN_CONFIDENCE: Final[float] = 0.35
+
+#: Dimensions of the heuristic embedding index.
+HEURISTIC_INDEX_DIMENSIONS: Final[int] = 384
+
+
+class HeuristicEmbedder(Protocol):
+    """The embedder used to index the consolidated heuristics."""
+
+    def embed(self, text: str) -> Any:
+        """Return the embedding of ``text`` as a 1-D float32 array."""
+        ...
+
 
 
 def _tokenize(text: str) -> set[str]:
@@ -249,8 +272,27 @@ BASELINE_RECIPES: Final[list[dict[str, Any]]] = [
 class ProceduralMemoryEngine:
     """Manages procedural recipes, task patterns, and outcome reinforcement."""
 
-    def __init__(self, graph: KuzuGraphEngine) -> None:
+    def __init__(
+        self,
+        graph: KuzuGraphEngine,
+        embedder: HeuristicEmbedder | None = None,
+        index_path: str | None = None,
+        dimensions: int = HEURISTIC_INDEX_DIMENSIONS,
+        min_confidence: float = HEURISTIC_MIN_CONFIDENCE,
+    ) -> None:
         self.graph = graph
+        self.embedder = embedder
+        self.min_confidence = float(min_confidence)
+        # The consolidated heuristics live in their own HNSW index: the
+        # concept index answers "what do I know", this one answers "what
+        # worked the last time this happened".
+        self.heuristic_index = VectorIndex(dimensions=dimensions, capacity=20_000)
+        self._index_path = index_path
+        if index_path and os.path.isfile(index_path):
+            try:
+                self.heuristic_index.load(index_path)
+            except Exception as exc:  # noqa: BLE001 - a lost index is rebuilt
+                logger.warning("the heuristic index could not be loaded: %s", exc)
         self.ensure_baseline_recipes()
 
     def ensure_baseline_recipes(self) -> None:
@@ -356,3 +398,104 @@ class ProceduralMemoryEngine:
                 self.graph.link_operates_on(recipe_id=recipe_id, concept_id=cid)
             except Exception as exc:
                 logger.debug("failed to link recipe %s to concept %s: %s", recipe_id, cid, exc)
+
+    # ------------------------------------------------------------------
+    # Consolidated heuristics (post-mortem)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def heuristic_id(heuristic: Mapping[str, Any]) -> str:
+        """Return the deterministic identifier of a consolidated heuristic.
+
+        The identity is the content: the same lesson learned twice is the same
+        heuristic, so the store never accumulates duplicates.
+        """
+        seed = "|".join(
+            str(heuristic.get(field, "")).strip().lower()
+            for field in ("trigger", "lesson", "action")
+        )
+        return f"heur:{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
+
+    @staticmethod
+    def heuristic_text(heuristic: Mapping[str, Any]) -> str:
+        """Return the text that represents a heuristic in the embedding space."""
+        return " ".join(
+            str(heuristic.get(field, "")).strip()
+            for field in ("trigger", "lesson", "avoid", "action")
+        ).strip()
+
+    def store_heuristic(
+        self,
+        heuristic: Mapping[str, Any],
+        universe_id: str = "",
+        source: str = "post-mortem",
+    ) -> str:
+        """Persist a consolidated heuristic and index its embedding.
+
+        The heuristic is written to KùzuDB and its embedding is added to the
+        HNSW index, so a later turn can retrieve it by semantic similarity in
+        sub-millisecond time.
+        """
+        heuristic_id = self.heuristic_id(heuristic)
+        self.graph.upsert_procedural_heuristic(
+            heuristic_id=heuristic_id,
+            trigger=str(heuristic.get("trigger", "")).strip(),
+            lesson=str(heuristic.get("lesson", "")).strip(),
+            avoid=str(heuristic.get("avoid", "")).strip(),
+            action=str(heuristic.get("action", "")).strip(),
+            confidence=float(heuristic.get("confidence", 0.5)),
+            universe_id=universe_id,
+            source=source,
+        )
+        if self.embedder is not None:
+            try:
+                vector = self.embedder.embed(self.heuristic_text(heuristic))
+                self.heuristic_index.add(heuristic_id, vector)
+            except Exception as exc:
+                logger.warning("the heuristic %s could not be indexed: %s", heuristic_id, exc)
+        return heuristic_id
+
+    def retrieve_experiences(
+        self,
+        query: str,
+        top_k: int = 2,
+        min_similarity: float = 0.25,
+    ) -> list[dict[str, Any]]:
+        """Return the consolidated heuristics that match a query.
+
+        The retrieval is semantic: the query is embedded and searched in the
+        HNSW index of the heuristics; only the heuristics that survive the
+        confidence and similarity thresholds are returned.
+        """
+        if self.embedder is None or top_k <= 0:
+            return []
+        if not len(self.heuristic_index):
+            return []
+        try:
+            vector = self.embedder.embed(query)
+        except Exception as exc:
+            logger.warning("the heuristic retrieval could not embed the query: %s", exc)
+            return []
+        matches = self.heuristic_index.search(vector, top_k=max(top_k * 4, 8))
+        experiences: list[dict[str, Any]] = []
+        for key, similarity in matches:
+            if similarity < min_similarity:
+                continue
+            row = self.graph.get_procedural_heuristic(key)
+            if row is None:
+                continue
+            if float(row.get("confidence", 0.0)) < self.min_confidence:
+                continue
+            row["similarity"] = float(similarity)
+            experiences.append(row)
+            if len(experiences) >= top_k:
+                break
+        return experiences
+
+    def save_heuristic_index(self) -> None:
+        """Persist the HNSW index of the consolidated heuristics."""
+        if not self._index_path:
+            return
+        try:
+            self.heuristic_index.save(self._index_path)
+        except Exception as exc:
+            logger.warning("the heuristic index could not be saved: %s", exc)

@@ -56,6 +56,7 @@ NODE_TABLES: Final[tuple[str, ...]] = (
     "Decision",
     "TaskPattern",
     "Recipe",
+    "ProceduralHeuristic",
 )
 REL_TABLES: Final[tuple[str, ...]] = (
     "CONTAINS",
@@ -210,6 +211,21 @@ SCHEMA_DDL: Final[tuple[str, ...]] = (
         weight DOUBLE,
         last_reinforced INT64,
         success_rate DOUBLE
+    )
+    """,
+    """
+    CREATE NODE TABLE IF NOT EXISTS ProceduralHeuristic (
+        id STRING,
+        trigger STRING,
+        lesson STRING,
+        avoid STRING,
+        action STRING,
+        confidence DOUBLE,
+        universe_id STRING,
+        source STRING,
+        created_at INT64,
+        usage_count INT32,
+        PRIMARY KEY (id)
     )
     """,
     """
@@ -774,6 +790,143 @@ class KuzuGraphEngine:
                 "execution_count": int(execution_count),
                 "timestamp": self._now_ms(),
             },
+        )
+
+    # ------------------------------------------------------------------
+    # Procedural heuristics (post-mortem consolidation)
+    # ------------------------------------------------------------------
+    def upsert_procedural_heuristic(
+        self,
+        heuristic_id: str,
+        trigger: str,
+        lesson: str,
+        avoid: str,
+        action: str,
+        confidence: float = 0.5,
+        universe_id: str = "",
+        source: str = "post-mortem",
+    ) -> None:
+        """Create or update a consolidated heuristic.
+
+        The heuristic is the procedural counterpart of the declarative facts:
+        it records *when* a situation appeared, *what* was learned, *what*
+        must be avoided and *what* to do instead.
+        """
+        self._execute(
+            """
+            MERGE (h:ProceduralHeuristic {id: $heuristic_id})
+            ON CREATE SET
+                h.trigger = $trigger,
+                h.lesson = $lesson,
+                h.avoid = $avoid,
+                h.action = $action,
+                h.confidence = $confidence,
+                h.universe_id = $universe_id,
+                h.source = $source,
+                h.created_at = $timestamp,
+                h.usage_count = 0
+            ON MATCH SET
+                h.trigger = $trigger,
+                h.lesson = $lesson,
+                h.avoid = $avoid,
+                h.action = $action,
+                h.confidence = $confidence,
+                h.universe_id = $universe_id,
+                h.source = $source
+            """,
+            {
+                "heuristic_id": heuristic_id,
+                "trigger": trigger,
+                "lesson": lesson,
+                "avoid": avoid,
+                "action": action,
+                "confidence": float(confidence),
+                "universe_id": universe_id,
+                "source": source,
+                "timestamp": self._now_ms(),
+            },
+        )
+
+    def fetch_procedural_heuristics(
+        self,
+        universe_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Return the consolidated heuristics, optionally scoped to a universe."""
+        if universe_id:
+            rows = self._fetch(
+                """
+                MATCH (h:ProceduralHeuristic)
+                WHERE h.universe_id = $universe_id
+                RETURN h.id, h.trigger, h.lesson, h.avoid, h.action,
+                       h.confidence, h.universe_id, h.source, h.created_at,
+                       h.usage_count
+                LIMIT $limit
+                """,
+                {"universe_id": universe_id, "limit": int(limit)},
+            )
+        else:
+            rows = self._fetch(
+                """
+                MATCH (h:ProceduralHeuristic)
+                RETURN h.id, h.trigger, h.lesson, h.avoid, h.action,
+                       h.confidence, h.universe_id, h.source, h.created_at,
+                       h.usage_count
+                LIMIT $limit
+                """,
+                {"limit": int(limit)},
+            )
+        return [
+            {
+                "id": str(row[0]),
+                "trigger": str(row[1]),
+                "lesson": str(row[2]),
+                "avoid": str(row[3]),
+                "action": str(row[4]),
+                "confidence": float(row[5] or 0.0),
+                "universe_id": str(row[6]),
+                "source": str(row[7]),
+                "created_at": int(row[8] or 0),
+                "usage_count": int(row[9] or 0),
+            }
+            for row in rows
+        ]
+
+    def get_procedural_heuristic(self, heuristic_id: str) -> dict[str, Any] | None:
+        """Return a consolidated heuristic by id (``None`` when unknown)."""
+        rows = self._fetch(
+            """
+            MATCH (h:ProceduralHeuristic {id: $heuristic_id})
+            RETURN h.id, h.trigger, h.lesson, h.avoid, h.action,
+                   h.confidence, h.universe_id, h.source, h.created_at,
+                   h.usage_count
+            """,
+            {"heuristic_id": heuristic_id},
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        return {
+            "id": str(row[0]),
+            "trigger": str(row[1]),
+            "lesson": str(row[2]),
+            "avoid": str(row[3]),
+            "action": str(row[4]),
+            "confidence": float(row[5] or 0.0),
+            "universe_id": str(row[6]),
+            "source": str(row[7]),
+            "created_at": int(row[8] or 0),
+            "usage_count": int(row[9] or 0),
+        }
+
+    def mark_procedural_heuristic_used(self, heuristic_id: str) -> None:
+        """Record that a consolidated heuristic was injected into a turn."""
+        self._execute(
+            """
+            MATCH (h:ProceduralHeuristic {id: $heuristic_id})
+            SET h.usage_count = h.usage_count + 1
+            """,
+            {"heuristic_id": heuristic_id},
         )
 
     # ------------------------------------------------------------------

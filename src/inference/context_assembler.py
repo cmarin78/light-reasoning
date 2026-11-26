@@ -33,6 +33,7 @@ __all__ = [
     "ZONE_MARKERS",
     "extract_zone",
     "prefix_digest",
+    "render_experience_directive",
 ]
 
 #: Markers delimiting the zones inside a rendered prompt.
@@ -42,6 +43,27 @@ ZONE_MARKERS: Final[dict[int, str]] = {
     3: "#<<<ZONE3_ROLLING_BUFFER>>>",
     4: "#<<<ZONE4_USER_PROMPT>>>",
 }
+
+
+def render_experience_directive(experience: Mapping[str, Any]) -> str:
+    """Render a consolidated heuristic as a proactive grounding directive.
+
+    The directive states what failed before, what to do instead and how much
+    the engine trusts the lesson, so the model can weigh it before acting.
+    """
+    trigger = str(experience.get("trigger", "")).strip()
+    avoid = str(experience.get("avoid", "")).strip()
+    action = str(experience.get("action", "")).strip()
+    lesson = str(experience.get("lesson", "")).strip()
+    confidence = float(experience.get("confidence", 0.0))
+    failed = avoid or trigger or "la via anterior"
+    recommended = action or lesson or "la leccion aprendida"
+    return (
+        "[EXPERIENCIA PREVIA CONSOLIDADA: En situaciones similares anteriores, "
+        f"la accion «{failed}» fallo; se recomienda «{recommended}». "
+        f"Leccion: {lesson or recommended}. Confianza: {confidence:.2f}.]"
+    )
+
 
 #: Marker placed in front of every known dead end.
 DEAD_END_MARKER: Final[str] = "⚠️ KNOWN DEAD-END"
@@ -207,6 +229,7 @@ class ContextAssembler:
         activated_subgraph: Sequence[Mapping[str, Any]],
         budget_tokens: int,
         procedural_heuristics: Sequence[Mapping[str, Any]] | None = None,
+        procedural_experiences: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[str, int, int]:
         """Render Zone 2; returns ``(text, tokens, omitted_rows)``.
 
@@ -223,17 +246,23 @@ class ContextAssembler:
             if str(row.get("state", "")) == DEAD_END_STATE
         ]
 
-        text = self._render_subgraph_text(rows, dead_ends, procedural_heuristics)
+        text = self._render_subgraph_text(
+            rows, dead_ends, procedural_heuristics, procedural_experiences
+        )
         tokens = self.count_tokens(text)
         omitted = 0
         if budget_tokens > 0 and tokens > budget_tokens and rows:
             overhead = self.count_tokens(
-                self._render_subgraph_text([], dead_ends, procedural_heuristics)
+                self._render_subgraph_text(
+                    [], dead_ends, procedural_heuristics, procedural_experiences
+                )
             )
             per_row = max(1.0, (tokens - overhead) / len(rows))
             keep = max(0, int((budget_tokens - overhead) // per_row))
             kept = rows[:keep]
-            text = self._render_subgraph_text(kept, dead_ends, procedural_heuristics)
+            text = self._render_subgraph_text(
+                kept, dead_ends, procedural_heuristics, procedural_experiences
+            )
             tokens = self.count_tokens(text)
             omitted = len(rows) - len(kept)
         return text, tokens, omitted
@@ -243,8 +272,16 @@ class ContextAssembler:
         rows: Sequence[Mapping[str, Any]],
         dead_ends: Sequence[Mapping[str, Any]],
         procedural_heuristics: Sequence[Mapping[str, Any]] | None = None,
+        procedural_experiences: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
         lines: list[str] = [ZONE_MARKERS[2], ""]
+        if procedural_experiences:
+            lines.append(
+                "### 🧠 CONSOLIDATED EXPERIENCE (PROCEDURAL MEMORY)"
+            )
+            for experience in procedural_experiences:
+                lines.append(render_experience_directive(experience))
+            lines.append("")
         if procedural_heuristics:
             lines.append("### 🛠️ PROCEDURAL RECIPES (LEARNED STRATEGIES & HEURISTICS)")
             active_rec = [
@@ -410,6 +447,7 @@ class ContextAssembler:
         episodic_turns: list[dict[str, Any]],
         user_prompt: str,
         procedural_heuristics: Sequence[Mapping[str, Any]] | None = None,
+        procedural_experiences: Sequence[Mapping[str, Any]] | None = None,
     ) -> str:
         """Render the complete four-zone working context.
 
@@ -429,7 +467,10 @@ class ContextAssembler:
             max(0, input_budget - prefix_tokens - reserve),
         )
         subgraph_text, subgraph_tokens, _omitted = self.render_subgraph(
-            activated_subgraph, subgraph_budget, procedural_heuristics
+            activated_subgraph,
+            subgraph_budget,
+            procedural_heuristics,
+            procedural_experiences,
         )
 
         buffer_budget = min(

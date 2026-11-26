@@ -16,6 +16,11 @@ from reasoning.mcts_planner import (
     branch_universe_id,
     should_branch,
 )
+from reasoning.post_mortem_consolidator import (
+    ConsolidationReport,
+    Heuristic,
+    PostMortemConsolidator,
+)
 from reasoning.goal_orchestrator import (
     GoalExecutionResult,
     GoalOrchestrator,
@@ -51,6 +56,9 @@ __all__ = [
     "ProposedToolCall",
     "branch_universe_id",
     "should_branch",
+    "ConsolidationReport",
+    "Heuristic",
+    "PostMortemConsolidator",
     "GoalOrchestrator",
     "GoalPlan",
     "GoalTask",

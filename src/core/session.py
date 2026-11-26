@@ -421,6 +421,7 @@ class PreparedTurn:
     seed_scores: dict[str, float] = field(default_factory=dict)
     activated: list[dict[str, Any]] = field(default_factory=list)
     procedural_heuristics: list[dict[str, Any]] = field(default_factory=list)
+    procedural_experiences: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[dict[str, Any]] = field(default_factory=list)
     warning_block: str = ""
     zone_counts: dict[str, int] = field(default_factory=dict)
@@ -489,7 +490,11 @@ class ChatSession:
                 pass
         self.wal = EpisodicWAL(wal_path)
         self.multiverse = MultiverseEngine(self.graph, self.vector_index)
-        self.procedural = ProceduralMemoryEngine(self.graph)
+        self.procedural = ProceduralMemoryEngine(
+            self.graph,
+            embedder=self.embedder,
+            index_path=f"{self._vector_index_path}.heuristics",
+        )
         self.eviction = EvictionMonitor(token_limit=DEFAULT_ZONE3_TOKEN_LIMIT)
         self.assembler = ContextAssembler()
         worker_url = (
@@ -1017,12 +1022,17 @@ class ChatSession:
             if str(w.get("concept_id", "")) not in active_ids
         ]
         procedural_heuristics = self.procedural.retrieve_heuristics(user_text)
+        # Proactive grounding: the consolidated experiences of the past
+        # sessions that match this question are injected as directives, so
+        # the model starts from what was learned instead of rediscovering it.
+        procedural_experiences = self.procedural.retrieve_experiences(user_text)
         prompt = self.assembler.assemble_context(
             SYSTEM_MANIFEST,
             activated + warning_rows + extra_context,
             buffer_turns,
             user_text,
             procedural_heuristics=procedural_heuristics,
+            procedural_experiences=procedural_experiences,
         )
         zone_counts = self.assembler.validate_budget(prompt, strict=False)
         context_ms = (time.perf_counter() - context_started) * 1000.0
@@ -1035,6 +1045,7 @@ class ChatSession:
             seed_scores=seed_scores,
             activated=activated + extra_context,
             procedural_heuristics=procedural_heuristics,
+            procedural_experiences=procedural_experiences,
             warnings=list(transfer.warnings),
             warning_block=transfer.warning_block,
             zone_counts=zone_counts,
@@ -1185,6 +1196,7 @@ class ChatSession:
         self._closed = True
         self.pipeline.shutdown(wait=True)
         self._save_vector_index()
+        self.procedural.save_heuristic_index()
         self.wal.close()
         self.graph.close()
 

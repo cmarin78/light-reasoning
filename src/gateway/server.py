@@ -1625,6 +1625,74 @@ def create_app(
         )
         return result
 
+    @app.post("/api/reflect")
+    async def reflect(
+        universe_id: str | None = None,
+        synthesize: bool = True,
+    ) -> dict[str, Any]:
+        """Consolidate the trajectory of a universe into reusable heuristics.
+
+        The consolidation reads the rolling buffer, mines the rectified errors,
+        the success patterns and the corrections of the user, asks the CPU
+        pool for the synthesis of the lessons and stores the result in the
+        procedural memory.
+        """
+        from reasoning.post_mortem_consolidator import PostMortemConsolidator
+
+        session = session_manager.session()
+        target = universe_id or session.universe_id
+        consolidator = PostMortemConsolidator(session=session)
+        try:
+            report = await consolidator.consolidate(
+                universe_id=target, synthesize=synthesize
+            )
+        except Exception as exc:  # noqa: BLE001 - the reflection never breaks the gateway
+            logger.warning("the post-mortem consolidation failed: %s", exc)
+            return {
+                "universe_id": target,
+                "heuristics": [],
+                "count": 0,
+                "stored_ids": [],
+                "events_analysed": 0,
+                "synthesized": False,
+                "error": str(exc),
+                "elapsed_ms": 0.0,
+            }
+        return {
+            "universe_id": target,
+            "heuristics": report.heuristics,
+            "count": report.count,
+            "stored_ids": report.stored_ids,
+            "events_analysed": report.events_analysed,
+            "synthesized": report.synthesized,
+            "error": report.error,
+            "elapsed_ms": round(report.elapsed_ms, 2),
+        }
+
+    @app.get("/api/experiences")
+    async def list_experiences(
+        universe_id: str | None = None,
+        query: str | None = None,
+        top_k: int = 5,
+    ) -> dict[str, Any]:
+        """Return the consolidated heuristics, optionally ranked by similarity.
+
+        Without a ``query`` the stored heuristics are listed; with one, the
+        ones that match it semantically are returned first.
+        """
+        session = session_manager.session()
+        if query:
+            experiences = session.procedural.retrieve_experiences(query, top_k=top_k)
+        else:
+            experiences = session.procedural.graph.fetch_procedural_heuristics(
+                universe_id=universe_id
+            )[:top_k]
+        return {
+            "universe_id": universe_id or session.universe_id,
+            "count": len(experiences),
+            "experiences": experiences,
+        }
+
     @app.post("/api/graph/audit")
     async def audit_graph(
         universe_id: str | None = None,
@@ -1786,6 +1854,30 @@ def create_app(
                         default_workspace_indexer.index_workspace(plan.target_dir)
                     except Exception:
                         pass
+                    # Post-mortem: the goal that just succeeded is a completed
+                    # trajectory, so its lessons are consolidated into the
+                    # procedural memory of the engine.
+                    try:
+                        from reasoning.post_mortem_consolidator import (
+                            PostMortemConsolidator,
+                        )
+
+                        consolidator = PostMortemConsolidator(
+                            session=session_manager.session()
+                        )
+                        report = asyncio.run(
+                            consolidator.consolidate(
+                                universe_id=session_manager.session().universe_id
+                            )
+                        )
+                        logger.info(
+                            "post-mortem consolidated %d experiences of the goal",
+                            report.count,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - the goal is already done
+                        logger.warning(
+                            "the post-mortem consolidation of the goal failed: %s", exc
+                        )
                 complete_data = {
                     "type": "complete",
                     "success": res.success,
