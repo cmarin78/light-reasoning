@@ -30,6 +30,14 @@ from reasoning.goal_orchestrator import (
     GoalVerificationReport,
     WorkerSlotState,
 )
+from reasoning.reflective_investigator import (
+    DoubtAssessment,
+    DoubtDetector,
+    InvestigationPlanner,
+    InvestigationRecommendation,
+    ReflectiveEvaluator,
+    ReflectiveSynthesisScore,
+)
 from reasoning.rules import (
     Fact,
     InferenceResult,
@@ -66,4 +74,10 @@ __all__ = [
     "GoalVerificationReport",
     "GoalExecutionResult",
     "WorkerSlotState",
+    "DoubtAssessment",
+    "DoubtDetector",
+    "InvestigationRecommendation",
+    "InvestigationPlanner",
+    "ReflectiveEvaluator",
+    "ReflectiveSynthesisScore",
 ]
