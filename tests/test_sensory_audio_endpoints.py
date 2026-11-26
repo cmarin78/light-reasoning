@@ -65,5 +65,5 @@ def test_voice_ui_endpoint(tmp_path: Path) -> None:
         resp = client.get("/voice")
         assert resp.status_code == 200
         assert "text/html" in resp.headers["content-type"]
-        assert "Siri Presence" in resp.text
+        assert "Synap Voice" in resp.text
         assert "orb-canvas" in resp.text
