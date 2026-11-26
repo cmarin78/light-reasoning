@@ -26,8 +26,16 @@ synap server start | stop | status
 
 * **chat** — streams the reply token by token, prints the telemetry badge
   (`TTFT: 640ms | Speed: 38 tok/s | Prefix Cache: HIT | Universe: univ-001`)
-  and the cross-universe dead-end panel. Inside the REPL: `/fork <id> [name]`,
-  `/stats`, `/warnings`, `/exit`.
+  and the cross-universe dead-end panel. Inside the REPL, a rich predictive
+  prompt layer (`src/cli/prompt.py`) provides real-time autocomplete and syntax
+  highlighting for the complete slash command suite:
+  - `/goal <objective>`: autonomous multi-task execution with disk audit.
+  - `/think <query>` / `/think:deep <query>`: MCTS parallel universe branching.
+  - `/command <cmd>`: safe host system diagnostics (`nvidia-smi`, `git`, `df`, `free`, `synap`, etc.).
+  - `/fork <id> [name]`: fork active reasoning universe.
+  - `/reflect`: manual procedural memory consolidation.
+  - `/stats`, `/warnings`, `/help`, `/clear`, `/exit`.
+  See [Interactive Slash Commands & System Diagnostics](21_interactive_slash_commands_and_diagnostics.md).
 * **session** — lists the universes with their turn, event and decision counts
   and their lineage; forks a branch with snapshot inheritance.
 * **graph** — reports the concept/edge/universe/dead-end counters (optionally

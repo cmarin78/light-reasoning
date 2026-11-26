@@ -5,14 +5,10 @@
   
   [![Architecture: Cognitive Memory](https://img.shields.io/badge/Architecture-Cognitive%20Graph-blue.svg)](docs/architecture/01_memory_and_graph_topology.md)
   [![Storage: Embedded KùzuDB](https://img.shields.io/badge/Storage-Embedded%20KùzuDB-green.svg)](docs/architecture/01_memory_and_graph_topology.md)
-  [![Phase 1: Implemented](https://img.shields.io/badge/Phase%201-Storage%20Substrate%20Implemented-blue.svg)](docs/architecture/05_phase1_storage_implementation.md)
-  [![Phase 2: Implemented](https://img.shields.io/badge/Phase%202-Async%20Extraction%20Pipeline%20Implemented-blue.svg)](docs/architecture/06_phase2_pipeline_implementation.md)
-  [![Phase 3: Implemented](https://img.shields.io/badge/Phase%203-Context%20Engine%20%26%20Inference%20Implemented-blue.svg)](docs/architecture/07_phase3_context_engine_implementation.md)
-  [![Phase 4: Implemented](https://img.shields.io/badge/Phase%204-Multiverse%20%26%20Cross-Session%20Transfer%20Implemented-blue.svg)](docs/architecture/08_phase4_multiverse_implementation.md)
-  [![CLI: Implemented](https://img.shields.io/badge/CLI-Synap%20Interactive%20Console%20Implemented-green.svg)](docs/architecture/09_synap_cli_implementation.md)
-  [![Gateway: Implemented](https://img.shields.io/badge/Gateway-Embedded%20Chat%20UI%20Implemented-green.svg)](docs/architecture/10_synap_gateway_ui_implementation.md)
-  [![Reranker: Implemented](https://img.shields.io/badge/Reranker-CPU%20Cross-Encoder%20Implemented-green.svg)](docs/architecture/11_cpu_reranker_implementation.md)
-  [![Dual-Memory: Procedural Heuristics](https://img.shields.io/badge/Dual--Memory-Declarative%20%2B%20Procedural-purple.svg)](docs/architecture/12_dual_memory_procedural_architecture.md)
+  [![Critic: Adversarial Gate](https://img.shields.io/badge/Critic-Adversarial%20Gate-red.svg)](docs/architecture/18_adversarial_critic.md)
+  [![Branching: MCTS Search](https://img.shields.io/badge/Branching-MCTS%20Search-blue.svg)](docs/architecture/19_mcts_planner.md)
+  [![Memory: Post-Mortem Consolidation](https://img.shields.io/badge/Memory-Post--Mortem%20Consolidation-purple.svg)](docs/architecture/20_post_mortem_consolidation.md)
+  [![CLI: Slash Commands](https://img.shields.io/badge/CLI-Interactive%20Commands-green.svg)](docs/architecture/21_interactive_slash_commands_and_diagnostics.md)
   [![Hardware: Asymmetric Hybrid](https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-orange.svg)](PROJECT_CHARTER.md)
 </div>
 
@@ -50,55 +46,130 @@ usable without a GPU.
 
 ```mermaid
 flowchart TD
-    subgraph UI_UX ["UX & Streaming Layer"]
-        UserQuery["User Query"]
-        StreamResponse["Streaming Output (TTFT < 800ms)"]
+    subgraph UI_UX ["UX & Client Interfaces"]
+        WebUI["Embedded Web UI (:8000 Tokyo Night SPA)"]
+        CLIChat["Synap Chat REPL (Predictive Autocomplete & Syntax Highlighting)"]
+        OMPClient["Oh My Pi / Hermes TUI Integration"]
     end
 
-    subgraph FastPath ["Phase 1: Synchronous Critical Path (<50ms)"]
-        QueryEmbedding["Query Embed (ONNX / AVX-512)"]
-        HNSW["USearch / HNSW In-Memory Vector Index"]
-        SpreadingAct["Spreading Activation (KùzuDB Subgraph)"]
-        ContextAssembler["Dynamic Context Assembler (60k Budget)"]
+    subgraph SlashSuite ["Interactive Command & Control Suite"]
+        CmdGoal["/goal (Autonomous Goal Execution & Disk Audit)"]
+        CmdThink["/think (MCTS Multi-Hypothesis Deep Reasoning)"]
+        CmdCmd["/command (Safe Host System Diagnostics)"]
+        CmdReflect["/reflect (Post-Mortem Procedural Consolidation)"]
+        CmdFork["/fork & /stats & /warnings"]
     end
 
-    subgraph InferenceGPU ["GPU Inference Engine (RTX 4060 Ti 16GB)"]
-        PrefixCache["Immutable Prefix Cache (~4k tokens)"]
-        KVCache["FP8 / Q4_0 Paged KV Cache"]
-        MainModel["Qwen 2.5 14B Q4_K_M (FlashAttention-2)"]
-        DraftModel["Speculative Draft (Qwen 0.5B / Llama 1B)"]
+    subgraph Gateway ["Synap Cognitive Gateway (:8000)"]
+        Assembler["4-Zone Context Assembler (Z1 Manifest / Z2 Heuristics / Z3 Graph / Z4 Episodic)"]
+        ReActLoop["Autonomous ReAct Loop & Anti-Stall Guard"]
+        ToolRegistry["MCP & Cognitive Tool Registry"]
     end
 
-    subgraph SlowPath ["Phase 2: Asynchronous Background Pipeline (Ryzen 9950X - 32T)"]
-        TurnEviction["Working Buffer Turn Eviction"]
-        TripleExtract["Relational & Causal Extraction Worker"]
-        GraphIngest["KùzuDB Columnar Ingest (WAL mode)"]
-        HebbianDecay["Hebbian Weight Decay & Reinforcement"]
-        MultiverseSync["Cross-Universe Marker & Dead-End Propagation"]
+    subgraph ResilienceEngines ["Cognitive Resilience & Reasoning Engines"]
+        Critic["Adversarial Critic (Pre-Execution Devil's Advocate Veto)"]
+        MCTS["MCTS Planner (Parallel KùzuDB Universe Branching)"]
+        PostMortem["Post-Mortem Consolidator (Error Mining & Heuristic Synthesis)"]
+    end
+
+    subgraph ToolsExecution ["Execution & Diagnostic Tools"]
+        HostCLI["host_cli (Allowlisted Host System Diagnostics)"]
+        WorkspaceTools["workspace_map / workspace_read / workspace_exec"]
+        GitSearch["git_tool / web_search (SearXNG :8088) / docker_sandbox"]
+        SubagentOCR["spawn_subagent / deep_reasoning / ocr"]
+    end
+
+    subgraph InferenceCluster ["Asymmetric Compute Cluster"]
+        subgraph GPUMaster ["GPU Master (:8081 - RTX 4060 Ti 16GB)"]
+            Qwen14B["Qwen 2.5 14B Instruct Q4_K_M\nFlashAttention-2 · Q8_0 KV Cache · 32k Context"]
+        end
+        subgraph CPUPool ["CPU Worker Pool (:8082 - Ryzen 9 9950X 16C/32T)"]
+            Qwen3B["Qwen 2.5 3B Instruct Q8_0\n4 Concurrent Slots · AVX-512 · 0 MB VRAM\nMCTS Branches & Critic Reviews"]
+        end
     end
 
     subgraph Storage ["Embedded In-Process Storage (128GB DDR5 RAM)"]
-        Kuzu["KùzuDB (In-Process Columnar Graph)"]
-        Duck["DuckDB / SQLite WAL (Episodic Logs)"]
+        Kuzu["KùzuDB Columnar Graph (Concepts, Relations, Universes, ProceduralHeuristics)"]
+        Duck["DuckDB Episodic WAL (Full Turn Telemetry & Logs)"]
+        USearch["USearch 384-dim HNSW Vector Index (Fast Similarity Recall)"]
     end
 
-    UserQuery --> QueryEmbedding
-    QueryEmbedding --> HNSW
-    HNSW --> SpreadingAct
-    SpreadingAct --> ContextAssembler
-    ContextAssembler --> PrefixCache
-    PrefixCache --> MainModel
-    DraftModel -.->|Speculative Steps| MainModel
-    MainModel --> StreamResponse
+    UI_UX --> SlashSuite
+    SlashSuite --> Gateway
+    Gateway --> Assembler
+    Assembler <--> Storage
+    Gateway --> ReActLoop
+    ReActLoop <--> GPUMaster
+    ReActLoop --> Critic
+    Critic <--> CPUPool
+    Critic -->|APPROVE| ToolRegistry
+    Critic -.->|CHALLENGE / VETO| ReActLoop
+    ToolRegistry --> ToolsExecution
+    ReActLoop -.->|Branch Trigger /think| MCTS
+    MCTS <--> CPUPool
+    MCTS <--> Kuzu
+    ReActLoop --> PostMortem
+    PostMortem --> Storage
+```
 
-    StreamResponse -.->|Complete Turn| TurnEviction
-    TurnEviction --> TripleExtract
-    TripleExtract --> GraphIngest
-    GraphIngest --> HebbianDecay
-    HebbianDecay --> MultiverseSync
-    GraphIngest -.-> Kuzu
-    TurnEviction -.-> Duck
-    Kuzu -.-> SpreadingAct
+---
+
+## Cognitive Reasoning Cycle & Execution Workflow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as User / Client
+    participant GW as Cognitive Gateway (:8000)
+    participant CA as 4-Zone Context Assembler
+    participant Storage as KùzuDB + USearch HNSW
+    participant Master as GPU Master (:8081 Qwen 14B)
+    participant Critic as Adversarial Critic (:8082 CPU)
+    participant MCTS as MCTS Planner (:8082 CPU Pool)
+    participant Tools as Tool Execution Engine
+    participant PM as Post-Mortem Consolidator
+
+    User->>GW: Query or Slash Command (/think, /goal, /command, chat)
+
+    alt /command executed directly
+        GW->>Tools: Run allowlisted host diagnostic (e.g. nvidia-smi, git)
+        Tools-->>User: Formatted Rich stdout / error panel
+    else /think (Deep Exploration Triggered)
+        GW->>MCTS: Fork active universe into K=3 branches
+        par Parallel MCTS Exploration (4 slots)
+            MCTS->>Storage: Isolate branch universes in KùzuDB
+            MCTS->>MCTS: Explore diverse strategies on CPU Pool (:8082)
+        end
+        MCTS->>MCTS: Epistemic scoring & prune losing branches
+        MCTS-->>GW: Winning branch answer & state consolidation
+        GW-->>User: Stream verified response
+    else Standard ReAct Reasoning Turn
+        GW->>CA: Assemble Turn Context
+        CA->>Storage: Retrieve top heuristics (Zone 2) & subgraph (Zone 3)
+        Storage-->>CA: Semantic injection & constraints
+        CA-->>Master: 32k Prompt with prefix cache alignment
+        Master->>GW: Proposed Action / Tool Call
+
+        opt Destructive or Mutating Tool Proposed
+            GW->>Critic: Review proposal (risk scoring & devil's advocate)
+            Critic-->>GW: Verdict (APPROVE / CHALLENGE)
+            alt Vetoed by Critic
+                GW->>Master: Rectification feedback: tool rejected, explain risk
+            end
+        end
+
+        opt Approved Tool Execution
+            GW->>Tools: Execute tool (workspace, shell, git, web)
+            Tools-->>GW: Tool observation
+            GW->>Master: Feedback observation into ReAct loop
+            Master-->>User: Final streamed answer
+        end
+    end
+
+    User->>GW: Session end or /reflect command
+    GW->>PM: Mine trajectory (rectified errors & success patterns)
+    PM->>Storage: Store ProceduralHeuristics into KùzuDB + USearch HNSW
+    Storage-->>GW: Heuristics available for next session
 ```
 
 ---
@@ -111,7 +182,7 @@ Standard industry approaches attempt to expand LLM context windows to 1M+ tokens
 3. **Lossy Text Summarization:** Periodic text compression strips precise state assertions, code diffs, and topological decisions.
 
 **Synap replaces brute-force stuffing with structured cognitive dynamics:**
-- **Prefrontal Working Memory:** Fixed 60k-token dynamic window kept strictly aligned with GPU prefix caches for near-instant prefill.
+- **Prefrontal Working Memory:** Fixed 32k-token dynamic window kept strictly aligned with GPU prefix caches for near-instant prefill.
 - **Relational Graph Consolidation:** Turns falling off the active buffer are converted by multi-threaded background workers into relational triples, state invariants, and causal links in an embedded graph database (**KùzuDB**).
 - **Spreading Activation Retrieval:** Subgraphs are dynamically injected based on activation energy, temporal decay, and **penalty-weighted dead ends**, preventing repeated mistakes across sessions.
 - **Multiverse Architecture:** Each session constitutes an isolated Universe branch, sharing a global cross-universe transfer layer for generalized heuristics and warning flags.
@@ -124,11 +195,25 @@ Synap runs on an asymmetric multi-model topology saturating both GPU and CPU:
 
 | Service / Node | Endpoint | Model / Engine | Hardware Execution | Role & Responsibility |
 | :--- | :--- | :--- | :--- | :--- |
-| **Master Reasoning Engine** | `http://127.0.0.1:8081` | `Qwen 2.5 14B Instruct (Q4_K_M)` | NVIDIA RTX 4060 Ti 16GB (FlashAttention-2, `Q8_0` KV cache, 32k context) | Deliberate reasoning, ReAct tool execution, code generation, and conversational synthesis |
-| **Worker Extraction Engine** | `http://127.0.0.1:8082` | `Qwen 2.5 3B Instruct (Q8_0)` | AMD Ryzen 9 9950X (8 threads, AVX-512, 16k context, 0 MB VRAM) | Asynchronous triple extraction, background schema validation, and knowledge distillation |
-| **Cognitive Gateway & UI** | `http://127.0.0.1:8000` | FastAPI + Embedded Tokyo Night SPA | In-process Python 3.12 / AsyncIO | 4-zone deterministic context assembler, session routing, tool stream interception |
+| **Master Reasoning Engine** | `http://127.0.0.1:8081` | `Qwen 2.5 14B Instruct (Q4_K_M)` | NVIDIA RTX 4060 Ti 16GB (FlashAttention-2, `Q8_0` KV cache, 32k context) | Primary reasoning, ReAct tool execution, code generation, and conversational synthesis |
+| **Worker Engine & Reasoning Pool** | `http://127.0.0.1:8082` | `Qwen 2.5 3B Instruct (Q8_0)` | AMD Ryzen 9 9950X (4 concurrent slots, AVX-512, 16k context, 0 MB VRAM) | Adversarial Critic reviews, parallel MCTS branching search, and asynchronous triple extraction |
+| **Cognitive Gateway & UI** | `http://127.0.0.1:8000` | FastAPI + Embedded Tokyo Night SPA | In-process Python 3.12 / AsyncIO | 4-zone deterministic context assembler, session routing, ReAct loop, and live SSE streaming |
 | **Web Intelligence** | `http://127.0.0.1:8088` | SearXNG (Docker sandbox) | Local network container | Private, zero-latency real-time web search and source retrieval |
-| **Dual-Memory Substrate** | Local NVMe (`./data/`) | KùzuDB (v0.8+) + DuckDB (v1.1+) | 128 GB DDR5 memory-mapped | Parallel Declarative (Concepts/WAL) and Procedural (TaskPatterns/Recipes) memory |
+| **Cognitive Storage Substrate** | Local NVMe (`./data/`) | KùzuDB (v0.8+) + DuckDB (v1.1+) + USearch | 128 GB DDR5 memory-mapped | Dual Declarative (Concepts/WAL) and Procedural (TaskPatterns/Heuristics) memory with 384-d HNSW index |
+
+### Interactive Command & Control Suite (CLI & Web UI)
+
+| Command | Purpose | Execution Target |
+| :--- | :--- | :--- |
+| `/goal <objective>` | Autonomous goal planning with deterministic disk evidence audit | GoalOrchestrator + Hybrid Dispatcher |
+| `/think <query>` | Epistemic multi-hypothesis deep reasoning | MCTS parallel universe branching across 4 CPU pool slots |
+| `/think:deep <query>` | Deep branching search (works from both CLI and Web UI) | MCTS parallel universe branching |
+| `/command <cmd>` | Safe host diagnostics (`nvidia-smi`, `git`, `df`, `free`, `uptime`, `pytest`, `synap`) | Direct allowlisted execution via `host_cli` |
+| `/reflect` | Distill session into procedural heuristics (`ProceduralHeuristic`) | PostMortemConsolidator -> KùzuDB + USearch HNSW |
+| `/fork <id> [name]` | Fork reasoning universe into an isolated child branch | MultiverseEngine |
+| `/stats` | Telemetry and active universe metrics | Gateway `/api/universes` |
+| `/warnings` | Inspect safety boundary and semantic constraints | Last prepared turn warnings |
+| `/help`, `/clear`, `/exit` | Interactive console helpers | Built-in REPL handlers |
 
 ### Client Integrations
 * **Embedded Web UI (`http://127.0.0.1:8000`):** Single-page chat interface featuring inline message editing, response retry/regeneration, one-click clipboard copy, and real-time cognitive telemetry pills.
@@ -206,6 +291,7 @@ Explore the complete foundational architecture and development guides:
 - [18. Adversarial Critic](docs/architecture/18_adversarial_critic.md) - Devil's advocate review on the CPU pool before destructive actions: structured verdict, veto, rectification and fail-open degradation.
 - [19. Branching Search Engine (MCTS)](docs/architecture/19_mcts_planner.md) - Forks the universe into parallel branches on the CPU pool, scores the leaves with an epistemic value function, consolidates the winner and prunes the dead branches.
 - [20. Post-Mortem Consolidation](docs/architecture/20_post_mortem_consolidation.md) - Reads the finished trajectory, mines the rectified errors, the success patterns and the corrections of the user, and stores them as procedural heuristics that are injected back into the next turn.
+- [21. Interactive Slash Commands & System Diagnostics](docs/architecture/21_interactive_slash_commands_and_diagnostics.md) - Predictive command console, live syntax lexer, safe allowlisted host diagnostics, and deep reasoning branching dispatch.
 - [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - Phased rollout and KPI metrics.
 - [Staff Code Audit (2026-11-23)](docs/audit/01_staff_code_audit_2026-11-23.md) - Measured architecture, test-health, latency and risk review of the whole engine, with reproducible evidence scripts.
 - [Cognitive Axes Benchmark](docs/benchmark/cognitive_axes_comparison.md) - Comparative 8-axis battery (tool-calling, logic, stability, Bayes, memory, debugging, anti-hallucination, semantics) between two local GGUF engines.
