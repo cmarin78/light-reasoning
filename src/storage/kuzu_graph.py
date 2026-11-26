@@ -929,6 +929,44 @@ class KuzuGraphEngine:
             {"heuristic_id": heuristic_id},
         )
 
+    def delete_procedural_heuristic(self, heuristic_id: str) -> bool:
+        """Delete a consolidated heuristic from KùzuDB by its exact ID."""
+        clean = str(heuristic_id).strip()
+        if not clean:
+            return False
+        existing = self.get_procedural_heuristic(clean)
+        if existing is None:
+            return False
+        self._execute(
+            """
+            MATCH (h:ProceduralHeuristic {id: $heuristic_id})
+            DELETE h
+            """,
+            {"heuristic_id": clean},
+        )
+        return True
+
+    def purge_procedural_heuristics(self, query: str) -> int:
+        """Delete heuristics matching ID, trigger, lesson, or avoid text."""
+        clean = str(query).strip().lower()
+        if not clean:
+            return 0
+        if self.delete_procedural_heuristic(query.strip()):
+            return 1
+        all_heuristics = self.fetch_procedural_heuristics(limit=1000)
+        to_delete = [
+            h["id"]
+            for h in all_heuristics
+            if clean in str(h.get("id", "")).lower()
+            or clean in str(h.get("trigger", "")).lower()
+            or clean in str(h.get("lesson", "")).lower()
+            or clean in str(h.get("avoid", "").lower())
+            or clean in str(h.get("action", "").lower())
+        ]
+        for hid in to_delete:
+            self.delete_procedural_heuristic(hid)
+        return len(to_delete)
+
     # ------------------------------------------------------------------
     # Edge upserts
     # ------------------------------------------------------------------

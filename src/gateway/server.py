@@ -1747,6 +1747,55 @@ def create_app(
             "experiences": experiences,
         }
 
+    @app.post("/api/experiences/purge")
+    async def purge_experiences(
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Purge heuristics matching query or ID from KùzuDB and rebuild the vector index."""
+        query = str((payload or {}).get("query", "")).strip() if payload else ""
+        session = session_manager.session()
+        purged = session.procedural.purge_heuristics(query) if query else 0
+        return {
+            "query": query,
+            "purged_count": purged,
+            "status": "ok",
+        }
+
+    @app.post("/api/universes/{universe_id}/rollback")
+    async def rollback_universe(
+        universe_id: str,
+    ) -> dict[str, Any]:
+        """Roll back the last user-assistant exchange from the active buffer."""
+        session = session_manager.session()
+        removed = session.rollback_last_exchange(universe_id)
+        return {
+            "universe_id": universe_id,
+            "status": "ok",
+            "removed_turns": len(removed),
+        }
+
+    @app.post("/api/universes/{universe_id}/reject")
+    async def reject_turn(
+        universe_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Reject the last turn, mark a FAILED_DEAD_END penalty, and roll back."""
+        reason = str((payload or {}).get("reason", "Respuesta rechazada")).strip() if payload else "Respuesta rechazada"
+        session = session_manager.session()
+        removed = session.rollback_last_exchange(universe_id)
+        concept_id = session.record_dead_end(
+            rationale=reason,
+            universe_id=universe_id,
+            penalty_weight=2.5,
+        )
+        return {
+            "universe_id": universe_id,
+            "status": "ok",
+            "removed_turns": len(removed),
+            "dead_end_id": concept_id,
+            "reason": reason,
+        }
+
     @app.post("/api/graph/audit")
     async def audit_graph(
         universe_id: str | None = None,

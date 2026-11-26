@@ -148,6 +148,24 @@ class EvictionMonitor:
                 evicted.append(oldest)
         return evicted
 
+    def pop_last_exchange(self) -> list[dict[str, Any]]:
+        """Remove the most recent conversational exchange (Assistant/Tool turns and triggering User prompt)."""
+        removed: list[dict[str, Any]] = []
+        with self._lock:
+            while self._buffer and str(self._buffer[-1].get("role", "")).upper() in {
+                "ASSISTANT",
+                "TOOL",
+                "SYSTEM",
+            }:
+                last = self._buffer.pop()
+                self._token_count = max(0, self._token_count - int(last.get("tokens", 0)))
+                removed.append(dict(last))
+            if self._buffer and str(self._buffer[-1].get("role", "")).upper() == "USER":
+                user_turn = self._buffer.pop()
+                self._token_count = max(0, self._token_count - int(user_turn.get("tokens", 0)))
+                removed.append(dict(user_turn))
+        return removed
+
     # ------------------------------------------------------------------
     # Inspection
     # ------------------------------------------------------------------

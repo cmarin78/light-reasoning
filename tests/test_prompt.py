@@ -31,6 +31,9 @@ def test_completer_triggers_on_slash() -> None:
     assert "/think" in cmds
     assert "/think:deep" in cmds
     assert "/command" in cmds
+    assert "/purge" in cmds
+    assert "/abort" in cmds
+    assert "/reject" in cmds
     assert "/fork" in cmds
     assert "/stats" in cmds
     assert "/help" in cmds

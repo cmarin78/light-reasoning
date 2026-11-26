@@ -574,6 +574,42 @@ class ChatSession:
             self.eviction = monitor
         return universe_id
 
+    def rollback_last_exchange(self, universe_id: str | None = None) -> list[dict[str, Any]]:
+        """Pop the last exchange from the rolling buffer of a universe."""
+        target = universe_id or self.universe_id
+        monitor = self.monitor_for(target)
+        removed = monitor.pop_last_exchange()
+        user_removed = sum(1 for t in removed if str(t.get("role", "")).upper() == "USER")
+        if target in self._question_counts:
+            self._question_counts[target] = max(0, self._question_counts[target] - user_removed)
+        if target in self._turn_counts:
+            self._turn_counts[target] = max(0, self._turn_counts[target] - len(removed))
+            if target == self.universe_id:
+                self.turn_count = self._turn_counts[target]
+        return removed
+
+    def record_dead_end(
+        self,
+        rationale: str,
+        universe_id: str | None = None,
+        concept_name: str | None = None,
+        penalty_weight: float = 2.5,
+    ) -> str:
+        """Explicitly record a FAILED_DEAD_END concept in KùzuDB with heavy penalty."""
+        from mcp.tools.record_dead_end import record_dead_end as tool_record_dead_end
+
+        target = universe_id or self.universe_id
+        name = concept_name or f"DeadEnd: {rationale[:35]}"
+        res = tool_record_dead_end(
+            session=self,
+            concept_name=name,
+            rationale=rationale,
+            domain="rejection",
+            penalty_weight=float(penalty_weight),
+            universe_id=target,
+        )
+        return str(res.get("concept_id", name))
+
     # ------------------------------------------------------------------
     # Construction helpers
     # ------------------------------------------------------------------

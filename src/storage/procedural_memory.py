@@ -491,6 +491,29 @@ class ProceduralMemoryEngine:
                 break
         return experiences
 
+    def purge_heuristics(self, query: str) -> int:
+        """Purge heuristics matching query or ID from KùzuDB and rebuild the vector index."""
+        deleted = self.graph.purge_procedural_heuristics(query)
+        if deleted > 0:
+            self.rebuild_heuristic_index()
+        return deleted
+
+    def rebuild_heuristic_index(self) -> None:
+        """Rebuild the vector index from all active heuristics in KùzuDB."""
+        self.heuristic_index = VectorIndex(
+            dimensions=self.heuristic_index.dimensions, capacity=20_000
+        )
+        if self.embedder is not None:
+            for item in self.graph.fetch_procedural_heuristics(limit=10_000):
+                hid = item["id"]
+                text = self.heuristic_text(item)
+                try:
+                    vec = self.embedder.embed(text)
+                    self.heuristic_index.add(hid, vec)
+                except Exception:
+                    pass
+        self.save_heuristic_index()
+
     def save_heuristic_index(self) -> None:
         """Persist the HNSW index of the consolidated heuristics."""
         if not self._index_path:

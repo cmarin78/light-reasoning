@@ -326,3 +326,50 @@ def test_the_heuristic_is_a_structured_payload() -> None:
         trigger="t", lesson="l", avoid="a", action="ac", confidence=0.5
     ).to_dict()
     assert set(payload) == {"trigger", "lesson", "avoid", "action", "confidence"}
+
+
+def test_purge_heuristic_removes_from_graph_and_index(graph: Any) -> None:
+    """Purging a heuristic deletes it from KùzuDB and stops semantic retrieval."""
+    session = FakeSession(graph, [])
+    hid = session.procedural.store_heuristic(
+        {
+            "trigger": "cuando el usuario pregunta por mutex en GPU",
+            "lesson": "usar mutex destruye el throughput",
+            "avoid": "sugerir mutex de OS entre CPU y GPU",
+            "action": "usar triple buffer lock-free con eventos cuda",
+            "confidence": 0.9,
+        }
+    )
+    assert graph.get_procedural_heuristic(hid) is not None
+    # Retrieval matches before purge
+    hits = session.procedural.retrieve_experiences("mutex gpu throughput", top_k=2)
+    assert len(hits) == 1
+
+    # Purge by keyword
+    purged = session.procedural.purge_heuristics("mutex")
+    assert purged == 1
+    assert graph.get_procedural_heuristic(hid) is None
+
+    # Retrieval empty after purge
+    hits_after = session.procedural.retrieve_experiences("mutex gpu throughput", top_k=2)
+    assert len(hits_after) == 0
+
+
+def test_pop_last_exchange_rolls_back_buffer() -> None:
+    """EvictionMonitor pop_last_exchange removes Assistant, Tool, and triggering User turns."""
+    from pipeline.eviction_monitor import EvictionMonitor
+
+    monitor = EvictionMonitor()
+    monitor.add_turn("t1", "USER", "primer pregunta", 100, question_index=1)
+    monitor.add_turn("t2", "ASSISTANT", "primer respuesta", 101)
+    monitor.add_turn("t3", "USER", "segunda pregunta erronea", 102, question_index=2)
+    monitor.add_turn("t4", "TOOL", "obs tool", 103)
+    monitor.add_turn("t5", "ASSISTANT", "segunda respuesta erronea", 104)
+
+    assert len(monitor.get_active_buffer()) == 5
+    popped = monitor.pop_last_exchange()
+    assert len(popped) == 3
+    remaining = monitor.get_active_buffer()
+    assert len(remaining) == 2
+    assert remaining[0]["id"] == "t1"
+    assert remaining[1]["id"] == "t2"

@@ -937,14 +937,6 @@ def _execute_host_command(command_str: str, console: Console) -> None:
         )
 
 
-        ("⚖️  Cluster Balance: ", "bold magenta"),
-        (
-            f"GPU absorbed {snapshot.gpu_tasks_absorbed} tasks | "
-            f"CPU absorbed {snapshot.cpu_tasks_absorbed} tasks | "
-            f"Effective speedup {snapshot.effective_speedup_ratio:.2f}x vs single worker | "
-            f"Prefix cache hit {snapshot.prefix_cache_hit_rate * 100:.1f}%",
-            "cyan",
-        ),
 def _run_gateway_single_turn(
     message: str,
     universe_id: str,
@@ -983,6 +975,62 @@ def _run_gateway_repl(
             # consolidated before the gateway keeps the session.
             _consolidate_via_gateway(current_universe, console, gateway_url)
             return
+        if user_input in {"/abort", "/exit --drop", "/quit --drop"}:
+            console.print(
+                Text(
+                    "\n  ⚠ Sesión abortada sin consolidación post-mortem. Trayectoria descartada.\n",
+                    style="bold yellow",
+                )
+            )
+            return
+        if user_input.startswith("/purge"):
+            parts = user_input.split(maxsplit=1)
+            target_arg = parts[1].strip() if len(parts) > 1 else ""
+            if not target_arg or target_arg == ":last":
+                res = _gateway_json(
+                    f"/api/universes/{current_universe}/rollback",
+                    method="POST",
+                    url=gateway_url,
+                )
+                removed = res.get("removed_turns", 0) if isinstance(res, dict) else 0
+                console.print(
+                    Text(
+                        f"\n  ✓ Purgado el último intercambio ({removed} turnos) del buffer activo de '{current_universe}'.\n",
+                        style="bold green",
+                    )
+                )
+            else:
+                res = _gateway_json(
+                    "/api/experiences/purge",
+                    method="POST",
+                    data={"query": target_arg},
+                    url=gateway_url,
+                )
+                count = res.get("purged_count", 0) if isinstance(res, dict) else 0
+                console.print(
+                    Text(
+                        f"\n  ✓ Purgadas {count} heurística(s) que coincidían con '{target_arg}' de KùzuDB y USearch HNSW.\n",
+                        style="bold green",
+                    )
+                )
+            continue
+        if user_input.startswith("/reject"):
+            parts = user_input.split(maxsplit=1)
+            reason = parts[1].strip() if len(parts) > 1 else "Respuesta rechazada explícitamente por el usuario"
+            res = _gateway_json(
+                f"/api/universes/{current_universe}/reject",
+                method="POST",
+                data={"reason": reason},
+                url=gateway_url,
+            )
+            console.print(
+                Text(
+                    f"\n  ✓ Registrado callejón sin salida (FAILED_DEAD_END) con penalización: '{reason}'.\n"
+                    f"  ✓ Último intercambio purgado del buffer para no repetir el error.\n",
+                    style="bold green",
+                )
+            )
+            continue
         if user_input == "/reflect":
             _consolidate_via_gateway(current_universe, console, gateway_url)
             continue
@@ -1327,6 +1375,47 @@ def _run_repl(session: ChatSession, console: Console) -> None:
             # consolidated into the procedural memory before closing.
             _consolidate_session(session, console)
             return
+        if user_input in {"/abort", "/exit --drop", "/quit --drop"}:
+            console.print(
+                Text(
+                    "\n  ⚠ Sesión abortada sin consolidación post-mortem. Trayectoria descartada.\n",
+                    style="bold yellow",
+                )
+            )
+            return
+        if user_input.startswith("/purge"):
+            parts = user_input.split(maxsplit=1)
+            target_arg = parts[1].strip() if len(parts) > 1 else ""
+            if not target_arg or target_arg == ":last":
+                removed = session.rollback_last_exchange(session.universe_id)
+                console.print(
+                    Text(
+                        f"\n  ✓ Purgado el último intercambio ({len(removed)} turnos) del buffer activo de '{session.universe_id}'.\n",
+                        style="bold green",
+                    )
+                )
+            else:
+                count = session.procedural.purge_heuristics(target_arg)
+                console.print(
+                    Text(
+                        f"\n  ✓ Purgadas {count} heurística(s) que coincidían con '{target_arg}' de KùzuDB y USearch HNSW.\n",
+                        style="bold green",
+                    )
+                )
+            continue
+        if user_input.startswith("/reject"):
+            parts = user_input.split(maxsplit=1)
+            reason = parts[1].strip() if len(parts) > 1 else "Respuesta rechazada explícitamente por el usuario"
+            removed = session.rollback_last_exchange(session.universe_id)
+            session.record_dead_end(reason, session.universe_id)
+            console.print(
+                Text(
+                    f"\n  ✓ Registrado callejón sin salida (FAILED_DEAD_END) con penalización: '{reason}'.\n"
+                    f"  ✓ Último intercambio ({len(removed)} turnos) purgado del buffer para no repetir el error.\n",
+                    style="bold green",
+                )
+            )
+            continue
         if user_input == "/reflect":
             _consolidate_session(session, console)
             continue

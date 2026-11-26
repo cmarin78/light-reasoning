@@ -463,6 +463,24 @@ def test_cli_slash_commands() -> None:
         check(call_kwargs[0][0] == "¿cómo optimizar el grafo?", "must pass query to turn")
         check(call_kwargs[1].get("deep_exploration") is True, "must pass deep_exploration=True")
 
+    # 4. Test /abort exits without calling consolidation
+    with patch("cli.main.read_user_input", side_effect=["/abort"]), \
+         patch("cli.main._consolidate_via_gateway") as mock_consolidate:
+        _run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
+        check(not mock_consolidate.called, "/abort must NOT call consolidation")
+
+    # 5. Test /purge and /reject route to gateway API
+    purge_inputs = [
+        "/purge",
+        "/purge mutex",
+        "/reject sugerir mutex entre cpu y gpu",
+        "/abort",
+    ]
+    with patch("cli.main.read_user_input", side_effect=purge_inputs), \
+         patch("cli.main._gateway_json", return_value={"removed_turns": 2, "purged_count": 1}) as mock_gw_json:
+        _run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
+        check(mock_gw_json.called, "_gateway_json must be called for /purge and /reject")
+
 
 
 def _run_checks(checks: "list[Callable[[], None]]") -> None:
