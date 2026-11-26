@@ -14,6 +14,9 @@ The Synap chat REPL provides a predictive command console with real-time autocom
 | `/think <query>` | Epistemic multi-hypothesis deep reasoning | MCTSPlanner parallel universe branching across 4 CPU pool slots |
 | `/think:deep <query>` | Explicit deep exploration directive | MCTSPlanner branching search (also recognized in raw Web UI messages) |
 | `/command <cmd>` | Safe local host diagnostics and inspection | Direct `host_cli` tool execution with Rich panel formatting |
+| `/purge [heur_id\|query]` | Roll back last exchange from active buffer or purge disproven heuristics from KùzuDB/HNSW | `session.rollback_last_exchange` / `procedural.purge_heuristics` |
+| `/abort` | Abort session immediately WITHOUT post-mortem consolidation (drop trajectory) | REPL exit bypassing `PostMortemConsolidator` |
+| `/reject [reason]` | Reject last turn, record `FAILED_DEAD_END` penalty in KùzuDB, and roll back exchange | `session.record_dead_end` + `session.rollback_last_exchange` |
 | `/reflect` | Post-mortem trajectory consolidation into procedural memory | `PostMortemConsolidator` -> KùzuDB + USearch HNSW vector index |
 | `/fork <id> [name]` | Fork active reasoning universe into an isolated child branch | `ChatSession.fork_universe` -> MultiverseEngine |
 | `/stats` | Telemetry, active universe metrics, and turn statistics | Gateway `/api/universes` or local session telemetry |

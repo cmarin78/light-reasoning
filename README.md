@@ -209,6 +209,9 @@ Synap runs on an asymmetric multi-model topology saturating both GPU and CPU:
 | `/think <query>` | Epistemic multi-hypothesis deep reasoning | MCTS parallel universe branching across 4 CPU pool slots |
 | `/think:deep <query>` | Deep branching search (works from both CLI and Web UI) | MCTS parallel universe branching |
 | `/command <cmd>` | Safe host diagnostics (`nvidia-smi`, `git`, `df`, `free`, `uptime`, `pytest`, `synap`) | Direct allowlisted execution via `host_cli` |
+| `/purge [id\|query]` | Roll back last exchange from active buffer or purge disproven heuristics from KùzuDB/HNSW | Active buffer rollback / `procedural.purge_heuristics` |
+| `/abort` | Abort session immediately WITHOUT post-mortem consolidation (drop flawed trajectory) | Fast REPL exit bypassing `PostMortemConsolidator` |
+| `/reject [reason]` | Reject last turn, record `FAILED_DEAD_END` penalty in KùzuDB, and roll back exchange | `session.record_dead_end` + `session.rollback_last_exchange` |
 | `/reflect` | Distill session into procedural heuristics (`ProceduralHeuristic`) | PostMortemConsolidator -> KùzuDB + USearch HNSW |
 | `/fork <id> [name]` | Fork reasoning universe into an isolated child branch | MultiverseEngine |
 | `/stats` | Telemetry and active universe metrics | Gateway `/api/universes` |
