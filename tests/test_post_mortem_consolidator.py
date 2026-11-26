@@ -270,6 +270,28 @@ def test_an_unrelated_question_does_not_retrieve_the_heuristic(graph: Any) -> No
     assert experiences == []
 
 
+def test_lexical_grounding_gate_rejects_zero_token_overlap(graph: Any) -> None:
+    """Even if min_similarity is very low, zero token overlap rejects the candidate."""
+    session = FakeSession(graph, [])
+    session.procedural.store_heuristic(
+        {
+            "trigger": "cuando ocurre una condicion de carrera en filesystem",
+            "lesson": "crear archivo temporal con mkstemp",
+            "avoid": "escribir directamente a /tmp/test",
+            "action": "usar mkstemp y renombrar atomicamente",
+            "confidence": 0.9,
+        },
+        universe_id="univ-post-mortem",
+    )
+    # Query in disjoint domain (GPU shared memory CUDA)
+    experiences = session.procedural.retrieve_experiences(
+        "sincronizacion de memoria cuda pcie gpu",
+        top_k=2,
+        min_similarity=0.01,
+    )
+    assert experiences == []
+
+
 # --------------------------------------------------------------------------
 # 4. Proactive injection
 # --------------------------------------------------------------------------

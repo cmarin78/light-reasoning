@@ -43,6 +43,24 @@ __all__ = [
 #: Token splitting pattern for intent signature matching.
 _TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
 
+#: Stopwords excluded from lexical grounding gate to avoid false-positive overlaps.
+_STOP_WORDS: Final[frozenset[str]] = frozenset({
+    "a", "al", "ante", "bajo", "cabe", "con", "contra", "de", "del", "desde",
+    "durante", "en", "entre", "hacia", "hasta", "mediante", "para", "por",
+    "segun", "sin", "so", "sobre", "tras", "versus", "via",
+    "el", "la", "los", "las", "un", "una", "unos", "unas", "lo",
+    "y", "e", "ni", "que", "o", "u", "pero", "mas", "sino", "porque",
+    "como", "cuando", "donde", "quien", "cual", "cuyo", "este", "esta",
+    "estos", "estas", "ese", "esa", "esos", "esas", "aquel", "aquella",
+    "su", "sus", "mi", "mis", "tu", "tus", "nuestro", "nuestra",
+    "se", "te", "me", "nos", "le", "les",
+    "es", "son", "fue", "era", "ser", "estar", "hay", "hacer",
+    # English stopwords
+    "the", "a", "an", "in", "on", "at", "to", "for", "of", "with",
+    "by", "from", "and", "or", "but", "is", "are", "was", "were",
+    "be", "been", "that", "this", "it", "as", "if", "not",
+})
+
 #: A heuristic below this confidence is never injected into a turn.
 HEURISTIC_MIN_CONFIDENCE: Final[float] = 0.35
 
@@ -69,6 +87,14 @@ def _tokenize(text: str) -> set[str]:
     decomposed = unicodedata.normalize("NFKD", text)
     stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     return {token.lower() for token in _TOKEN_PATTERN.findall(stripped)}
+
+
+def _domain_tokens(text: str) -> set[str]:
+    """Extract informative non-stopword tokens of length >= 3 for lexical grounding."""
+    return {
+        tok for tok in _tokenize(text)
+        if len(tok) >= 3 and tok not in _STOP_WORDS
+    }
 
 BASELINE_PATTERNS: Final[list[dict[str, Any]]] = [
     {
@@ -458,13 +484,15 @@ class ProceduralMemoryEngine:
         self,
         query: str,
         top_k: int = 2,
-        min_similarity: float = 0.25,
+        min_similarity: float = 0.50,
     ) -> list[dict[str, Any]]:
         """Return the consolidated heuristics that match a query.
 
-        The retrieval is semantic: the query is embedded and searched in the
-        HNSW index of the heuristics; only the heuristics that survive the
-        confidence and similarity thresholds are returned.
+        The retrieval is bi-modal (semantic + lexical gate): the query is
+        embedded and searched in the HNSW index of the heuristics; candidates
+        must survive the confidence and similarity thresholds AND exhibit token
+        overlap with the heuristic's trigger, lesson, or avoid condition to
+        prevent false-positive memory poisoning across disjoint domains.
         """
         if self.embedder is None or top_k <= 0:
             return []
@@ -476,6 +504,7 @@ class ProceduralMemoryEngine:
             logger.warning("the heuristic retrieval could not embed the query: %s", exc)
             return []
         matches = self.heuristic_index.search(vector, top_k=max(top_k * 4, 8))
+        query_tokens = _domain_tokens(query)
         experiences: list[dict[str, Any]] = []
         for key, similarity in matches:
             if similarity < min_similarity:
@@ -484,6 +513,10 @@ class ProceduralMemoryEngine:
             if row is None:
                 continue
             if float(row.get("confidence", 0.0)) < self.min_confidence:
+                continue
+            # Lexical Grounding Gate: reject semantic drift when query and heuristic share zero domain tokens
+            heur_tokens = _domain_tokens(f"{row.get('trigger', '')} {row.get('avoid', '')} {row.get('lesson', '')}")
+            if query_tokens and heur_tokens and not (query_tokens & heur_tokens):
                 continue
             row["similarity"] = float(similarity)
             experiences.append(row)

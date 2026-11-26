@@ -61,7 +61,8 @@ def render_experience_directive(experience: Mapping[str, Any]) -> str:
     return (
         "[EXPERIENCIA PREVIA CONSOLIDADA: En situaciones similares anteriores, "
         f"la accion «{failed}» fallo; se recomienda «{recommended}». "
-        f"Leccion: {lesson or recommended}. Confianza: {confidence:.2f}.]"
+        f"Leccion: {lesson or recommended}. Confianza: {confidence:.2f}. "
+        "(Aplica solo si corresponde al dominio tecnico de la consulta)]"
     )
 
 
