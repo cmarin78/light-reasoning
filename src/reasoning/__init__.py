@@ -8,6 +8,14 @@ from __future__ import annotations
 
 from reasoning.engine import DEFAULT_RULES, DeterministicRuleEngine
 from reasoning.adversarial_critic import AdversarialCritic, CriticVerdict
+from reasoning.mcts_planner import (
+    BranchLeaf,
+    MCTSPlanner,
+    MCTSResult,
+    ProposedToolCall,
+    branch_universe_id,
+    should_branch,
+)
 from reasoning.goal_orchestrator import (
     GoalExecutionResult,
     GoalOrchestrator,
@@ -37,6 +45,12 @@ __all__ = [
     "DeterministicRuleEngine",
     "parse_fact_string",
     "unify_pattern",
+    "BranchLeaf",
+    "MCTSPlanner",
+    "MCTSResult",
+    "ProposedToolCall",
+    "branch_universe_id",
+    "should_branch",
     "GoalOrchestrator",
     "GoalPlan",
     "GoalTask",

@@ -600,12 +600,14 @@ def _stream_gateway_turn(
     universe_id: str,
     console: Console,
     gateway_url: str = DEFAULT_GATEWAY_URL,
+    deep_exploration: bool = False,
 ) -> None:
     """Stream a completion from the Synap Gateway, handling ReAct tool events."""
     payload = {
         "model": "qwen2.5-14b-instruct",
         "messages": [{"role": "user", "content": message}],
         "stream": True,
+        "deep_exploration": deep_exploration,
     }
     req = urllib.request.Request(
         f"{gateway_url.rstrip('/')}/v1/chat/completions",
@@ -903,9 +905,10 @@ def _run_gateway_single_turn(
     universe_id: str,
     console: Console,
     gateway_url: str = DEFAULT_GATEWAY_URL,
+    deep_exploration: bool = False,
 ) -> None:
     """Send one message to the gateway and print the streamed reply with its telemetry."""
-    _stream_gateway_turn(message, universe_id, console, gateway_url)
+    _stream_gateway_turn(message, universe_id, console, gateway_url, deep_exploration)
 
 
 def _run_gateway_repl(
@@ -1009,6 +1012,11 @@ def chat(
     ),
     db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
     wal_path: str = typer.Option(DEFAULT_WAL_PATH, help="DuckDB episodic log path."),
+    mcts: bool = typer.Option(
+        False,
+        "--mcts",
+        help="Explore the turn in parallel branches (MCTS) instead of retrying linearly.",
+    ),
 ) -> None:
     """Start the interactive chat REPL inside a universe."""
     if tui:
@@ -1031,7 +1039,7 @@ def chat(
             )
         )
         if message:
-            _run_gateway_single_turn(message, universe_id, console, gateway_url)
+            _run_gateway_single_turn(message, universe_id, console, gateway_url, mcts)
             return
         _run_gateway_repl(universe_id, console, gateway_url)
         return
@@ -1066,7 +1074,7 @@ def chat(
                 )
             )
         if message:
-            _run_single_turn(session, message, console)
+            _run_single_turn(session, message, console, mcts)
             return
         _run_repl(session, console)
     finally:
@@ -1094,8 +1102,15 @@ def goal(
     )
 
 
-def _run_single_turn(session: ChatSession, message: str, console: Console) -> None:
+def _run_single_turn(
+    session: ChatSession,
+    message: str,
+    console: Console,
+    deep_exploration: bool = False,
+) -> None:
     """Send one message and print the streamed reply with its telemetry."""
+    if deep_exploration:
+        _run_deep_exploration(session, message, console)
     prepared = session.prepare_turn(message)
     if prepared.warnings:
         render_warning_banner(prepared.warnings, console)
@@ -1109,6 +1124,41 @@ def _run_single_turn(session: ChatSession, message: str, console: Console) -> No
     metrics = session.client.last_metrics
     if metrics is not None:
         print_metrics(metrics, prepared.zone_counts, session.universe_id, console)
+
+
+def _run_deep_exploration(
+    session: ChatSession,
+    message: str,
+    console: Console,
+) -> None:
+    """Explore the message in parallel branches and record the winning one."""
+    from mcp import default_registry
+    from reasoning.mcts_planner import MCTSPlanner, tool_requirements
+
+    planner = MCTSPlanner(
+        session=session,
+        tool_schemas=tool_requirements(default_registry.get_tool_schemas()),
+    )
+    console.print(
+        Text("Exploracion profunda: forzando ramas paralelas...", style="dim cyan")
+    )
+    outcome = planner.explore_sync(message, trigger="cli")
+    if outcome.ok and outcome.winner is not None:
+        console.print(
+            Text(
+                f"Rama ganadora: {outcome.winner.universe_id} "
+                f"(puntuacion {outcome.winner.score:.3f}, "
+                f"{len(outcome.pruned_universes)} ramas podadas).",
+                style="green",
+            )
+        )
+    else:
+        console.print(
+            Text(
+                "Ninguna rama produjo una respuesta; se continua por la via lineal.",
+                style="yellow",
+            )
+        )
 
 
 def _run_repl(session: ChatSession, console: Console) -> None:

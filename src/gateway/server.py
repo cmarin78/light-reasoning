@@ -57,16 +57,22 @@ from reasoning.goal_orchestrator import (
 )
 
 from .react import (
+    BRANCH_FAILURE_THRESHOLD,
     MAX_TOOL_ITERATIONS,
     MAX_TOOL_ITERATIONS_CEILING,
     ToolCall,
     ToolCallStreamParser,
+    detect_deep_exploration,
     format_observation,
     resolve_max_tool_iterations,
+    run_deep_exploration,
+    should_branch,
+    strip_deep_directive,
     strip_tool_calls,
     tool_event_result,
     tool_event_start,
 )
+from reasoning.mcts_planner import MCTSPlanner, MCTSResult, tool_requirements
 
 logger = logging.getLogger("synap.gateway")
 
@@ -150,6 +156,13 @@ def _critic_timeout_from_env() -> float:
 #: it with ``SYNAP_CRITIC_TIMEOUT_SEC`` (the CPU worker needs ~7 s to answer).
 _CRITIC: Final[AdversarialCritic] = AdversarialCritic(
     timeout_sec=_critic_timeout_from_env(),
+)
+
+#: Directive injected after the winning branch of a deep exploration.
+DEEP_EXPLORATION_DIRECTIVE: Final[str] = (
+    "[DIRECTIVA DEL SISTEMA: una exploracion paralela ha producido una via "
+    "alternativa viable para el objetivo. Integrala en tu razonamiento y "
+    "continua hasta completar la tarea.]"
 )
 
 #: Directory holding the embedded single page application.
@@ -275,6 +288,13 @@ class ChatCompletionRequest(BaseModel):
         description=(
             "Maximum number of ReAct tool rounds for this request. "
             f"Defaults to {MAX_TOOL_ITERATIONS}; hard ceiling {MAX_TOOL_ITERATIONS_CEILING}."
+        ),
+    )
+    deep_exploration: bool = Field(
+        default=False,
+        description=(
+            "Explore the turn in parallel branches (MCTS) instead of retrying "
+            "linearly. Equivalent to the '/think:deep' directive."
         ),
     )
 
@@ -680,6 +700,44 @@ async def _review_with_critic(call: ToolCall, user_text: str) -> CriticVerdict:
         return CriticVerdict(error=str(exc))
 
 
+def _build_mcts_planner(session: Any) -> MCTSPlanner:
+    """Build the branch planner bound to the CPU worker pool.
+
+    The branches run on the CPU pool (``:8082``), so the exploration costs no
+    additional GPU VRAM.
+    """
+    return MCTSPlanner(
+        session=session,
+        tool_schemas=tool_requirements(default_registry.get_tool_schemas()),
+    )
+
+
+async def _explore_branches(
+    planner: MCTSPlanner,
+    problem: str,
+    context: str,
+    *,
+    trigger: str,
+) -> MCTSResult:
+    """Explore the branches of a problem and return the search result.
+
+    A failed search never breaks the turn: the caller simply keeps the linear
+    path it already had.
+    """
+    try:
+        return await run_deep_exploration(planner, problem, context, trigger=trigger)
+    except Exception as exc:  # noqa: BLE001 - the turn survives a failed search
+        logger.warning("the deep exploration failed: %s", exc)
+        return MCTSResult(
+            parent_universe_id="",
+            leaves=(),
+            winner=None,
+            pruned_universes=(),
+            elapsed_ms=0.0,
+            trigger=trigger,
+        )
+
+
 async def _react_stream(
     session: Any,
     prepared: Any,
@@ -695,6 +753,7 @@ async def _react_stream(
     grounding_directive: str = "",
     external_orchestration: bool = False,
     turn_timeout: float = MAX_REACT_TURN_SECONDS,
+    deep_exploration: bool = False,
 ) -> AsyncGenerator[str, None]:
     """Run the autonomous ReAct loop and yield the SSE frames.
 
@@ -711,6 +770,11 @@ async def _react_stream(
     When ``external_orchestration`` is set, the client owns the tools: the
     gateway never executes them, it forwards the calls as OpenAI
     ``tool_calls`` deltas and lets the orchestrator run them.
+
+    When ``deep_exploration`` is set, the turn forks the universe into
+    parallel branches (MCTS) instead of retrying linearly: either because the
+    user asked for it, or because two consecutive tool failures proved that
+    the linear path is exhausted.
     """
     user_text = str(prepared.user_text)
     # The question enters the rolling buffer once; the loop then appends the
@@ -723,11 +787,33 @@ async def _react_stream(
         # The prompt is rebuilt so the first generation already carries the
         # directive (the question itself is not recorded twice).
         prepared = session.prepare_turn(user_text, universe_id)
+    # Deep exploration: the branches are explored on the CPU pool, so the
+    # planner is built lazily (only when the turn really needs it).
+    planner = _build_mcts_planner(session) if deep_exploration else None
     # Wall-clock budget of the whole turn: the model streaming and every tool
     # call share it, so a slow tool can never hang the worker forever.
     deadline = time.monotonic() + max(MIN_TURN_TIMEOUT_SECONDS, turn_timeout)
     stall_guards = 0
     last_stall_text: str | None = None
+    consecutive_tool_failures = 0
+    deep_exploration_done = False
+    if planner is not None:
+        # The user asked for a deep exploration: the branches run before the
+        # first generation, so the model reads the winning trajectory.
+        outcome = await _explore_branches(
+            planner, user_text, "", trigger="deep"
+        )
+        deep_exploration_done = True
+        if outcome.ok:
+            session.record_turn("ASSISTANT", outcome.answer, universe_id)
+            session.record_turn("USER", DEEP_EXPLORATION_DIRECTIVE, universe_id)
+            yield _content_frame(
+                completion_id,
+                created_time,
+                model_name,
+                "\n\n*[Exploracion profunda: la rama ganadora se ha integrado]*\n\n",
+            )
+            prepared = session.prepare_turn(user_text, universe_id)
     for iteration in range(max_iterations + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -928,6 +1014,8 @@ async def _react_stream(
             "\n".join(recorded_assistant_parts).strip(),
             universe_id,
         )
+        failed_this_round = 0
+        failure_details: list[str] = []
         for call in calls:
             yield _tool_frame(
                 completion_id, created_time, model_name, tool_event_start(call)
@@ -966,6 +1054,11 @@ async def _react_stream(
             session.record_turn(
                 "TOOL", format_observation(call.name, result), universe_id
             )
+            if result.get("status") != "success":
+                failed_this_round += 1
+                failure_details.append(
+                    f"{call.name}: {str(result.get('error') or 'error desconocido')[:200]}"
+                )
             # Procedural Memory feedback loop: reinforce or penalize matched recipes
             if hasattr(session, "procedural"):
                 is_success = result.get("status") == "success"
@@ -978,6 +1071,42 @@ async def _react_stream(
                             reward_delta=0.2 if is_success else 0.0,
                             penalty_delta=0.5 if not is_success else 0.0,
                         )
+
+        if failed_this_round:
+            consecutive_tool_failures += failed_this_round
+        else:
+            consecutive_tool_failures = 0
+
+        # Two consecutive failures prove that the linear path is exhausted: the
+        # turn forks into parallel branches instead of retrying the same step.
+        if (
+            should_branch(consecutive_tool_failures)
+            and not deep_exploration_done
+            and not external_orchestration
+        ):
+            deep_exploration_done = True
+            if planner is None:
+                planner = _build_mcts_planner(session)
+            problem = (
+                f"{user_text}\n\n"
+                f"La herramienta '{calls[0].name if calls else 'desconocida'}' "
+                "ha fallado dos veces seguidas."
+            )
+            outcome = await _explore_branches(
+                planner, problem, "\n".join(failure_details), trigger="failure"
+            )
+            if outcome.ok:
+                session.record_turn("ASSISTANT", outcome.answer, universe_id)
+                session.record_turn("USER", DEEP_EXPLORATION_DIRECTIVE, universe_id)
+                yield _content_frame(
+                    completion_id,
+                    created_time,
+                    model_name,
+                    "\n\n*[La via lineal ha fallado; exploracion paralela en curso...]*\n\n",
+                )
+                prepared = session.prepare_turn(user_text, universe_id)
+                consecutive_tool_failures = 0
+                continue
 
         # Rebuild the prompt so the resumed generation sees the observation.
         prepared = session.prepare_turn(user_text, universe_id)
@@ -1576,6 +1705,9 @@ def create_app(
         orchestrator = GoalOrchestrator(
             master_url=request.master_url or DEFAULT_MASTER_URL,
             worker_url=request.worker_url or DEFAULT_WORKER_URL,
+            # A chapter that fails on every endpoint is explored in parallel
+            # branches instead of being given up.
+            mcts_planner=_build_mcts_planner(session_manager.session()),
         )
 
         try:
@@ -1775,6 +1907,15 @@ def create_app(
 
         last_user_msg = await _enrich_with_ocr_if_needed(last_user_msg)
 
+        # Deep exploration: the '/think:deep' directive (or the explicit flag)
+        # asks the turn to branch instead of retrying linearly. The directive
+        # never reaches the model: it is consumed here.
+        deep_exploration = bool(request.deep_exploration) or detect_deep_exploration(
+            last_user_msg
+        )
+        if deep_exploration:
+            last_user_msg = strip_deep_directive(last_user_msg)
+
         # Sync any preceding history that is not yet in the rolling buffer.
         if len(request.messages) > 1:
             _sync_incoming_history(session, request.messages[:-1], target_universe)
@@ -1869,6 +2010,7 @@ def create_app(
                     grounding_directive,
                     external_orchestration,
                     turn_timeout,
+                    deep_exploration,
                 ):
                     yield frame
 
@@ -1925,6 +2067,7 @@ def create_app(
             grounding_directive,
             external_orchestration,
             turn_timeout,
+            deep_exploration,
         ):
             payload = frame[len("data: ") :].strip()
             try:

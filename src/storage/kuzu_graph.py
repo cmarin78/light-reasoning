@@ -1496,6 +1496,43 @@ class KuzuGraphEngine:
             **metadata,
         }
 
+    def delete_universe(self, universe_id: str) -> bool:
+        """Delete a universe and the nodes it owns.
+
+        The decisions and the episodic events recorded inside the universe are
+        deleted with it, so a pruned branch leaves no orphan rows behind.
+        The concepts activated by the branch survive: they belong to the
+        global ontology, not to the branch.
+
+        Returns ``True`` when the universe existed and was deleted.
+        """
+        if self.fetch_universe_metadata(universe_id) is None:
+            return False
+        self._execute(
+            """
+            MATCH (d:Decision)
+            WHERE d.universe_id = $universe_id
+            DETACH DELETE d
+            """,
+            {"universe_id": universe_id},
+        )
+        self._execute(
+            """
+            MATCH (e:EpisodicEvent)
+            WHERE e.universe_id = $universe_id
+            DETACH DELETE e
+            """,
+            {"universe_id": universe_id},
+        )
+        self._execute(
+            """
+            MATCH (u:Universe {id: $universe_id})
+            DETACH DELETE u
+            """,
+            {"universe_id": universe_id},
+        )
+        return True
+
     # ------------------------------------------------------------------
     # Edge maintenance (Phase 2: Hebbian decay & compaction)
     # ------------------------------------------------------------------

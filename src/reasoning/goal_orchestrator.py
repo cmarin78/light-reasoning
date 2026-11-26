@@ -21,6 +21,7 @@ import unicodedata
 from typing import Any, Callable, Final, Sequence
 
 from .adversarial_critic import AdversarialCritic
+from .mcts_planner import MCTSPlanner
 import urllib.error
 import urllib.request
 
@@ -543,6 +544,7 @@ class GoalOrchestrator:
         cpu_speed: float = DEFAULT_CPU_SPEED,
         planning_timeout_sec: float = DEFAULT_PLANNING_TIMEOUT_SEC,
         critic_timeout_sec: float = DEFAULT_GOAL_CRITIC_TIMEOUT_SEC,
+        mcts_planner: MCTSPlanner | None = None,
     ) -> None:
         self.master_url = master_url.rstrip("/")
         self.worker_url = worker_url.rstrip("/")
@@ -564,6 +566,11 @@ class GoalOrchestrator:
         self.critic = AdversarialCritic(
             worker_url=self.worker_url, timeout_sec=critic_timeout_sec
         )
+        # Branching planner: when a chapter fails on every endpoint, the
+        # orchestrator explores alternative approaches instead of giving the
+        # chapter up. It needs a session (it forks universes), so it is
+        # optional: without it the goal keeps its linear behaviour.
+        self.mcts_planner = mcts_planner
 
     def _review_and_rectify_plan(self, plan: GoalPlan) -> GoalPlan:
         """Review the plan with the adversarial critic and rectify it if needed.
@@ -1036,10 +1043,19 @@ class GoalOrchestrator:
                 continue
 
         if not content:
-            task.status = "failed"
-            task.error = f"Inference failed on all endpoints. Last error: {last_error}"
-            task.latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
-            return False
+            # The linear path is exhausted: every endpoint failed. The planner
+            # explores alternative approaches for this chapter instead of
+            # giving it up.
+            recovered = self._explore_alternative(task, plan)
+            if recovered:
+                content = recovered
+            else:
+                task.status = "failed"
+                task.error = (
+                    f"Inference failed on all endpoints. Last error: {last_error}"
+                )
+                task.latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+                return False
 
         if task.completion_tokens == 0 and content:
             task.completion_tokens = max(1, int(len(content.split()) * 1.33))
@@ -1070,6 +1086,43 @@ class GoalOrchestrator:
             task.status = "failed"
             task.error = f"File write error: {exc}"
             return False
+
+    def _explore_alternative(self, task: GoalTask, plan: GoalPlan) -> str:
+        """Explore alternative approaches for a chapter that failed everywhere.
+
+        The planner forks the universe into parallel branches, evaluates them
+        and returns the answer of the winning branch. An empty string means
+        that no branch produced a usable answer.
+        """
+        if self.mcts_planner is None:
+            return ""
+        problem = (
+            f"Capitulo fallido: {task.title}\n"
+            f"Objetivo del trabajo: {plan.objective}\n"
+            f"Directorio de destino: {plan.target_dir}"
+        )
+        context = task.prompt[:2000]
+        try:
+            outcome = self.mcts_planner.explore_sync(
+                problem, context, trigger="task-failure"
+            )
+        except RuntimeError as exc:
+            # The orchestrator runs the slots on threads, so the synchronous
+            # bridge is available; an event loop here means the caller must
+            # await the planner itself.
+            logger.warning("the branching exploration could not run: %s", exc)
+            return ""
+        if not outcome.ok:
+            logger.info(
+                "no branch produced a usable answer for %s", task.filename
+            )
+            return ""
+        logger.info(
+            "branching exploration recovered %s (score %.3f)",
+            task.filename,
+            outcome.winner.score if outcome.winner is not None else 0.0,
+        )
+        return outcome.answer
 
     def audit_and_refine_directive(
         self,

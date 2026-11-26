@@ -21,6 +21,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Final, Mapping, Sequence
 
+from reasoning.mcts_planner import (
+    BRANCH_FAILURE_THRESHOLD,
+    MCTSPlanner,
+    MCTSResult,
+    should_branch,
+)
+
 __all__ = [
     "DEFAULT_KNOWN_TOOLS",
     "ToolCall",
@@ -30,6 +37,12 @@ __all__ = [
     "resolve_max_tool_iterations",
     "TOOL_CALL_MARKER",
     "TOOL_CALL_END",
+    "DEEP_THINK_DIRECTIVE",
+    "BRANCH_FAILURE_THRESHOLD",
+    "detect_deep_exploration",
+    "strip_deep_directive",
+    "should_branch",
+    "run_deep_exploration",
     "parse_tool_calls",
     "parse_openai_tool_calls",
     "parse_tool_call_block",
@@ -40,11 +53,49 @@ __all__ = [
     "tool_event_result",
 ]
 
+#: Directive that asks the turn to explore in depth instead of retrying linearly.
+DEEP_THINK_DIRECTIVE: Final[str] = "/think:deep"
+
 #: Maximum number of tool iterations in a single ReAct loop.
 MAX_TOOL_ITERATIONS: Final[int] = 10
 
 #: Hard safety ceiling for a client-requested iteration budget.
 MAX_TOOL_ITERATIONS_CEILING: Final[int] = 20
+
+
+def detect_deep_exploration(text: str) -> bool:
+    """Return whether the text asks for a deep (branching) exploration.
+
+    The directive is recognised anywhere in the message, so ``/think:deep`` can
+    be appended to a question without rewriting it.
+    """
+    return DEEP_THINK_DIRECTIVE.lower() in (text or "").lower()
+
+
+def strip_deep_directive(text: str) -> str:
+    """Return the text without the deep-exploration directive."""
+    if not text:
+        return ""
+    cleaned = re.sub(
+        re.escape(DEEP_THINK_DIRECTIVE), "", text, flags=re.IGNORECASE
+    )
+    return cleaned.strip()
+
+
+async def run_deep_exploration(
+    planner: MCTSPlanner,
+    problem: str,
+    context: str = "",
+    *,
+    trigger: str = "deep",
+) -> MCTSResult:
+    """Explore the problem in parallel branches and return the search result.
+
+    The planner forks the current universe, evaluates every leaf and prunes the
+    dead branches; the caller receives the winner and the list of pruned
+    universes.
+    """
+    return await planner.explore(problem, context, trigger=trigger)
 
 
 def resolve_max_tool_iterations(value: int | None) -> int:
