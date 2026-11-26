@@ -19,6 +19,8 @@ import threading
 import time
 import unicodedata
 from typing import Any, Callable, Final, Sequence
+
+from .adversarial_critic import AdversarialCritic
 import urllib.error
 import urllib.request
 
@@ -34,6 +36,11 @@ DEFAULT_GPU_SPEED: Final[float] = 38.0
 
 #: Observed throughput of a single CPU worker slot (3B) in tokens per second.
 DEFAULT_CPU_SPEED: Final[float] = 10.0
+
+#: Budget of the adversarial critic over a goal plan. A goal is a batch job
+#: (not an interactive stream), so the review can afford the latency of the
+#: CPU worker: the verdict arrives before a single chapter is dispatched.
+DEFAULT_GOAL_CRITIC_TIMEOUT_SEC: Final[float] = 15.0
 
 #: Minimum wall-clock budget of a planning call against the GPU master.
 MIN_PLANNING_TIMEOUT_SEC: Final[float] = 45.0
@@ -173,6 +180,10 @@ SHARED_SYSTEM_PROMPT: Final[str] = (
     "técnico exhaustivo de la más alta calidad, con ejemplos y ejercicios "
     "resueltos paso a paso. Entrega directamente el texto en formato Markdown."
 )
+
+
+class GoalCriticRejection(RuntimeError):
+    """Raised when the adversarial critic vetoes a plan and its revision."""
 
 
 class SemanticSanityError(RuntimeError):
@@ -531,6 +542,7 @@ class GoalOrchestrator:
         gpu_speed: float = DEFAULT_GPU_SPEED,
         cpu_speed: float = DEFAULT_CPU_SPEED,
         planning_timeout_sec: float = DEFAULT_PLANNING_TIMEOUT_SEC,
+        critic_timeout_sec: float = DEFAULT_GOAL_CRITIC_TIMEOUT_SEC,
     ) -> None:
         self.master_url = master_url.rstrip("/")
         self.worker_url = worker_url.rstrip("/")
@@ -546,6 +558,60 @@ class GoalOrchestrator:
         self.planning_timeout_sec = max(
             MIN_PLANNING_TIMEOUT_SEC, float(planning_timeout_sec)
         )
+        # Adversarial critic: reviews the plan on the CPU pool before any
+        # chapter is dispatched. The budget is wider than the live-stream one
+        # because a goal is a batch job, not an interactive stream.
+        self.critic = AdversarialCritic(
+            worker_url=self.worker_url, timeout_sec=critic_timeout_sec
+        )
+
+    def _review_and_rectify_plan(self, plan: GoalPlan) -> GoalPlan:
+        """Review the plan with the adversarial critic and rectify it if needed.
+
+        The critic never blocks: on a timeout or an unreachable pool the plan is
+        approved as is. A veto gives the GPU master one chance to produce a
+        safer plan; if the revision is vetoed too, the execution is aborted.
+        """
+        proposal = (
+            f"Plan de escritura autonomouso.\n"
+            f"Tema: {plan.topic}\n"
+            f"Directorio de destino: {plan.target_dir}\n"
+            f"Capitulos: {len(plan.tasks)}\n"
+            f"Primeros capitulos: "
+            + ", ".join(task.title for task in plan.tasks[:5])
+        )
+        context = f"Objetivo del usuario: {plan.objective}"
+        try:
+            verdict = self.critic.review(proposal, context)
+        except Exception as exc:  # noqa: BLE001 - a failed review approves
+            logger.debug("adversarial critic failed on the plan: %s", exc)
+            return plan
+        if not verdict.vetoed:
+            return plan
+
+        logger.info(
+            "adversarial critic vetoed the plan (risk %.2f): %s",
+            verdict.risk_score,
+            verdict.critique[:160],
+        )
+        try:
+            revised = self.decompose(plan.objective, critique=verdict.directive())
+        except Exception as exc:  # noqa: BLE001 - the revision is best effort
+            logger.warning("the plan could not be revised after the veto: %s", exc)
+            raise GoalCriticRejection(
+                "El critico objeto el plan y el master no pudo revisarlo: "
+                f"{verdict.critique[:200]}"
+            ) from exc
+        second = self.critic.review(
+            f"Plan revisado. Tema: {revised.topic}. Directorio: {revised.target_dir}",
+            context,
+        )
+        if second.vetoed:
+            raise GoalCriticRejection(
+                "El critico objeto el plan y su revision: "
+                f"{second.critique[:200]}"
+            )
+        return revised
 
     @staticmethod
     def _plan_header(
@@ -662,23 +728,28 @@ class GoalOrchestrator:
                     "sea la materia pedida. No se ejecuta nada."
                 )
 
-    def decompose(self, objective: str) -> GoalPlan:
+    def decompose(self, objective: str, critique: str = "") -> GoalPlan:
         """Decompose an objective into a structured goal plan.
 
         Uses LLM reasoning decomposition via GPU Master (:8081, Qwen 14B) when available.
         Falls back to deterministic domain-agnostic parsing if the model is offline.
+
+        ``critique`` carries the objection of the adversarial critic: the master
+        rectifies the plan instead of repeating the rejected proposal.
         """
         clean_obj = objective.strip()
 
         # 1. Try dynamic reasoning decomposition via GPU Master
-        reasoning_plan = self._decompose_with_reasoning(clean_obj)
+        reasoning_plan = self._decompose_with_reasoning(clean_obj, critique=critique)
         if reasoning_plan is not None:
             return reasoning_plan
 
         # 2. Deterministic domain-agnostic fallback
         return self._decompose_deterministic(clean_obj)
 
-    def _decompose_with_reasoning(self, objective: str) -> GoalPlan | None:
+    def _decompose_with_reasoning(
+        self, objective: str, critique: str = ""
+    ) -> GoalPlan | None:
         """Use GPU Master (:8081, Qwen 14B) to reason over and decompose any arbitrary objective."""
         payload = {
             "messages": [
@@ -710,7 +781,10 @@ class GoalOrchestrator:
                         "}"
                     ),
                 },
-                {"role": "user", "content": objective},
+                {
+                    "role": "user",
+                    "content": f"{objective}\n\n{critique}" if critique else objective,
+                },
             ],
             "temperature": 0.1,
             "max_tokens": 600,
@@ -1169,6 +1243,9 @@ class GoalOrchestrator:
         # Semantic gate: never burn the cluster on a plan that does not name a
         # verifiable subject.
         self._assert_plan_semantics(plan, plan.objective)
+        # Adversarial critic: the plan is reviewed on the CPU pool before any
+        # chapter is dispatched. On a veto the master rectifies the plan once.
+        plan = self._review_and_rectify_plan(plan)
         start_time = time.perf_counter()
         Path(plan.target_dir).mkdir(parents=True, exist_ok=True)
 

@@ -796,6 +796,14 @@ def _execute_goal_command(
     plan_table.add_column("Filename", style="dim white")
     plan_table.add_column("Min Words", justify="right", style="green")
 
+        ("⚖️  Cluster Balance: ", "bold magenta"),
+        (
+            f"GPU absorbed {snapshot.gpu_tasks_absorbed} tasks | "
+            f"CPU absorbed {snapshot.cpu_tasks_absorbed} tasks | "
+            f"Effective speedup {snapshot.effective_speedup_ratio:.2f}x vs single worker | "
+            f"Prefix cache hit {snapshot.prefix_cache_hit_rate * 100:.1f}%",
+            "cyan",
+        ),
     for i, task in enumerate(plan.tasks, start=1):
         plan_table.add_row(str(i), task.title, task.filename, f"{task.min_words:,}")
 

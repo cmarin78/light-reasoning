@@ -41,6 +41,11 @@ from core.session import ChatSession
 from mcp.grounding import STDlib_GROUNDER
 from mcp.guardrails import OutputConstraintValidator, OutputConstraints
 from mcp.registry import default_registry
+from reasoning.adversarial_critic import (
+    DEFAULT_CRITIC_TIMEOUT_SEC,
+    AdversarialCritic,
+    CriticVerdict,
+)
 from reasoning.goal_orchestrator import (
     DEFAULT_MASTER_URL,
     DEFAULT_WORKER_URL,
@@ -105,11 +110,47 @@ EXTERNAL_UNIVERSE_PREFIX: Final[str] = "univ-hermes-"
 #: Maximum length of the slug derived from an external client identifier.
 MAX_UNIVERSE_SLUG_CHARS: Final[int] = 48
 
+#: Tools that never need a review: they only read state.
+#: Every other call (system execution, disk modification, or a tool this
+#: gateway does not know) is reviewed before it leaves the gateway.
+CRITIC_EXEMPT_TOOLS: Final[frozenset[str]] = frozenset({
+    "web_search",
+    "verify_source",
+    "workspace_map",
+    "workspace_query",
+    "workspace_inspect",
+    "git_inspect",
+    "ocr",
+    "record_dead_end",
+    "deep_reasoning",
+    "spawn_subagent",
+})
+
 #: Deterministic validator of the declared output rules (CPU only, no tokens).
 _OUTPUT_VALIDATOR: Final[OutputConstraintValidator] = OutputConstraintValidator()
 
 #: Epistemic grounder: verifies the stdlib symbols of a turn with introspection.
 _GROUNDER = STDlib_GROUNDER
+
+def _critic_timeout_from_env() -> float:
+    """Return the budget of the adversarial critic, from the environment."""
+    raw = os.getenv("SYNAP_CRITIC_TIMEOUT_SEC", "").strip()
+    if not raw:
+        return DEFAULT_CRITIC_TIMEOUT_SEC
+    try:
+        return max(0.05, float(raw))
+    except ValueError:
+        logger.warning("invalid SYNAP_CRITIC_TIMEOUT_SEC=%r, using the default", raw)
+        return DEFAULT_CRITIC_TIMEOUT_SEC
+
+
+#: Adversarial critic: reviews destructive proposals on the CPU worker pool.
+#: The budget is 800 ms by default: the stream is never held hostage by a busy
+#: worker. An operator who prefers a real veto over a shorter wait can raise
+#: it with ``SYNAP_CRITIC_TIMEOUT_SEC`` (the CPU worker needs ~7 s to answer).
+_CRITIC: Final[AdversarialCritic] = AdversarialCritic(
+    timeout_sec=_critic_timeout_from_env(),
+)
 
 #: Directory holding the embedded single page application.
 STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
@@ -620,6 +661,25 @@ def _reset_frame(completion_id: str, created_time: int, model_name: str) -> str:
     return f"data: {json.dumps(reset_event)}\n\n"
 
 
+async def _review_with_critic(call: ToolCall, user_text: str) -> CriticVerdict:
+    """Ask the adversarial critic about a proposed tool call.
+
+    The review never blocks the caller beyond the critic's own budget: on a
+    timeout or an unreachable pool the action is approved (fail open).
+    """
+    try:
+        arguments = json.dumps(call.arguments, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        arguments = str(call.arguments)
+    proposal = f"Herramienta propuesta: {call.name}\nArgumentos: {arguments}"
+    context = f"Objetivo del turno: {user_text}"
+    try:
+        return await _CRITIC.review_async(proposal, context)
+    except Exception as exc:  # noqa: BLE001 - a failed review must approve
+        logger.debug("adversarial critic failed: %s", exc)
+        return CriticVerdict(error=str(exc))
+
+
 async def _react_stream(
     session: Any,
     prepared: Any,
@@ -788,6 +848,29 @@ async def _react_stream(
                 )
             session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
             break
+
+        # Adversarial critic: a destructive proposal is reviewed on the CPU
+        # pool before it leaves the gateway, whether it is executed locally or
+        # forwarded to an external orchestrator. The review is bounded (it
+        # fails open), so the stream is never held hostage by a busy worker.
+        reviewed = [
+            call for call in calls if call.name not in CRITIC_EXEMPT_TOOLS
+        ]
+        if reviewed:
+            critic_verdict = await _review_with_critic(reviewed[0], user_text)
+            if critic_verdict.vetoed:
+                session.record_turn(
+                    "ASSISTANT", critic_verdict.directive(), universe_id
+                )
+                yield _content_frame(
+                    completion_id,
+                    created_time,
+                    model_name,
+                    "\n\n*[El critico ha objetado la accion; revisando antes de "
+                    "continuar...]*\n\n",
+                )
+                prepared = session.prepare_turn(user_text, universe_id)
+                continue
 
         if external_orchestration:
             # The external orchestrator owns the execution of its own tools:

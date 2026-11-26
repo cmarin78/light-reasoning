@@ -7,6 +7,7 @@ negative knowledge propagation at zero token cost.
 from __future__ import annotations
 
 from reasoning.engine import DEFAULT_RULES, DeterministicRuleEngine
+from reasoning.adversarial_critic import AdversarialCritic, CriticVerdict
 from reasoning.goal_orchestrator import (
     GoalExecutionResult,
     GoalOrchestrator,
@@ -26,6 +27,8 @@ from reasoning.rules import (
 )
 
 __all__ = [
+    "AdversarialCritic",
+    "CriticVerdict",
     "Fact",
     "Rule",
     "RuleType",
