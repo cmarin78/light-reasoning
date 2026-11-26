@@ -203,6 +203,7 @@ Explore the complete foundational architecture and development guides:
 - [15. Repository Audit Tooling](docs/architecture/15_repository_audit_tooling.md) - GitHub ingestion tools (`git_clone`, `git_inspect`), a configurable ReAct iteration budget, and PDF documentation parsing.
 - [16. Hybrid Goal Dispatch & Prefix Cache](docs/architecture/16_hybrid_goal_dispatch_and_prefix_cache.md) - Throughput-weighted dispatcher for the GPU master + CPU pool, shared prompt prefix for KV cache hits, and cluster efficiency telemetry.
 - [17. Goal Planner Grounding & Domain Profiles](docs/architecture/17_goal_planner_grounding_and_domain_profiles.md) - Holistic semantic grounding of the objective, adaptive authoring directives per discipline, and the semantic sanity gate that stops blind generation.
+- [18. Adversarial Critic](docs/architecture/18_adversarial_critic.md) - Devil's advocate review on the CPU pool before destructive actions: structured verdict, veto, rectification and fail-open degradation.
 - [Development Roadmap & Milestones](docs/development/roadmap_and_milestones.md) - Phased rollout and KPI metrics.
 - [Staff Code Audit (2026-11-23)](docs/audit/01_staff_code_audit_2026-11-23.md) - Measured architecture, test-health, latency and risk review of the whole engine, with reproducible evidence scripts.
 - [Cognitive Axes Benchmark](docs/benchmark/cognitive_axes_comparison.md) - Comparative 8-axis battery (tool-calling, logic, stability, Bayes, memory, debugging, anti-hallucination, semantics) between two local GGUF engines.
