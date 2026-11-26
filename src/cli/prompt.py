@@ -161,16 +161,13 @@ def read_user_input(
     """Read a line of user input, using prompt_toolkit if interactive, or fallback to standard input."""
     if session is not None and sys.stdin.isatty():
         try:
-            tokens: list[tuple[str, str]] = []
             if universe_id:
-                console.print()
-                tokens.append(("class:prompt.frame", "╭─ "))
-                tokens.append(("class:prompt.icon", " "))
-                tokens.append(("class:prompt.user", "you "))
-                tokens.append(("class:prompt.dim", f"· {universe_id} ─╮\n"))
-                tokens.append(("class:prompt.arrow", "╰─❯ "))
+                console.print(
+                    f"\n[bold #6272a4]╭─[/] [bold #50fa7b] [/][bold #f8f8f2]you[/] [dim #6272a4]· {universe_id} ─╮[/]"
+                )
+                tokens = [("class:prompt.arrow", "╰─❯ ")]
             else:
-                tokens.append(("class:prompt", prompt_text))
+                tokens = [("class:prompt", prompt_text)]
             return session.prompt(tokens).strip()
         except KeyboardInterrupt:
             raise
