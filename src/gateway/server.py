@@ -214,6 +214,9 @@ STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
 #: Entry document of the single page application.
 INDEX_FILE: Final[Path] = STATIC_DIR / "index.html"
 
+#: Entry document of the immersive Siri-style voice UI.
+VOICE_FILE: Final[Path] = STATIC_DIR / "voice.html"
+
 #: Directory holding the persisted conversation threads.
 DEFAULT_THREADS_DIR: Final[str] = "./data/threads"
 
@@ -1342,6 +1345,13 @@ def create_app(
         if not INDEX_FILE.is_file():
             raise HTTPException(status_code=404, detail="gateway UI is not installed")
         return FileResponse(INDEX_FILE, media_type="text/html")
+
+    @app.get("/voice", include_in_schema=False)
+    async def voice_ui() -> FileResponse:
+        """Serve the immersive Siri-style voice presence UI."""
+        if not VOICE_FILE.is_file():
+            raise HTTPException(status_code=404, detail="voice UI is not installed")
+        return FileResponse(VOICE_FILE, media_type="text/html")
 
     @app.get("/health")
     async def health() -> dict[str, Any]:

@@ -53,3 +53,17 @@ def test_audio_synthesize_and_transcribe_endpoints(tmp_path: Path) -> None:
         assert trans_data["status"] == "ok"
         assert "text" in trans_data
         assert trans_data["duration"] > 0.3
+
+
+def test_voice_ui_endpoint(tmp_path: Path) -> None:
+    app = create_app(
+        db_path=str(tmp_path / "kuzu_test3"),
+        wal_path=str(tmp_path / "wal_test3.duckdb"),
+        offline_simulation=True,
+    )
+    with TestClient(app) as client:
+        resp = client.get("/voice")
+        assert resp.status_code == 200
+        assert "text/html" in resp.headers["content-type"]
+        assert "Siri Presence" in resp.text
+        assert "orb-canvas" in resp.text
