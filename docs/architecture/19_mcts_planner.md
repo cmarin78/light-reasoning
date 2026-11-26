@@ -55,6 +55,11 @@ El presupuesto por rama es doble: el socket (`urllib` con `timeout`) y un
 la hoja queda marcada `timed_out`, conserva su puntuación parcial (25 %) y las
 demás ramas siguen concursando.
 
+El presupuesto por rama es de **120 s** (`DEFAULT_BRANCH_TIMEOUT_SEC`): el pool
+de CPU es compartido y una rama puede tardar 45 s con el pool cargado frente a
+los ~20 s con el pool libre. Un presupuesto corto perdería la exploración
+entera (sin scaffold) por una carga transitoria del pool.
+
 ### 1.3 Función de valor epistémico
 
 | Señal | Peso | Medición |
