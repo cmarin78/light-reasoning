@@ -15,4 +15,5 @@ tests/stress/*.json
 synap_goal_output/
 historia_computacion/
 hola_mundo.*
+HolaMundo.*
 
