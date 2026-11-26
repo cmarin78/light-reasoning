@@ -71,7 +71,7 @@ class SlashCommandCompleter(Completer):
         if text.startswith("/") and " " not in text:
             word = text.strip()
             for cmd, desc in SLASH_COMMANDS.items():
-                if cmd.startswith(word):
+                if cmd.startswith(word) and cmd != word:
                     yield Completion(
                         text=cmd,
                         start_position=-len(word),
@@ -147,6 +147,7 @@ def create_interactive_prompt_session() -> PromptSession[str] | None:
             auto_suggest=AutoSuggestFromHistory(),
             history=InMemoryHistory(),
             complete_while_typing=True,
+            reserve_space_for_menu=0,
         )
     except Exception:  # noqa: BLE001
         return None
