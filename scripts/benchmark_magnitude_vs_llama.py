@@ -30,7 +30,7 @@ from rich.table import Table
 console = Console()
 
 DEFAULT_LLAMA_URL = "http://127.0.0.1:8081"
-DEFAULT_MAGNITUDE_URL = "http://127.0.0.1:8085"
+DEFAULT_MAGNITUDE_URL = "http://127.0.0.1:10100/inference"
 
 WORKLOADS = [
     {
