@@ -53,8 +53,9 @@ __all__ = [
     "tool_event_result",
 ]
 
-#: Directive that asks the turn to explore in depth instead of retrying linearly.
+#: Directives that ask the turn to explore in depth instead of retrying linearly.
 DEEP_THINK_DIRECTIVE: Final[str] = "/think:deep"
+DEEP_THINK_DIRECTIVES: Final[tuple[str, ...]] = ("/think:deep", "/think")
 
 #: Maximum number of tool iterations in a single ReAct loop.
 MAX_TOOL_ITERATIONS: Final[int] = 10
@@ -66,19 +67,20 @@ MAX_TOOL_ITERATIONS_CEILING: Final[int] = 20
 def detect_deep_exploration(text: str) -> bool:
     """Return whether the text asks for a deep (branching) exploration.
 
-    The directive is recognised anywhere in the message, so ``/think:deep`` can
-    be appended to a question without rewriting it.
+    Recognises both ``/think:deep`` and ``/think`` anywhere in the message,
+    so either directive can be appended or prepended to a question.
     """
-    return DEEP_THINK_DIRECTIVE.lower() in (text or "").lower()
+    lower = (text or "").lower()
+    return any(d in lower for d in DEEP_THINK_DIRECTIVES)
 
 
 def strip_deep_directive(text: str) -> str:
-    """Return the text without the deep-exploration directive."""
+    """Return the text without deep-exploration directives."""
     if not text:
         return ""
-    cleaned = re.sub(
-        re.escape(DEEP_THINK_DIRECTIVE), "", text, flags=re.IGNORECASE
-    )
+    cleaned = text
+    for directive in sorted(DEEP_THINK_DIRECTIVES, key=len, reverse=True):
+        cleaned = re.sub(re.escape(directive), "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 
 

@@ -900,6 +900,43 @@ def _execute_goal_command(
     return plan, result
 
 
+def _execute_host_command(command_str: str, console: Console) -> None:
+    """Execute a host command via host_cli and render its output to console."""
+    from mcp.tools.host_cli import host_cli
+
+    render_tool_call_start("host_cli", {"command": command_str}, console)
+    t0 = time.perf_counter()
+    res = host_cli(command_str)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    status = str(res.get("status", "error"))
+    render_tool_call_result("host_cli", status, elapsed_ms, res, console)
+
+    if status.lower() == "success":
+        stdout = res.get("stdout", "")
+        if stdout:
+            console.print(
+                Panel(
+                    stdout.rstrip(),
+                    border_style="dim green",
+                    box=rich.box.ROUNDED,
+                    title=f"[bold green]$ {command_str}[/]",
+                )
+            )
+        else:
+            console.print(Text("  (no output)\n", style="dim"))
+    else:
+        err = res.get("error") or res.get("stderr") or "Command failed"
+        console.print(
+            Panel(
+                str(err).rstrip(),
+                border_style="bold red",
+                box=rich.box.ROUNDED,
+                title=f"[bold red]$ {command_str} (error)[/]",
+            )
+        )
+
+
 def _run_gateway_single_turn(
     message: str,
     universe_id: str,
@@ -919,7 +956,7 @@ def _run_gateway_repl(
     """Run the interactive loop against the running Synap gateway."""
     console.print(
         Text(
-            "Type a message and press enter. Commands: /goal, /fork, /stats, /reflect, /help, /exit (type '/' for menu)",
+            "Type a message and press enter. Commands: /goal, /think, /command, /fork, /stats, /reflect, /help, /exit (type '/' for menu)",
             style="dim",
         )
     )
@@ -946,6 +983,34 @@ def _run_gateway_repl(
             continue
         if user_input == "/clear":
             console.clear()
+            continue
+        if user_input.startswith(("/think:deep", "/think")):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                console.print(
+                    Text(
+                        "\n  usage: /think <problema u objetivo para explorar profundamente>\n"
+                        "  ejemplo: /think ¿cuál es la mejor arquitectura de base de datos para Synap?\n",
+                        style="bold yellow",
+                    )
+                )
+                continue
+            query = parts[1].strip()
+            _stream_gateway_turn(query, current_universe, console, gateway_url, deep_exploration=True)
+            continue
+        if user_input.startswith("/command"):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                console.print(
+                    Text(
+                        "\n  usage: /command <diagnóstico-cli>\n"
+                        "  ejemplos: /command git status  ·  /command df -h  ·  /command free -m  ·  /command nvidia-smi\n",
+                        style="bold yellow",
+                    )
+                )
+                continue
+            cmd = parts[1].strip()
+            _execute_host_command(cmd, console)
             continue
         if user_input.startswith("/fork"):
             parts = user_input.split()
@@ -1236,7 +1301,7 @@ def _run_repl(session: ChatSession, console: Console) -> None:
     """Run the interactive loop until the user leaves."""
     console.print(
         Text(
-            "Type a message and press enter. Commands: /goal, /fork, /stats, /warnings, /reflect, /help, /exit (type '/' for menu)",
+            "Type a message and press enter. Commands: /goal, /think, /command, /fork, /stats, /warnings, /reflect, /help, /exit (type '/' for menu)",
             style="dim",
         )
     )
@@ -1262,6 +1327,34 @@ def _run_repl(session: ChatSession, console: Console) -> None:
             continue
         if user_input == "/clear":
             console.clear()
+            continue
+        if user_input.startswith(("/think:deep", "/think")):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                console.print(
+                    Text(
+                        "\n  usage: /think <problema u objetivo para explorar profundamente>\n"
+                        "  ejemplo: /think ¿cuál es la mejor arquitectura de base de datos para Synap?\n",
+                        style="bold yellow",
+                    )
+                )
+                continue
+            query = parts[1].strip()
+            _run_single_turn(session, query, console, deep_exploration=True)
+            continue
+        if user_input.startswith("/command"):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                console.print(
+                    Text(
+                        "\n  usage: /command <diagnóstico-cli>\n"
+                        "  ejemplos: /command git status  ·  /command df -h  ·  /command free -m  ·  /command nvidia-smi\n",
+                        style="bold yellow",
+                    )
+                )
+                continue
+            cmd = parts[1].strip()
+            _execute_host_command(cmd, console)
             continue
         if user_input.startswith("/fork"):
             parts = user_input.split()

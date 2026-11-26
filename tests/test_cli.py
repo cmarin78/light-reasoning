@@ -421,6 +421,49 @@ def test_cli_start_stop_restart() -> None:
         check(mock_gw_start.called, "_gateway_start must be called on restart all")
 
 
+def test_cli_slash_commands() -> None:
+    """Ensure /command and /think commands execute and route properly in the REPL."""
+    from unittest.mock import patch
+    from cli.main import _execute_host_command, _run_gateway_repl
+
+    buf = io.StringIO()
+    console = Console(file=buf)
+
+    # 1. Test _execute_host_command with allowlisted command
+    _execute_host_command("pwd", console)
+    out = buf.getvalue()
+    check("host_cli" in out, "must render host_cli tool badge")
+    check("$ pwd" in out, "must render command banner")
+
+    # 2. Test _execute_host_command with blocked / invalid command
+    buf_err = io.StringIO()
+    console_err = Console(file=buf_err)
+    _execute_host_command("rm -rf /", console_err)
+    out_err = buf_err.getvalue()
+    check("error" in out_err.lower(), "must render error panel for blocked command")
+
+    # 3. Test _run_gateway_repl dispatch for /command and /think
+    inputs = [
+        "/command echo synap_test",
+        "/think ¿cómo optimizar el grafo?",
+        "/exit",
+    ]
+    with patch("cli.main.read_user_input", side_effect=inputs), \
+         patch("cli.main._execute_host_command") as mock_exec, \
+         patch("cli.main._stream_gateway_turn") as mock_stream, \
+         patch("cli.main._consolidate_via_gateway"):
+
+        _run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
+
+        check(mock_exec.called, "_execute_host_command must be called for /command")
+        check(mock_exec.call_args[0][0] == "echo synap_test", "must pass command arguments")
+
+        check(mock_stream.called, "_stream_gateway_turn must be called for /think")
+        call_kwargs = mock_stream.call_args
+        check(call_kwargs[0][0] == "¿cómo optimizar el grafo?", "must pass query to turn")
+        check(call_kwargs[1].get("deep_exploration") is True, "must pass deep_exploration=True")
+
+
 
 def _run_checks(checks: "list[Callable[[], None]]") -> None:
     """Run the checks, collecting the failures for the script-mode summary."""
@@ -445,6 +488,7 @@ def main() -> int:
                 test_hermes_tui_integration,
                 test_omp_integration,
                 test_cli_start_stop_restart,
+                test_cli_slash_commands,
             ]
         )
     finally:

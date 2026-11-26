@@ -36,6 +36,9 @@ __all__ = [
 #: Available slash commands and descriptions for predictive suggestions.
 SLASH_COMMANDS: Final[dict[str, str]] = {
     "/goal": "Ejecutar objetivo autónomo con verificación física en disco",
+    "/think": "Exploración y razonamiento profundo MCTS multi-hipótesis",
+    "/think:deep": "Búsqueda MCTS exhaustiva con bifurcación de universos",
+    "/command": "Ejecutar comando de diagnóstico del sistema en el host local",
     "/fork": "Bifurcar universo a una nueva rama de razonamiento",
     "/stats": "Inspeccionar telemetría y métricas de universos",
     "/warnings": "Ver advertencias y restricciones del último turno",
@@ -49,6 +52,9 @@ SLASH_COMMANDS: Final[dict[str, str]] = {
 #: Examples of command usage for documentation and help display.
 SLASH_COMMAND_EXAMPLES: Final[dict[str, str]] = {
     "/goal": "/goal escribir un libro de algebra lineal de 15 capitulos en ~/Documents/Algebra",
+    "/think": "/think ¿cuál es la mejor arquitectura de base de datos para Synap?",
+    "/think:deep": "/think:deep balancear partición GPU/CPU para modelos de 14B",
+    "/command": "/command git status",
     "/fork": "/fork univ-experimento-2 [nombre opcional]",
     "/stats": "/stats",
     "/warnings": "/warnings",

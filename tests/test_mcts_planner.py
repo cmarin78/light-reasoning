@@ -381,12 +381,16 @@ def test_two_failures_open_the_branching() -> None:
 
 
 def test_the_deep_directive_is_detected_and_stripped() -> None:
-    """The '/think:deep' directive is recognised and never reaches the model."""
+    """The '/think:deep' and '/think' directives are recognised and never reach the model."""
     from gateway.react import detect_deep_exploration, strip_deep_directive
 
     assert detect_deep_exploration("analiza el repo /think:deep") is True
+    assert detect_deep_exploration("analiza el repo /think") is True
+    assert detect_deep_exploration("/think analiza el repo") is True
     assert detect_deep_exploration("analiza el repo") is False
     assert strip_deep_directive("analiza el repo /think:deep") == "analiza el repo"
+    assert strip_deep_directive("analiza el repo /think") == "analiza el repo"
+    assert strip_deep_directive("/think analiza el repo") == "analiza el repo"
 
 
 def test_the_orchestrator_recovers_a_failed_chapter_with_a_branch(graph: Any) -> None:

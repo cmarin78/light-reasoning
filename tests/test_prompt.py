@@ -28,6 +28,9 @@ def test_completer_triggers_on_slash() -> None:
     assert len(completions) == len(SLASH_COMMANDS)
     cmds = [c.text for c in completions]
     assert "/goal" in cmds
+    assert "/think" in cmds
+    assert "/think:deep" in cmds
+    assert "/command" in cmds
     assert "/fork" in cmds
     assert "/stats" in cmds
     assert "/help" in cmds
@@ -56,6 +59,14 @@ def test_completer_filters_prefix() -> None:
     completions_w = list(completer.get_completions(Document("/w"), event))
     assert len(completions_w) == 1
     assert completions_w[0].text == "/warnings"
+
+    # Prefix '/c' -> '/command', '/clear'
+    completions_c = [c.text for c in completer.get_completions(Document("/c"), event)]
+    assert set(completions_c) == {"/command", "/clear"}
+
+    # Prefix '/t' -> '/think', '/think:deep'
+    completions_t = [c.text for c in completer.get_completions(Document("/t"), event)]
+    assert set(completions_t) == {"/think", "/think:deep"}
 
 
 def test_completer_suppressed_after_space() -> None:
