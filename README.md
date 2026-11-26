@@ -54,7 +54,10 @@ flowchart TD
 
     subgraph SlashSuite ["Interactive Command & Control Suite"]
         CmdGoal["/goal (Autonomous Goal Execution & Disk Audit)"]
-        CmdThink["/think (MCTS Multi-Hypothesis Deep Reasoning)"]
+        CmdThink["/think & /think:deep (MCTS Parallel Reasoning)"]
+        CmdDialectic["/dialectic (Inner Speech Dialectic Debate)"]
+        CmdCuriosity["/curiosity (Epistemic Gap Harvest & Search)"]
+        CmdDream["/dream (Autonomous Background Consolidation)"]
         CmdCmd["/command (Safe Host System Diagnostics)"]
         CmdReflect["/reflect (Post-Mortem Procedural Consolidation)"]
         CmdFork["/fork & /stats & /warnings"]
@@ -69,6 +72,9 @@ flowchart TD
     subgraph ResilienceEngines ["Cognitive Resilience & Reasoning Engines"]
         Critic["Adversarial Critic (Pre-Execution Devil's Advocate Veto)"]
         MCTS["MCTS Planner (Parallel KùzuDB Universe Branching)"]
+        Dialectic["Inner Speech Dialectic (Proposer / Skeptic / Empiricist)"]
+        Curiosity["Epistemic Curiosity Engine (Gap Harvesting & Research)"]
+        DreamLoop["Autonomous Dream Loop (Idle Background Consolidation)"]
         PostMortem["Post-Mortem Consolidator (Error Mining & Heuristic Synthesis)"]
     end
 
@@ -186,6 +192,10 @@ Standard industry approaches attempt to expand LLM context windows to 1M+ tokens
 - **Relational Graph Consolidation:** Turns falling off the active buffer are converted by multi-threaded background workers into relational triples, state invariants, and causal links in an embedded graph database (**KùzuDB**).
 - **Spreading Activation Retrieval:** Subgraphs are dynamically injected based on activation energy, temporal decay, and **penalty-weighted dead ends**, preventing repeated mistakes across sessions.
 - **Multiverse Architecture:** Each session constitutes an isolated Universe branch, sharing a global cross-universe transfer layer for generalized heuristics and warning flags.
+- **Reflective Investigation & Epistemic Doubt:** Anti-knee-jerk guardrails that force the model to acknowledge uncertainty, evaluate multiple viable alternatives, and abductively verify hypotheses against external ground truth before asserting conclusions.
+- **Epistemic Curiosity Engine:** Actively detects knowledge voids, ungrounded technical entities, or ambiguous claims across conversational turns, formulating research queries executed against local SearXNG (`:8088`) via CPU background workers without loading GPU VRAM.
+- **Inner Speech Dialectic:** 4-agent internal dialectic (Thesis by Proposer, Antithesis by Skeptic, Empirical grounding by Empiricist, and Synthesis by Executive) that deliberates inside ephemeral scratchpad universes before output generation.
+- **Autonomous Dream Loop:** Background consolidation worker running during idle periods (>15s) to organize KùzuDB memory, harvest ungrounded curiosity cues, and execute synthetic reflections.
 
 ---
 
@@ -208,6 +218,9 @@ Synap runs on an asymmetric multi-model topology saturating both GPU and CPU:
 | `/goal <objective>` | Autonomous goal planning with deterministic disk evidence audit | GoalOrchestrator + Hybrid Dispatcher |
 | `/think <query>` | Epistemic multi-hypothesis deep reasoning | MCTS parallel universe branching across 4 CPU pool slots |
 | `/think:deep <query>` | Deep branching search (works from both CLI and Web UI) | MCTS parallel universe branching |
+| `/curiosity [explore\|status]` | Epistemic gap harvest, queue status, or immediate search research | CuriosityEngine + SearXNG + CPU Pool |
+| `/dialectic <thesis>` | Inner speech dialectic debate (Proposer, Skeptic, Empiricist, Executive) | InnerDialogueEngine in ephemeral scratchpad universes |
+| `/dream [run\|status]` | Autonomous dream cycle & idle-time cognitive consolidation | AutonomousDreamLoop background worker |
 | `/command <cmd>` | Safe host diagnostics (`nvidia-smi`, `git`, `df`, `free`, `uptime`, `pytest`, `synap`) | Direct allowlisted execution via `host_cli` |
 | `/purge [id\|query]` | Roll back last exchange from active buffer or purge disproven heuristics from KùzuDB/HNSW | Active buffer rollback / `procedural.purge_heuristics` |
 | `/abort` | Abort session immediately WITHOUT post-mortem consolidation (drop flawed trajectory) | Fast REPL exit bypassing `PostMortemConsolidator` |
