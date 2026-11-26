@@ -1965,6 +1965,129 @@ def create_app(
         voices = engine.list_voices()
         return {"status": "ok", "voices": voices, "count": len(voices)}
 
+    # ------------------------------------------------------------------
+    # Vision & Face Recognition Endpoints
+    # ------------------------------------------------------------------
+    @app.post("/api/vision/identify")
+    async def identify_face_endpoint(request: Request) -> dict[str, Any]:
+        """Detect and identify faces from uploaded image or webcam frame."""
+        from sensory.vision_engine import get_vision_engine
+
+        content_type = request.headers.get("content-type", "")
+        threshold = float(request.query_params.get("threshold", 0.40))
+        image_data: Any = None
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            file_item = form.get("file")
+            if not isinstance(file_item, (FastAPIUploadFile, StarletteUploadFile)):
+                raise HTTPException(status_code=400, detail="Missing 'file' field in multipart form")
+            image_data = await file_item.read()
+        elif "application/json" in content_type:
+            try:
+                body = await request.json()
+                image_data = body.get("image")
+                if not image_data:
+                    raise HTTPException(status_code=400, detail="Missing 'image' in JSON body")
+                if "threshold" in body:
+                    threshold = float(body["threshold"])
+            except Exception as e:
+                if isinstance(e, HTTPException):
+                    raise
+                raise HTTPException(status_code=400, detail="Invalid JSON body") from e
+        else:
+            image_data = await request.body()
+
+        if not image_data:
+            raise HTTPException(status_code=400, detail="Empty image payload")
+
+        session = session_manager.session()
+        engine = get_vision_engine(kuzu_engine=session.graph)
+        try:
+            faces = engine.identify_faces(image_data, threshold=threshold)
+            return {
+                "status": "ok",
+                "faces_count": len(faces),
+                "faces": faces,
+            }
+        except Exception as exc:
+            logger.error("vision identification failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/vision/register")
+    async def register_face_endpoint(request: Request) -> dict[str, Any]:
+        """Register a user face embedding and link to KùzuDB UserIdentity."""
+        from sensory.vision_engine import get_vision_engine
+
+        content_type = request.headers.get("content-type", "")
+        name = ""
+        user_id = None
+        metadata = {}
+        image_data: Any = None
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            name = str(form.get("name", "")).strip()
+            user_id = str(form.get("user_id", "")).strip() or None
+            file_item = form.get("file")
+            if not isinstance(file_item, (FastAPIUploadFile, StarletteUploadFile)):
+                raise HTTPException(status_code=400, detail="Missing 'file' field in multipart form")
+            image_data = await file_item.read()
+        else:
+            try:
+                body = await request.json()
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
+            name = str(body.get("name", "")).strip()
+            user_id = body.get("user_id")
+            image_data = body.get("image")
+            metadata = body.get("metadata", {})
+
+        if not name:
+            raise HTTPException(status_code=400, detail="'name' is required")
+        if not image_data:
+            raise HTTPException(status_code=400, detail="'image' is required")
+
+        session = session_manager.session()
+        engine = get_vision_engine(kuzu_engine=session.graph)
+        try:
+            res = engine.register_user(
+                name=name,
+                image_input=image_data,
+                user_id=user_id,
+                metadata=metadata,
+            )
+            return res
+        except Exception as exc:
+            logger.error("face registration failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/vision/status")
+    async def vision_status_endpoint() -> dict[str, Any]:
+        """Return vision sensory engine status and registered face counts."""
+        from sensory.vision_engine import get_vision_engine
+
+        session = session_manager.session()
+        engine = get_vision_engine(kuzu_engine=session.graph)
+        users = engine.list_users()
+        return {
+            "status": "ok",
+            "registered_users_count": len(users),
+            "scrfd_model_exists": engine.scrfd_model_path.exists(),
+            "arcface_model_exists": engine.arcface_model_path.exists(),
+            "usearch_index_exists": engine.faces_index_path.exists(),
+        }
+
+    @app.get("/api/vision/users")
+    async def list_vision_users_endpoint() -> dict[str, Any]:
+        """List registered users from vision index and KùzuDB."""
+        from sensory.vision_engine import get_vision_engine
+
+        session = session_manager.session()
+        engine = get_vision_engine(kuzu_engine=session.graph)
+        users = engine.list_users()
+        return {"status": "ok", "users": users, "count": len(users)}
+
     @app.get("/api/dream/status")
     async def dream_status() -> dict[str, Any]:
         """Return the status of the autonomous dream loop."""
@@ -2339,6 +2462,7 @@ def create_app(
         request: ChatCompletionRequest,
         x_synap_universe: str | None = Header(default=None),
         x_synap_turn_timeout: str | None = Header(default=None),
+        x_synap_user_name: str | None = Header(default=None),
     ) -> Any:
         loop = getattr(app.state, "dream_loop", None)
         if loop is not None:
@@ -2366,6 +2490,17 @@ def create_app(
             raise HTTPException(status_code=400, detail="no user message found in request")
 
         last_user_msg = await _enrich_with_ocr_if_needed(last_user_msg)
+
+        if x_synap_user_name and x_synap_user_name.strip():
+            clean_user = x_synap_user_name.strip()
+            last_user_msg = f"[PERCEPCIÓN VISUAL: Usuario identificado frente a cámara: {clean_user}]\n{last_user_msg}"
+            try:
+                session.graph.record_user_recognition(
+                    user_id=clean_user.lower().replace(" ", "_"),
+                    universe_id=target_universe,
+                )
+            except Exception:
+                pass
 
         # Deep exploration: the '/think:deep' directive (or the explicit flag)
         # asks the turn to branch instead of retrying linearly. The directive
