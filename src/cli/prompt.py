@@ -167,7 +167,9 @@ def read_user_input(
                 console.print(
                     f"\n[bold #6272a4]╭─[/] [bold #50fa7b] [/][bold #f8f8f2]you[/] [dim #6272a4]· {universe_id} ─╮[/]"
                 )
-                tokens = [("class:prompt.arrow", "╰─❯ ")]
+                tokens: list[tuple[str, str] | tuple[str, str, Callable[[MouseEvent], object]]] = [
+                    ("class:prompt.arrow", "╰─❯ ")
+                ]
             else:
                 tokens = [("class:prompt", prompt_text)]
             return session.prompt(tokens).strip()

@@ -800,7 +800,7 @@ def _execute_goal_command(
                 box=rich.box.ROUNDED,
             )
         )
-        return
+        return None
 
     # Show decomposition plan table
     plan_table = Table(title=f"Plan Decomposition: {plan.topic}", box=rich.box.ROUNDED)
@@ -809,22 +809,6 @@ def _execute_goal_command(
     plan_table.add_column("Filename", style="dim white")
     plan_table.add_column("Min Words", justify="right", style="green")
 
-        ("⚖️  Cluster Balance: ", "bold magenta"),
-        (
-            f"GPU absorbed {snapshot.gpu_tasks_absorbed} tasks | "
-            f"CPU absorbed {snapshot.cpu_tasks_absorbed} tasks | "
-            f"Effective speedup {snapshot.effective_speedup_ratio:.2f}x vs single worker | "
-            f"Prefix cache hit {snapshot.prefix_cache_hit_rate * 100:.1f}%",
-            "cyan",
-        ),
-        ("⚖️  Cluster Balance: ", "bold magenta"),
-        (
-            f"GPU absorbed {snapshot.gpu_tasks_absorbed} tasks | "
-            f"CPU absorbed {snapshot.cpu_tasks_absorbed} tasks | "
-            f"Effective speedup {snapshot.effective_speedup_ratio:.2f}x vs single worker | "
-            f"Prefix cache hit {snapshot.prefix_cache_hit_rate * 100:.1f}%",
-            "cyan",
-        ),
     for i, task in enumerate(plan.tasks, start=1):
         plan_table.add_row(str(i), task.title, task.filename, f"{task.min_words:,}")
 
@@ -855,7 +839,6 @@ def _execute_goal_command(
                     box=rich.box.ROUNDED,
                 )
             )
-            return
             return None
 
     console.print()
@@ -1139,7 +1122,6 @@ def _run_repl(session: ChatSession, console: Console) -> None:
     prompt_session = create_interactive_prompt_session()
     while True:
         try:
-            user_input = read_user_input(prompt_session, console, universe_id=current_universe)
             user_input = read_user_input(prompt_session, console, universe_id=session.universe_id)
         except (EOFError, KeyboardInterrupt):
             console.print()
