@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Tests for the Inner Speech Dialectic Engine and Autonomous Dream Loop."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+from typing import Any, Generator
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+
+from reasoning.curiosity_engine import CuriosityEngine, CuriosityExplorationReport
+from reasoning.dream_loop import AutonomousDreamLoop
+from reasoning.inner_dialogue import (
+    DialecticReport,
+    InnerDialogueEngine,
+    ROLE_EMPIRICIST,
+    ROLE_PROPOSER,
+    ROLE_SKEPTIC,
+)
+from storage.kuzu_graph import (
+    STATE_CURIOUS_PENDING,
+    STATE_FAILED_DEAD_END,
+    KuzuGraphEngine,
+)
+
+
+@pytest.fixture
+def temp_graph_dir() -> Generator[str, None, None]:
+    tmp = tempfile.mkdtemp(prefix="synap_dialectic_test_")
+    db_path = os.path.join(tmp, "kuzu_test")
+    yield db_path
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+class FakeSession:
+    """Mock session supporting universe forking and graph access."""
+
+    def __init__(self, graph: KuzuGraphEngine) -> None:
+        self.universe_id = "univ-main"
+        self.graph = graph
+        self.forked: dict[str, str] = {}
+        self.turns: list[dict[str, Any]] = []
+
+    def fork_universe(self, new_universe_id: str, new_name: str) -> str:
+        self.forked[new_universe_id] = new_name
+        return new_universe_id
+
+    def record_turn(self, role: str, content: str, universe_id: str | None = None) -> None:
+        self.turns.append({"role": role, "content": content, "universe_id": universe_id})
+
+
+def test_inner_dialogue_approved(temp_graph_dir: str) -> None:
+    """When the Skeptic approves the thesis, consensus is reached without arbiter overhead."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = FakeSession(graph)
+    engine = InnerDialogueEngine(session)
+
+    proposer_reply = "Usar un ring buffer SPSC con alignas(64) y memory_order_acquire/release."
+    skeptic_reply = json.dumps({"verdict": "APPROVE", "objection": "", "claim_to_verify": None})
+
+    call_count = 0
+
+    def fake_post(req: Any, timeout: float = 15.0) -> Any:
+        nonlocal call_count
+        call_count += 1
+        content = proposer_reply if call_count == 1 else skeptic_reply
+        mock_response = MagicMock()
+        payload = {"choices": [{"message": {"content": content}}]}
+        mock_response.read.return_value = json.dumps(payload).encode("utf-8")
+        mock_response.__enter__.return_value = mock_response
+        return mock_response
+
+    with patch("urllib.request.urlopen", side_effect=fake_post):
+        report = engine.conduct_dialogue("¿Cómo resolver una condición de carrera?")
+
+    assert report.consensus_reached is True
+    assert report.challenged is False
+    assert len(report.turns) == 2
+    assert report.turns[0].role == ROLE_PROPOSER
+    assert report.turns[1].role == ROLE_SKEPTIC
+    assert "TESIS APROBADA" in report.distilled_resolution
+    assert report.ephemeral_universe_id in session.forked
+
+    graph.close()
+
+
+def test_inner_dialogue_challenged_triggers_empiricist_and_dead_end(temp_graph_dir: str) -> None:
+    """When the Skeptic challenges a false abstraction, the Empiricist resolves it and marks dead-end."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = FakeSession(graph)
+    engine = InnerDialogueEngine(session)
+
+    proposer_reply = "Usar folly::ConcurrentQueue en la GPU."
+    skeptic_reply = json.dumps({
+        "verdict": "CHALLENGE",
+        "objection": "folly::ConcurrentQueue es incompatible y no existe en GPU device code",
+        "claim_to_verify": "folly ConcurrentQueue CUDA GPU support",
+    })
+    empiricist_reply = "La documentación de Folly confirma que es exclusiva de CPU y no compila en CUDA."
+
+    call_count = 0
+
+    def fake_post(req: Any, timeout: float = 15.0) -> Any:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            content = proposer_reply
+        elif call_count == 2:
+            content = skeptic_reply
+        else:
+            content = empiricist_reply
+
+        mock_response = MagicMock()
+        payload = {"choices": [{"message": {"content": content}}]}
+        mock_response.read.return_value = json.dumps(payload).encode("utf-8")
+        mock_response.__enter__.return_value = mock_response
+        return mock_response
+
+    mock_search = {
+        "status": "success",
+        "results": [{"snippet": "Folly is a collection of C++17 components developed at Facebook for Linux x86."}],
+    }
+
+    with patch("urllib.request.urlopen", side_effect=fake_post), \
+         patch("reasoning.inner_dialogue.web_search", return_value=mock_search):
+        report = engine.conduct_dialogue("condición de carrera en GPU")
+
+    assert report.challenged is True
+    assert len(report.turns) == 3
+    assert report.turns[2].role == ROLE_EMPIRICIST
+    assert report.dead_end_identified is not None
+    assert "OBJECIÓN VALIDADA" in report.distilled_resolution
+
+    # Verify dead end was recorded in KùzuDB
+    assert report.dead_end_identified is not None
+    import hashlib
+    dead_id = f"dead_{hashlib.sha256(report.dead_end_identified.encode()).hexdigest()[:12]}"
+    concept = graph.get_concept(dead_id)
+    assert concept is not None
+    assert concept["state"] == STATE_FAILED_DEAD_END
+
+    graph.close()
+
+
+def test_autonomous_dream_loop_lifecycle() -> None:
+    """The AutonomousDreamLoop respects idle thresholds and triggers autonomous cycles."""
+    async def run_lifecycle() -> None:
+        curiosity_mock = MagicMock()
+        curiosity_mock.explore_next_pending_cue.return_value = CuriosityExplorationReport(
+            cue_id="cue_idle_1",
+            topic="Investigación en reposo",
+            success=True,
+            concept_id="c_dream",
+            sources=["https://example.com/spec"],
+            elapsed_ms=50.0,
+        )
+
+        loop = AutonomousDreamLoop(
+            curiosity_engine=curiosity_mock,
+            idle_threshold_sec=0.1,  # Fast idle for testing
+            check_interval_sec=0.05,
+        )
+
+        # Initially not idle
+        loop.record_activity()
+        assert loop.is_idle() is False
+
+        # Wait for idle threshold
+        await asyncio.sleep(0.15)
+        assert loop.is_idle() is True
+
+        # Step cycle
+        report = await loop.step_cycle()
+        assert report is not None
+        assert report.curiosity_explored is True
+        assert report.curiosity_report is not None
+        assert report.curiosity_report.concept_id == "c_dream"
+        assert loop.cycles_completed == 1
+
+        # Record activity resets idle
+        loop.record_activity()
+        assert loop.is_idle() is False
+        skipped = await loop.step_cycle()
+        assert skipped is None
+
+    asyncio.run(run_lifecycle())

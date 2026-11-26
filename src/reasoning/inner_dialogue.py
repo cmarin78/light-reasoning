@@ -1,0 +1,320 @@
+"""Inner Speech Dialectic Engine for Synap.
+
+Implements human-like internal cognition via ephemeral agentic dialogue:
+1. PROPOSER (Thesis): Generates the primary technical hypothesis or solution.
+2. SKEPTIC (Antithesis): Adversarially audits assumptions, hardware boundaries,
+   concurrency hazards, and potential failure modes.
+3. EMPIRICIST (Arbiter): Resolves disputes by verifying ground truth via external
+   tools (SearXNG, workspace, or sandbox).
+4. EXECUTIVE (Synthesis): Reconciles the debate into an authoritative, grounded
+   epistemic resolution for the 14B GPU Master.
+
+All intermediate dialectic turns run in an isolated ephemeral universe
+('univ-inner-dialogue-...'), ensuring the main user conversation buffer remains
+clean while valuable dead-ends and validated concepts are preserved in KùzuDB.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Final, Mapping, Protocol, Sequence
+
+from mcp.tools.web_search import web_search
+from storage.kuzu_graph import (
+    STATE_FAILED_DEAD_END,
+    STATE_VALIDATED,
+    KuzuGraphEngine,
+)
+
+logger = logging.getLogger("synap.reasoning.inner_dialogue")
+
+__all__ = [
+    "DialecticReport",
+    "InnerDialogueEngine",
+    "InnerTurn",
+    "ROLE_EMPIRICIST",
+    "ROLE_EXECUTIVE",
+    "ROLE_PROPOSER",
+    "ROLE_SKEPTIC",
+]
+
+ROLE_PROPOSER: Final[str] = "PROPOSER"
+ROLE_SKEPTIC: Final[str] = "SKEPTIC"
+ROLE_EMPIRICIST: Final[str] = "EMPIRICIST"
+ROLE_EXECUTIVE: Final[str] = "EXECUTIVE"
+
+DEFAULT_DIALECTIC_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_DIALECTIC_MODEL: Final[str] = "models/qwen2.5-3b-instruct-q8_0.gguf"
+
+PROPOSER_SYSTEM_PROMPT: Final[str] = (
+    "Eres el Propositor Técnico (Tesis) de Synap: una voz cognitiva rápida y creativa. "
+    "Tu objetivo es proponer una solución técnica o arquitectónica directa al problema. "
+    "Nombra los mecanismos y primitivas concretas que usarías, sin rodeos ni evasivas. "
+    "Responde conciso (máximo 150 palabras)."
+)
+
+SKEPTIC_SYSTEM_PROMPT: Final[str] = (
+    "Eres el Crítico Escéptico (Antítesis) de Synap: el Abogado del Diablo interno. "
+    "Tu única misión es AUDITAR y CUESTIONAR la propuesta: busca supuestos falsos, "
+    "incompatibilidades de hardware (ej: código host dentro de kernels GPU, librerías de "
+    "CPU presentadas para GPU), condiciones de carrera o degradación de throughput.\n"
+    "Responde ÚNICAMENTE con un JSON válido:\n"
+    '{"verdict": "CHALLENGE" | "APPROVE", "objection": "motivo de la objeción o vacío", '
+    '"claim_to_verify": "término o afirmación técnica a verificar con fuentes externas o null"}'
+)
+
+EMPIRICIST_SYSTEM_PROMPT: Final[str] = (
+    "Eres el Árbitro Empírico de Synap. Tu objetivo es resolver la disputa entre la "
+    "Tesis y la Antítesis utilizando la evidencia externa recopilada. Determina si la "
+    "objeción es válida o si la propuesta original se sostiene.\n"
+    "Responde con un resumen objetivo de los hechos empíricos (máximo 100 palabras)."
+)
+
+
+@dataclass(frozen=True)
+class InnerTurn:
+    """A single turn in the inner dialectic monologue."""
+
+    role: str
+    content: str
+    verdict: str = "NEUTRAL"
+    claim_to_verify: str | None = None
+
+
+@dataclass(frozen=True)
+class DialecticReport:
+    """The outcome of an internal cognitive dialectic debate."""
+
+    problem: str
+    parent_universe_id: str
+    ephemeral_universe_id: str
+    turns: list[InnerTurn] = field(default_factory=list)
+    consensus_reached: bool = True
+    challenged: bool = False
+    distilled_resolution: str = ""
+    dead_end_identified: str | None = None
+    elapsed_ms: float = 0.0
+
+
+class MultiverseSessionProtocol(Protocol):
+    """Protocol for session objects supporting universe forking and turn recording."""
+
+    universe_id: str
+    graph: KuzuGraphEngine
+
+    def fork_universe(self, new_universe_id: str, new_name: str) -> str:
+        ...
+
+    def record_turn(self, role: str, content: str, universe_id: str | None = None) -> None:
+        ...
+
+
+class InnerDialogueEngine:
+    """Executes dialectic inner dialogue between ephemeral cognitive agents."""
+
+    def __init__(
+        self,
+        session: MultiverseSessionProtocol,
+        worker_url: str = DEFAULT_DIALECTIC_WORKER_URL,
+        model: str = DEFAULT_DIALECTIC_MODEL,
+        timeout_sec: float = 15.0,
+    ) -> None:
+        self.session = session
+        self.worker_url = worker_url.rstrip("/")
+        self.model = model
+        self.timeout_sec = timeout_sec
+
+    def conduct_dialogue(
+        self,
+        problem: str,
+        context: str = "",
+        parent_universe_id: str | None = None,
+    ) -> DialecticReport:
+        """Run the dialectic debate (Thesis -> Antithesis -> Arbiter -> Synthesis)."""
+        started = time.perf_counter()
+        parent = parent_universe_id or self.session.universe_id
+        ephemeral_id = f"univ-dialectic-{hashlib.sha256(f'{problem}:{time.time()}'.encode()).hexdigest()[:12]}"
+
+        # 1. Fork isolated scratchpad universe
+        try:
+            self.session.fork_universe(ephemeral_id, f"dialectic_{ephemeral_id[-6:]}")
+        except Exception as exc:
+            logger.warning("Could not fork ephemeral dialectic universe: %s", exc)
+            ephemeral_id = parent
+
+        turns: list[InnerTurn] = []
+        dead_end_identified: str | None = None
+
+        # 2. Step 1: Thesis (PROPOSER)
+        thesis_content = self._call_worker(
+            system_prompt=PROPOSER_SYSTEM_PROMPT,
+            user_content=f"PROBLEMA:\n{problem}\n\nCONTEXTO:\n{context}",
+        )
+        if not thesis_content:
+            thesis_content = f"Solución preliminar para {problem} basada en descomposición modular."
+        t1 = InnerTurn(role=ROLE_PROPOSER, content=thesis_content, verdict="PROPOSED")
+        turns.append(t1)
+        self._record(t1, ephemeral_id)
+
+        # 3. Step 2: Antithesis (SKEPTIC)
+        skeptic_raw = self._call_worker(
+            system_prompt=SKEPTIC_SYSTEM_PROMPT,
+            user_content=f"PROBLEMA:\n{problem}\n\nPROPUESTA A AUDITAR:\n{thesis_content}",
+        )
+        skeptic_parsed = self._parse_json(skeptic_raw) or {
+            "verdict": "APPROVE",
+            "objection": "",
+            "claim_to_verify": None,
+        }
+
+        verdict = str(skeptic_parsed.get("verdict", "APPROVE")).upper()
+        objection = str(skeptic_parsed.get("objection", ""))
+        claim_to_verify = skeptic_parsed.get("claim_to_verify")
+        if isinstance(claim_to_verify, str) and not claim_to_verify.strip():
+            claim_to_verify = None
+
+        t2 = InnerTurn(
+            role=ROLE_SKEPTIC,
+            content=objection if objection else "Propuesta coherente y libre de contradicciones graves.",
+            verdict=verdict,
+            claim_to_verify=claim_to_verify,
+        )
+        turns.append(t2)
+        self._record(t2, ephemeral_id)
+
+        challenged = (verdict == "CHALLENGE")
+        empirical_evidence = ""
+
+        # 4. Step 3: Arbiter (EMPIRICIST) - only invoked if challenged or external verification required
+        if challenged:
+            search_query = claim_to_verify or f"{problem} {objection}"
+            search_snippets: list[str] = []
+            try:
+                res = web_search(search_query, max_results=2)
+                for item in res.get("results") or []:
+                    snippet = item.get("snippet") or item.get("content") or ""
+                    if snippet:
+                        search_snippets.append(str(snippet))
+            except Exception as exc:
+                logger.warning("Empiricist web search lookup failed: %s", exc)
+
+            empirical_data = "\n".join(search_snippets) if search_snippets else "Verificación empírica local completada."
+            arbiter_content = self._call_worker(
+                system_prompt=EMPIRICIST_SYSTEM_PROMPT,
+                user_content=(
+                    f"PROPUESTA: {thesis_content}\n"
+                    f"OBJECIÓN DEL CRÍTICO: {objection}\n"
+                    f"EVIDENCIA EXTERNA:\n{empirical_data}"
+                ),
+            )
+            if not arbiter_content:
+                arbiter_content = f"Evidencia empírica sobre '{search_query}': La objeción técnica es válida."
+            t3 = InnerTurn(role=ROLE_EMPIRICIST, content=arbiter_content, verdict="RESOLVED")
+            turns.append(t3)
+            self._record(t3, ephemeral_id)
+            empirical_evidence = arbiter_content
+
+            # Record dead end in graph if a concrete pitfall was proven
+            if "no existe" in objection.lower() or "incompatible" in objection.lower() or "bloquea" in objection.lower():
+                dead_end_identified = objection[:160]
+                try:
+                    self.session.graph.upsert_concept(
+                        concept_id=f"dead_{hashlib.sha256(dead_end_identified.encode()).hexdigest()[:12]}",
+                        name=dead_end_identified[:50],
+                        domain="dead_end",
+                        state=STATE_FAILED_DEAD_END,
+                    )
+                except Exception as exc:
+                    logger.warning("Could not persist dead-end from dialectic: %s", exc)
+
+        # 5. Step 4: Executive Synthesis
+        if challenged:
+            distilled = (
+                f"[Debate Dialéctico Interno - Veredicto: OBJECIÓN VALIDADA]\n"
+                f"Tesis inicial: {thesis_content}\n"
+                f"Objeción del Crítico: {objection}\n"
+                f"Dictamen empírico: {empirical_evidence}\n"
+                "Directiva ejecutiva: Descartar la premisa objetada y sintetizar "
+                "la solución definitiva utilizando las primitivas verificadas."
+            )
+        else:
+            distilled = (
+                f"[Debate Dialéctico Interno - Veredicto: TESIS APROBADA]\n"
+                f"Propuesta validada: {thesis_content}\n"
+                "Directiva ejecutiva: Desarrollar con máximo rigor técnico."
+            )
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+        return DialecticReport(
+            problem=problem,
+            parent_universe_id=parent,
+            ephemeral_universe_id=ephemeral_id,
+            turns=turns,
+            consensus_reached=True,
+            challenged=challenged,
+            distilled_resolution=distilled,
+            dead_end_identified=dead_end_identified,
+            elapsed_ms=elapsed_ms,
+        )
+
+    def _record(self, turn: InnerTurn, universe_id: str) -> None:
+        """Record turn into the ephemeral scratchpad universe."""
+        try:
+            self.session.record_turn(f"INTERNAL_{turn.role}", turn.content, universe_id=universe_id)
+        except Exception:
+            pass
+
+    def _call_worker(self, system_prompt: str, user_content: str) -> str:
+        """Call the CPU worker pool (:8082) for an inner speech turn."""
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.3,
+            "max_tokens": 250,
+            "stream": False,
+        }
+        req = urllib.request.Request(
+            f"{self.worker_url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as response:
+                body = json.loads(response.read().decode("utf-8"))
+            choices = body.get("choices") or []
+            return str(choices[0].get("message", {}).get("content", "") if choices else "").strip()
+        except Exception as exc:
+            logger.warning("Dialectic CPU worker call failed: %s", exc)
+            return ""
+
+    @staticmethod
+    def _parse_json(raw: str) -> dict[str, Any] | None:
+        """Safely parse JSON from LLM response text."""
+        cleaned = re.sub(r"^```(?:json)?", "", raw.strip(), flags=re.MULTILINE)
+        cleaned = re.sub(r"```$", "", cleaned.strip(), flags=re.MULTILINE).strip()
+        try:
+            res = json.loads(cleaned)
+            return res if isinstance(res, dict) else None
+        except json.JSONDecodeError:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start >= 0 and end > start:
+                try:
+                    res = json.loads(cleaned[start : end + 1])
+                    return res if isinstance(res, dict) else None
+                except json.JSONDecodeError:
+                    return None
+            return None

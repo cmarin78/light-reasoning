@@ -43,6 +43,19 @@ from reasoning.curiosity_engine import (
     CuriosityExplorationReport,
     CuriositySeed,
 )
+from reasoning.inner_dialogue import (
+    DialecticReport,
+    InnerDialogueEngine,
+    InnerTurn,
+    ROLE_EMPIRICIST,
+    ROLE_EXECUTIVE,
+    ROLE_PROPOSER,
+    ROLE_SKEPTIC,
+)
+from reasoning.dream_loop import (
+    AutonomousDreamLoop,
+    DreamCycleReport,
+)
 from reasoning.rules import (
     Fact,
     InferenceResult,
@@ -88,4 +101,13 @@ __all__ = [
     "CuriosityEngine",
     "CuriosityExplorationReport",
     "CuriositySeed",
+    "InnerDialogueEngine",
+    "DialecticReport",
+    "InnerTurn",
+    "ROLE_PROPOSER",
+    "ROLE_SKEPTIC",
+    "ROLE_EMPIRICIST",
+    "ROLE_EXECUTIVE",
+    "AutonomousDreamLoop",
+    "DreamCycleReport",
 ]

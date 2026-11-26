@@ -1292,8 +1292,27 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-        yield
-        session_manager.close_all()
+        session = session_manager.session()
+        from reasoning.curiosity_engine import CuriosityEngine
+        from reasoning.inner_dialogue import InnerDialogueEngine
+        from reasoning.dream_loop import AutonomousDreamLoop
+
+        curiosity = CuriosityEngine(session.graph, session.procedural)
+        inner_dialogue = InnerDialogueEngine(session)
+        dream_loop = AutonomousDreamLoop(
+            curiosity_engine=curiosity,
+            inner_dialogue_engine=inner_dialogue,
+            idle_threshold_sec=15.0,
+            check_interval_sec=5.0,
+        )
+        app.state.dream_loop = dream_loop
+        app.state.inner_dialogue = inner_dialogue
+        await dream_loop.start()
+        try:
+            yield
+        finally:
+            await dream_loop.stop()
+            session_manager.close_all()
 
     app = FastAPI(
         title="Synap Gateway",
@@ -1827,6 +1846,63 @@ def create_app(
             "error": report.error,
         }
 
+    @app.get("/api/dream/status")
+    async def dream_status() -> dict[str, Any]:
+        """Return the status of the autonomous dream loop."""
+        from reasoning.dream_loop import AutonomousDreamLoop
+        loop: AutonomousDreamLoop | None = getattr(app.state, "dream_loop", None)
+        if loop is None:
+            return {"status": "inactive"}
+        return {
+            "status": "running",
+            "is_idle": loop.is_idle(),
+            "idle_seconds": round(loop.idle_seconds, 1),
+            "idle_threshold_sec": loop.idle_threshold_sec,
+            "cycles_completed": loop.cycles_completed,
+        }
+
+    @app.post("/api/dream/cycle")
+    async def trigger_dream_cycle() -> dict[str, Any]:
+        """Manually trigger an autonomous cognitive dream cycle."""
+        from reasoning.dream_loop import AutonomousDreamLoop
+        loop: AutonomousDreamLoop | None = getattr(app.state, "dream_loop", None)
+        if loop is None:
+            return {"status": "error", "message": "Dream loop not initialized"}
+        report = await loop.step_cycle()
+        if report is None:
+            return {"status": "skipped", "message": "System is not idle"}
+        return {
+            "status": "ok",
+            "curiosity_explored": report.curiosity_explored,
+            "topic": report.curiosity_report.topic if report.curiosity_report else None,
+            "elapsed_ms": report.elapsed_ms,
+        }
+
+    @app.post("/api/dialectic/debate")
+    async def run_dialectic_debate(
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Execute an inner speech dialectic debate on a problem."""
+        problem = str(payload.get("problem", "")).strip()
+        context = str(payload.get("context", "")).strip()
+        universe_id = str(payload.get("universe_id", "")).strip() or None
+        if not problem:
+            raise HTTPException(status_code=400, detail="problem is required")
+        session = session_manager.session()
+        from reasoning.inner_dialogue import InnerDialogueEngine
+        engine = InnerDialogueEngine(session)
+        report = engine.conduct_dialogue(problem, context, parent_universe_id=universe_id)
+        return {
+            "problem": report.problem,
+            "ephemeral_universe_id": report.ephemeral_universe_id,
+            "challenged": report.challenged,
+            "turns_count": len(report.turns),
+            "turns": [{"role": t.role, "content": t.content, "verdict": t.verdict} for t in report.turns],
+            "distilled_resolution": report.distilled_resolution,
+            "dead_end_identified": report.dead_end_identified,
+            "elapsed_ms": report.elapsed_ms,
+        }
+
     @app.post("/api/universes/{universe_id}/rollback")
     async def rollback_universe(
         universe_id: str,
@@ -2145,6 +2221,10 @@ def create_app(
         x_synap_universe: str | None = Header(default=None),
         x_synap_turn_timeout: str | None = Header(default=None),
     ) -> Any:
+        loop = getattr(app.state, "dream_loop", None)
+        if loop is not None:
+            loop.record_activity()
+
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages list cannot be empty")
 

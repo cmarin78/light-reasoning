@@ -1087,6 +1087,57 @@ def _run_gateway_repl(
                             )
                         )
             continue
+        if user_input.startswith("/dialectic"):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                console.print(Text("\n  usage: /dialectic <problema o propuesta técnica para debatir internamente>\n", style="bold yellow"))
+                continue
+            prob = parts[1].strip()
+            console.print(Text(f"\n  🧠 Iniciando debate dialéctico interno en universo efímero sobre: '{prob}'...", style="bold magenta"))
+            res = _gateway_json(
+                "/api/dialectic/debate",
+                method="POST",
+                data={"problem": prob, "universe_id": current_universe},
+                url=gateway_url,
+            )
+            turns = res.get("turns") or []
+            for t in turns:
+                role = str(t.get("role", ""))
+                content = str(t.get("content", ""))
+                verdict = str(t.get("verdict", ""))
+                style = "bold green" if role == "PROPOSER" else ("bold red" if role == "SKEPTIC" else "bold cyan")
+                console.print(Text(f"\n  [{role} · {verdict}]:", style=style))
+                console.print(Text(f"  {content}\n"))
+            if res.get("dead_end_identified"):
+                console.print(Text(f"  ⚠️ Callejón sin salida detectado y registrado: {res.get('dead_end_identified')}\n", style="bold red"))
+            elapsed_ms = float(res.get("elapsed_ms", 0.0))
+            console.print(Text(f"  ✓ Resolución destilada ({elapsed_ms:.0f}ms):\n  {res.get('distilled_resolution')}\n", style="bold yellow"))
+            continue
+        if user_input.startswith("/dream"):
+            parts = user_input.split(maxsplit=1)
+            subcmd = parts[1].lower() if len(parts) > 1 else "status"
+            if subcmd == "cycle":
+                console.print(Text("\n  🌙 Forzando ciclo autónomo de ensueño cognitivo...", style="bold cyan"))
+                res = _gateway_json("/api/dream/cycle", method="POST", url=gateway_url)
+                if res.get("status") == "ok":
+                    topic_str = f" sobre '{res.get('topic')}'" if res.get("topic") else ""
+                    elapsed_d = float(res.get("elapsed_ms", 0.0))
+                    console.print(Text(f"\n  ✓ Ciclo completado{topic_str} en {elapsed_d:.0f}ms.\n", style="bold green"))
+                else:
+                    console.print(Text(f"\n  ℹ {res.get('message', 'Ciclo omitido')}\n", style="yellow"))
+            else:
+                res = _gateway_json("/api/dream/status", method="GET", url=gateway_url)
+                console.print(
+                    Text(
+                        f"\n  === Estado del Autonomous Dream Loop ===\n"
+                        f"  • Estado: {res.get('status')}\n"
+                        f"  • En reposo (idle): {res.get('is_idle')} ({res.get('idle_seconds')}s sin tráfico)\n"
+                        f"  • Umbral de reposo: {res.get('idle_threshold_sec')}s\n"
+                        f"  • Ciclos completados: {res.get('cycles_completed')}\n",
+                        style="bold cyan",
+                    )
+                )
+            continue
         if user_input == "/reflect":
             _consolidate_via_gateway(current_universe, console, gateway_url)
             continue
