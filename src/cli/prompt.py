@@ -163,7 +163,8 @@ def read_user_input(
         try:
             tokens: list[tuple[str, str]] = []
             if universe_id:
-                tokens.append(("class:prompt.frame", "\n╭─ "))
+                console.print()
+                tokens.append(("class:prompt.frame", "╭─ "))
                 tokens.append(("class:prompt.icon", " "))
                 tokens.append(("class:prompt.user", "you "))
                 tokens.append(("class:prompt.dim", f"· {universe_id} ─╮\n"))

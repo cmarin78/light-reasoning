@@ -176,7 +176,6 @@ def render_turn_telemetry(
         expand=False,
     )
     target.print(panel)
-    target.print()
 
 
 def render_tool_call_start(
