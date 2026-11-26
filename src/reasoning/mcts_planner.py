@@ -130,7 +130,9 @@ BRANCH_SYSTEM_PROMPT: Final[str] = (
     "objetivo del usuario, sin repetir las vias de las otras ramas.\n"
     "PROHIBIDO dar respuestas elusivas, frases vacias como 'buscar en linea' o "
     "generalidades teoricas. Proporciona arquitecturas, primitivas y mecanismos "
-    "concretos.\n"
+    "concretos: nombra los mecanismos exactos que usarias (por ejemplo buffers "
+    "lock-free, DMA, barreras de memoria, zero-copy, cachelines, pinning de "
+    "memoria) y justifica por que aceleran la via de datos.\n"
     "Responde UNICAMENTE con un objeto JSON valido, sin texto alrededor:\n"
     '{"approach": "resumen de la via explorada (una frase)", "answer": "la '
     'respuesta o el plan concreto con las primitivas exactas", "tool_calls": '

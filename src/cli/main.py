@@ -937,6 +937,14 @@ def _execute_host_command(command_str: str, console: Console) -> None:
         )
 
 
+        ("⚖️  Cluster Balance: ", "bold magenta"),
+        (
+            f"GPU absorbed {snapshot.gpu_tasks_absorbed} tasks | "
+            f"CPU absorbed {snapshot.cpu_tasks_absorbed} tasks | "
+            f"Effective speedup {snapshot.effective_speedup_ratio:.2f}x vs single worker | "
+            f"Prefix cache hit {snapshot.prefix_cache_hit_rate * 100:.1f}%",
+            "cyan",
+        ),
 def _run_gateway_single_turn(
     message: str,
     universe_id: str,
