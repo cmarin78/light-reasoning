@@ -113,16 +113,21 @@ class SlashCommandLexer(Lexer):
 #: Color styling for terminal prompt, commands, arguments, and completion dropdown
 SYNAP_PROMPT_STYLE: Final[Style] = Style.from_dict({
     "prompt": "bold #00d7ff",
-    "synap.command": "bold #ff00af",
+    "prompt.frame": "#6272a4",
+    "prompt.icon": "bold #50fa7b",
+    "prompt.user": "bold #f8f8f2",
+    "prompt.dim": "#6272a4",
+    "prompt.arrow": "bold #ff79c6",
+    "synap.command": "bold #ff79c6",
     "synap.command.unknown": "#ff5f5f italic",
     "synap.args": "#f8f8f2",
-    "synap.text": "#e0e0e0",
+    "synap.text": "#f8f8f2",
     "auto-suggestion": "#6272a4 italic",
-    "completion-menu.completion": "bg:#21222c #f8f8f2",
+    "completion-menu.completion": "bg:#282a36 #f8f8f2",
     "completion-menu.completion.current": "bg:#bd93f9 #282a36 bold",
-    "completion-menu.meta.completion": "bg:#191a21 #6272a4 italic",
+    "completion-menu.meta.completion": "bg:#21222c #6272a4 italic",
     "completion-menu.meta.completion.current": "bg:#bd93f9 #282a36 italic",
-    "scrollbar.background": "bg:#191a21",
+    "scrollbar.background": "bg:#21222c",
     "scrollbar.button": "bg:#44475a",
 })
 
@@ -151,11 +156,21 @@ def read_user_input(
     session: PromptSession[str] | None,
     console: Console,
     prompt_text: str = "you › ",
+    universe_id: str = "",
 ) -> str:
     """Read a line of user input, using prompt_toolkit if interactive, or fallback to standard input."""
     if session is not None and sys.stdin.isatty():
         try:
-            return session.prompt([("class:prompt", prompt_text)]).strip()
+            tokens: list[tuple[str, str]] = []
+            if universe_id:
+                tokens.append(("class:prompt.frame", "╭─ "))
+                tokens.append(("class:prompt.icon", " "))
+                tokens.append(("class:prompt.user", "you "))
+                tokens.append(("class:prompt.dim", f"· {universe_id} ─╮\n"))
+                tokens.append(("class:prompt.arrow", "╰─❯ "))
+            else:
+                tokens.append(("class:prompt", prompt_text))
+            return session.prompt(tokens).strip()
         except KeyboardInterrupt:
             raise
         except EOFError:

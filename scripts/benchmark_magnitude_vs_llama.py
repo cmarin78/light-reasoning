@@ -31,6 +31,7 @@ console = Console()
 
 DEFAULT_LLAMA_URL = "http://127.0.0.1:8081"
 DEFAULT_MAGNITUDE_URL = "http://127.0.0.1:10100/inference"
+DEFAULT_MAGNITUDE_MODEL = "local:qwen-qwen3.5-9b-q4_k_m:2da3c046cbed"
 
 WORKLOADS = [
     {
@@ -84,10 +85,11 @@ def query_streaming(
     prompt: str,
     max_tokens: int = 1024,
     temperature: float = 0.2,
+    model: str = "default",
 ) -> dict[str, Any]:
     """Execute a streaming chat completion turn and record TTFT, tok/s, and token counts."""
     payload = {
-        "model": "default",
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": True,
         "max_tokens": max_tokens,
@@ -124,7 +126,7 @@ def query_streaming(
                 choices = chunk.get("choices") or []
                 for choice in choices:
                     delta = choice.get("delta") or {}
-                    content = delta.get("content")
+                    content = delta.get("content") or delta.get("reasoning_content")
                     if content:
                         if tokens == 0:
                             ttft_ms = (time.perf_counter() - t0) * 1000.0
@@ -178,13 +180,20 @@ def check_health(url: str) -> bool:
         return False
 
 
-def run_benchmarks(llama_url: str, magnitude_url: str, output_file: str) -> None:
+def run_benchmarks(
+    llama_url: str,
+    magnitude_url: str,
+    output_file: str,
+    magnitude_model: str = DEFAULT_MAGNITUDE_MODEL,
+    llama_model: str = "default",
+) -> None:
     console.print()
     console.print(
         Panel(
             "[bold cyan]SYNAP INFERENCE ENGINE BENCHMARK[/bold cyan]\n"
             f"[dim]Comparing Baseline ([bold white]{llama_url}[/bold white]) vs. "
-            f"Magnitude ([bold white]{magnitude_url}[/bold white])[/dim]",
+            f"Magnitude ([bold white]{magnitude_url}[/bold white])[/dim]\n"
+            f"[dim]Magnitude Model: [bold green]{magnitude_model}[/bold green][/dim]",
             border_style="cyan",
         )
     )
@@ -200,11 +209,22 @@ def run_benchmarks(llama_url: str, magnitude_url: str, output_file: str) -> None
         console.print("[bold red]Error: Neither inference engine is accessible.[/bold red]")
         return
 
+    # Load existing results if present to allow separate benchmark runs
+    existing_results: dict[str, Any] = {}
+    if os.path.exists(output_file):
+        try:
+            with open(output_file, "r", encoding="utf-8") as fp:
+                existing_results = json.load(fp)
+        except Exception:
+            existing_results = {}
+
     results: dict[str, Any] = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "llama_url": llama_url,
         "magnitude_url": magnitude_url,
-        "workloads": {},
+        "magnitude_model": magnitude_model,
+        "llama_model": llama_model,
+        "workloads": existing_results.get("workloads", {}),
     }
 
     vram_start = get_vram_mb()
@@ -215,12 +235,15 @@ def run_benchmarks(llama_url: str, magnitude_url: str, output_file: str) -> None
         title = w["title"]
         console.print(f"[bold white]Evaluating Workload: {title}[/bold white]")
 
-        w_result: dict[str, Any] = {"title": title}
+        w_result: dict[str, Any] = results["workloads"].get(wid, {"title": title})
+        w_result["title"] = title
 
         # 1. Evaluate llama-server
         if llama_online:
             console.print("  → Running on llama-server...")
-            res_llama = query_streaming(llama_url, w["prompt"], max_tokens=w["max_tokens"])
+            res_llama = query_streaming(
+                llama_url, w["prompt"], max_tokens=w["max_tokens"], model=llama_model
+            )
             w_result["llama"] = res_llama
             console.print(
                 f"    [dim]Tokens: {res_llama.get('tokens')} | "
@@ -228,7 +251,7 @@ def run_benchmarks(llama_url: str, magnitude_url: str, output_file: str) -> None
                 f"TPS: {res_llama.get('tps')} tok/s | "
                 f"Peak VRAM: {res_llama.get('vram_peak_mb')} MiB[/dim]"
             )
-        else:
+        elif "llama" not in w_result:
             w_result["llama"] = {"status": "offline"}
 
         time.sleep(1)
@@ -236,7 +259,9 @@ def run_benchmarks(llama_url: str, magnitude_url: str, output_file: str) -> None
         # 2. Evaluate Magnitude
         if mag_online:
             console.print("  → Running on Magnitude...")
-            res_mag = query_streaming(magnitude_url, w["prompt"], max_tokens=w["max_tokens"])
+            res_mag = query_streaming(
+                magnitude_url, w["prompt"], max_tokens=w["max_tokens"], model=magnitude_model
+            )
             w_result["magnitude"] = res_mag
             console.print(
                 f"    [dim]Tokens: {res_mag.get('tokens')} | "
@@ -244,7 +269,7 @@ def run_benchmarks(llama_url: str, magnitude_url: str, output_file: str) -> None
                 f"TPS: {res_mag.get('tps')} tok/s | "
                 f"Peak VRAM: {res_mag.get('vram_peak_mb')} MiB[/dim]"
             )
-        else:
+        elif "magnitude" not in w_result:
             w_result["magnitude"] = {"status": "offline"}
 
         results["workloads"][wid] = w_result
@@ -293,6 +318,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark llama-server vs. Magnitude")
     parser.add_argument("--llama-url", default=DEFAULT_LLAMA_URL, help="llama-server endpoint URL")
     parser.add_argument("--magnitude-url", default=DEFAULT_MAGNITUDE_URL, help="Magnitude endpoint URL")
+    parser.add_argument("--magnitude-model", default=DEFAULT_MAGNITUDE_MODEL, help="Magnitude model ID")
+    parser.add_argument("--llama-model", default="default", help="llama-server model name")
     parser.add_argument(
         "--output",
         default="benchmark_magnitude_results.json",
@@ -300,7 +327,13 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    run_benchmarks(args.llama_url, args.magnitude_url, args.output)
+    run_benchmarks(
+        args.llama_url,
+        args.magnitude_url,
+        args.output,
+        magnitude_model=args.magnitude_model,
+        llama_model=args.llama_model,
+    )
 
 
 if __name__ == "__main__":

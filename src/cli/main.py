@@ -46,6 +46,10 @@ from cli.display import (
     print_metrics,
     render_markdown_stream,
     render_warning_banner,
+    render_tool_call_start,
+    render_tool_call_result,
+    render_turn_telemetry,
+    render_user_turn_header,
 )
 from cli.prompt import (
     create_interactive_prompt_session,
@@ -616,19 +620,15 @@ def _stream_gateway_turn(
 
                 event_type = event.get("type")
                 if event_type == "tool_call_start":
-                    tool = event.get("tool")
+                    tool = event.get("tool") or ""
                     args = event.get("arguments", {})
-                    console.print(
-                        f"\n[bold magenta]⚡ Invocando herramienta:[/bold magenta] "
-                        f"[bold cyan]{tool}[/bold cyan] [dim]{json.dumps(args, default=str)}[/dim]"
-                    )
+                    render_tool_call_start(tool, args, console)
                 elif event_type == "tool_call_result":
-                    tool = event.get("tool")
-                    status = event.get("status")
-                    dur = event.get("duration_ms")
-                    console.print(
-                        f"[dim]✓ {tool} completó en {dur}ms (status: {status})[/dim]\n"
-                    )
+                    tool = event.get("tool") or ""
+                    status = event.get("status") or "success"
+                    dur = event.get("duration_ms") or 0.0
+                    output = event.get("output")
+                    render_tool_call_result(tool, status, dur, output, console)
 
                 if "synap" in event and isinstance(event["synap"], dict):
                     last_synap_meta.update(event["synap"])
@@ -647,14 +647,18 @@ def _stream_gateway_turn(
         return
 
     if last_synap_meta:
-        ttft = last_synap_meta.get("ttft_ms", 0.0)
-        speed = last_synap_meta.get("tokens_per_sec", 0.0)
-        cached = "HIT" if last_synap_meta.get("prefix_cached") else "MISS"
-        console.print(
-            Text(
-                f"TTFT: {ttft:.0f}ms | Speed: {speed:.1f} tok/s | Prefix Cache: {cached} | Universe: {universe_id}",
-                style="dim white on grey23",
-            )
+        ttft = float(last_synap_meta.get("ttft_ms", 0.0))
+        speed = float(last_synap_meta.get("tokens_per_sec", 0.0))
+        cached = bool(last_synap_meta.get("prefix_cached", False))
+        tokens = int(last_synap_meta.get("total_tokens", 0))
+        render_turn_telemetry(
+            ttft_ms=ttft,
+            speed_tps=speed,
+            total_tokens=tokens,
+            universe_id=universe_id,
+            prefix_cached=cached,
+            model_name="Qwen 2.5 14B (GPU Master)",
+            console=console,
         )
 
 
@@ -907,7 +911,7 @@ def _run_gateway_repl(
     prompt_session = create_interactive_prompt_session()
     while True:
         try:
-            user_input = read_user_input(prompt_session, console)
+            user_input = read_user_input(prompt_session, console, universe_id=current_universe)
         except (EOFError, KeyboardInterrupt):
             console.print()
             return
@@ -1103,7 +1107,7 @@ def _run_repl(session: ChatSession, console: Console) -> None:
     prompt_session = create_interactive_prompt_session()
     while True:
         try:
-            user_input = read_user_input(prompt_session, console)
+            user_input = read_user_input(prompt_session, console, universe_id=current_universe)
         except (EOFError, KeyboardInterrupt):
             console.print()
             return
