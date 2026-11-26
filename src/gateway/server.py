@@ -490,15 +490,17 @@ class SessionManager:
 
 _STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"(?:"
-    r"¿(?:deseas|quieres|te\s+gustar[íi]a|procedo|comienzo|continuo|continuamos|seguimos|debo)\b"
-    r"|av[íi]same\b"
-    r"|dime\s+si\b"
-    r"|si\s+necesitas\s+ayuda\s+para\s+generar\b"
-    r"|puedes\s+seguir\s+el\s+mismo\s+proceso\b"
-    r"|shall\s+i\b"
-    r"|would\s+you\s+like\s+me\s+to\b"
-    r"|do\s+you\s+want\s+me\s+to\b"
-    r"|let\s+me\s+know\b"
+    r"¿(?:deseas|quieres|te\s+gustar[íi]a)\s+que\s+(?:contin[uú]e|siga|proceda|comience|avance|genere|revise)\b"
+    r"|¿(?:procedo|comienzo|contin[uú]o|continuamos|seguimos)\s+(?:con\s+)?(?:el\s+|la\s+)?(?:siguiente|pr[óo]xim[oa]|cap[íi]tulo|secci[óo]n|paso|parte|revisi[óo]n)\b"
+    r"|¿(?:comienzo|procedo)\s+con\s+el\s+paso\b"
+    r"|¿deseas\s+que\s+siga\b"
+    r"|¿(?:te\s+gustar[íi]a|deseas|quieres)\s+que\s+revise\s+(?:alg[uú]n\s+)?otro\s+archivo\b"
+    r"|si\s+necesitas\s+ayuda\s+para\s+generar\b.*?\b(?:deseas|quieres)\s+que\s+siga\b"
+    r"|puedes\s+seguir\s+el\s+mismo\s+proceso\s+para\s+cada\s+secci[óo]n\b"
+    r"|si\s+necesitas\s+(?:una\s+)?revisi[óo]n\s+m[áa]s\s+detallada\s+de\s+alg[uú]n\s+otro\s+archivo.*?,\s*av[íi]same\b"
+    r"|shall\s+i\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r"|would\s+you\s+like\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r"|do\s+you\s+want\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
     r"|should\s+i\s+proceed\b"
     r")"
     r".*?[.?!¿?]?\s*$",
@@ -665,6 +667,7 @@ async def _react_stream(
     # call share it, so a slow tool can never hang the worker forever.
     deadline = time.monotonic() + max(MIN_TURN_TIMEOUT_SECONDS, turn_timeout)
     stall_guards = 0
+    last_stall_text: str | None = None
     for iteration in range(max_iterations + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -757,8 +760,10 @@ async def _react_stream(
                 iteration < max_iterations
                 and stall_guards < MAX_STALL_GUARDS
                 and _is_premature_conversational_stall(clean_final)
+                and clean_final.strip() != last_stall_text
             ):
                 stall_guards += 1
+                last_stall_text = clean_final.strip()
                 session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
                 session.record_turn(
                     "USER",
