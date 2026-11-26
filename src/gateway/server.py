@@ -669,6 +669,28 @@ def _is_premature_conversational_stall(text: str) -> bool:
     return True
 
 
+_DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"(?:no\s+encontr[eé]\s+(?:resultados|informaci[oó]n)|no\s+(?:se\s+)?encontraron\s+resultados|no\s+results?\s+(?:were\s+)?found|no\s+espec[íi]ficos?\s+para)"
+    r".*?"
+    r"(?:puedes\s+visitar|te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|visita\s+sitios\s+web|consultar\s+sitios|you\s+can\s+(?:visit|check|search)|sitios\s+web\s+como)"
+    r"|"
+    r"(?:puedes\s+visitar|te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|visita\s+sitios\s+web|consultar\s+sitios|you\s+can\s+(?:visit|check|search)|sitios\s+web\s+como)"
+    r".*?"
+    r"(?:para\s+obtener\s+(?:m[aá]s\s+)?informaci[oó]n|to\s+get\s+(?:more\s+)?information|for\s+(?:more\s+)?information|noticias\s+sobre|secciones\s+dedicadas)"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_deflective_surrender(text: str) -> bool:
+    """Detect if the assistant gave up after a search and deflected to external websites."""
+    clean = text.strip()
+    if not clean or len(clean.split()) > 150:
+        return False
+    return bool(_DEFLECTION_PATTERNS.search(clean))
+
+
 def _tool_names(schemas: Sequence[Mapping[str, Any]] | None) -> tuple[str, ...]:
     """Return the function names declared by a client in its tool schemas."""
     names: list[str] = []
@@ -957,43 +979,60 @@ async def _react_stream(
                         yield _content_frame(
                             completion_id, created_time, model_name, clean_final
                         )
-            # Anti-Stall Guard: If the assistant yielded by asking the human if it should continue,
+            # Anti-Stall & Anti-Deflection Guard:
+            # If the assistant stalled by asking permission, or surrendered/deflected
+            # to external websites ('no encontré información, visita tales sitios'),
             # reject the premature surrender and inject an autonomous continuation directive.
-            # The guard is active for external orchestrators too: a turn that ends
-            # with a question is a turn that never reaches the goal judge, so the
-            # episode stops (observed: a 20-turn goal stuck at 0 turns). The guard
-            # never executes tools itself, so the external ownership of the tool
-            # loop is preserved.
+            is_stall = _is_premature_conversational_stall(clean_final)
+            is_deflection = _is_deflective_surrender(clean_final)
             if (
                 iteration < max_iterations
                 and stall_guards < MAX_STALL_GUARDS
-                and _is_premature_conversational_stall(clean_final)
+                and (is_stall or is_deflection)
                 and clean_final.strip() != last_stall_text
             ):
                 stall_guards += 1
                 last_stall_text = clean_final.strip()
                 session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
-                session.record_turn(
-                    "USER",
-                    "[DIRECTIVA DEL SISTEMA: La tarea solicitada no ha finalizado. No pidas confirmación ni preguntes si debes continuar. Procede inmediatamente a ejecutar la siguiente acción o herramienta para avanzar hacia el objetivo completo.]",
-                    universe_id,
-                )
-                yield _content_frame(
-                    completion_id,
-                    created_time,
-                    model_name,
-                    "\n\n*[Avanzando automáticamente a la siguiente etapa...]*\n\n",
-                )
+                if is_deflection:
+                    directive = (
+                        "[DIRECTIVA DEL SISTEMA: La respuesta anterior fue una deflección de tarea no permitida ('no encontré resultados, visita sitios web'). "
+                        "Está TERMINANTEMENTE PROHIBIDO delegar la investigación al usuario o rendirse ante búsquedas vacías. "
+                        "Tienes la obligación de entregar el análisis solicitado estructurándolo en 3 o 4 facetas o ejes analíticos clave, "
+                        "recurriendo a tu conocimiento intrínseco y conceptos consolidados. Procede de inmediato a entregar el análisis completo.]"
+                    )
+                    yield _content_frame(
+                        completion_id,
+                        created_time,
+                        model_name,
+                        "\n\n*[Rechazando deflección: procediendo a sintetizar el análisis multidimensional...]*\n\n",
+                    )
+                else:
+                    directive = (
+                        "[DIRECTIVA DEL SISTEMA: La tarea solicitada no ha finalizado. No pidas confirmación ni preguntes si debes continuar. "
+                        "Procede inmediatamente a ejecutar la siguiente acción o herramienta para avanzar hacia el objetivo completo.]"
+                    )
+                    yield _content_frame(
+                        completion_id,
+                        created_time,
+                        model_name,
+                        "\n\n*[Avanzando automáticamente a la siguiente etapa...]*\n\n",
+                    )
+                session.record_turn("USER", directive, universe_id)
                 prepared = session.prepare_turn(user_text, universe_id)
                 continue
 
-            if stall_guards >= MAX_STALL_GUARDS and _is_premature_conversational_stall(clean_final):
-                # The guard budget is spent: hand the turn back with an
-                # actionable instruction instead of spinning until the deadline.
-                clean_final = (
-                    "La tarea continua: ejecuta la siguiente accion o herramienta "
-                    "sin pedir confirmacion al usuario."
-                )
+            if stall_guards >= MAX_STALL_GUARDS:
+                if is_deflection:
+                    clean_final = (
+                        "Estructura y entrega el análisis solicitado a partir de tu conocimiento intrínseco "
+                        "en lugar de sugerir búsquedas externas."
+                    )
+                elif is_stall:
+                    clean_final = (
+                        "La tarea continua: ejecuta la siguiente accion o herramienta "
+                        "sin pedir confirmacion al usuario."
+                    )
             session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
             break
 

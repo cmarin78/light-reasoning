@@ -74,7 +74,10 @@ SYSTEM_MANIFEST: Final[str] = (
     "Do NOT touch or pre-create empty placeholder files before writing (to avoid triggering overwrite safety guards). "
     "For books, large documents, or multi-step goals, NEVER stop after one chapter or step to ask for permission; "
     "persistently chain tool calls or run an automated generator script until the entire goal is completed on disk.\n"
-    "Astute economy: For massive codebases (>100 files), triage by maps, test suites, and docs before targeted inspection."
+    "Astute economy: For massive codebases (>100 files), triage by maps, test suites, and docs before targeted inspection.\n"
+    "Search distillation: web_search queries must NEVER be full conversational sentences or user prompts verbatim; distill queries into 3-5 keyword-dense, factual terms (e.g. key entities, nouns, dates).\n"
+    "Anti-deflection & Fallback: NEVER surrender or deflect user inquiries with 'no encontré información, visita tal sitio web/fuente'. If tool observations return empty or partial results, immediately synthesize an authoritative, structured analytical response from your intrinsic knowledge and relational concepts, explicit about the conceptual axes.\n"
+    "Faceted decomposition: When answering open-ended research, analysis, or evaluation inquiries across any domain, autonomously decompose the inquiry into 3-4 structured thematic facets before concluding."
 )
 
 #: Dimensionality of the concept embeddings.

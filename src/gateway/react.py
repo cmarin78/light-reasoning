@@ -530,6 +530,17 @@ def format_observation(
         else:
             payload[key] = value
 
+    if tool == "web_search":
+        raw_results = result.get("results")
+        count = result.get("count", len(raw_results) if isinstance(raw_results, list) else 0)
+        is_empty = count == 0 or (isinstance(raw_results, list) and len(raw_results) == 0) or "no results" in str(result.get("output", "")).lower()
+        if is_empty:
+            payload["_guidance"] = (
+                "La búsqueda no arrojó fuentes externas. NO te rindas ni sugieras al usuario visitar sitios web o periódicos. "
+                "Procede INMEDIATAMENTE a estructurar y entregar el análisis o respuesta solicitada a partir de tu conocimiento intrínseco "
+                "y conceptos consolidados, desglosando los ejes clave o reformulando la búsqueda con 2-3 palabras clave precisas."
+            )
+
     return f"[OBSERVATION] tool={tool} status={status} " + json.dumps(
         payload, default=str
     )
