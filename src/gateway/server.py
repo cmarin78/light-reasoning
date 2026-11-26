@@ -165,6 +165,43 @@ DEEP_EXPLORATION_DIRECTIVE: Final[str] = (
     "continua hasta completar la tarea.]"
 )
 
+
+def _mcts_scaffold(outcome: MCTSResult) -> str:
+    """Return the epistemic scaffold of a winning branch.
+
+    The scaffold carries the hypothesis of the branch as *material to develop*,
+    never as an answer to repeat: the master model must turn it into a
+    definitive answer with the rigour of a 14B engineer. The raw draft of the
+    3B branch is deliberately **not** recorded as an assistant turn, because it
+    would anchor the master to a shallow draft.
+    """
+    winner = outcome.winner
+    if winner is None:
+        return ""
+    strategy = winner.strategy.split(":")[0].strip()
+    return (
+        f"[Exploración MCTS previa - Estrategia ganadora: {strategy}]\n"
+        f"Hipótesis evaluada: {winner.approach}\n"
+        f"Puntos clave explorados: {winner.answer}\n"
+        "Directiva de síntesis: Desarrolla la respuesta definitiva con máximo "
+        "rigor técnico, primitivas exactas de hardware/código y justificación "
+        "causal. Prohibido usar evasivas o recomendar buscar en la web."
+    )
+
+
+def _mcts_banner(outcome: MCTSResult) -> str:
+    """Return the banner that announces the MCTS exploration to the client."""
+    winner = outcome.winner
+    if winner is None:
+        return ""
+    strategy = winner.strategy.split(":")[0].strip()
+    return (
+        "\n\n*[Exploración profunda MCTS: rama '"
+        f"{strategy}' ganadora evaluada en CPU ({outcome.elapsed_ms:.0f}ms) · "
+        "Sintetizando en GPU Master...]*\n\n"
+    )
+
+
 #: Directory holding the embedded single page application.
 STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
 
@@ -725,7 +762,9 @@ async def _explore_branches(
     path it already had.
     """
     try:
-        return await run_deep_exploration(planner, problem, context, trigger=trigger)
+        outcome = await run_deep_exploration(
+            planner, problem, context, trigger=trigger
+        )
     except Exception as exc:  # noqa: BLE001 - the turn survives a failed search
         logger.warning("the deep exploration failed: %s", exc)
         return MCTSResult(
@@ -736,6 +775,18 @@ async def _explore_branches(
             elapsed_ms=0.0,
             trigger=trigger,
         )
+    if not outcome.ok:
+        # No branch produced a usable answer: the turn keeps its linear path
+        # and the operator sees why the scaffold is missing.
+        failures = [
+            leaf.error or "sin respuesta" for leaf in outcome.leaves if leaf.error
+        ]
+        logger.warning(
+            "the deep exploration produced no winner after %.0fms: %s",
+            outcome.elapsed_ms,
+            "; ".join(failures) or "ninguna rama respondio",
+        )
+    return outcome
 
 
 async def _react_stream(
@@ -799,19 +850,21 @@ async def _react_stream(
     deep_exploration_done = False
     if planner is not None:
         # The user asked for a deep exploration: the branches run before the
-        # first generation, so the model reads the winning trajectory.
+        # first generation, so the master reads the winning hypothesis as a
+        # scaffold (never as a draft to repeat).
         outcome = await _explore_branches(
             planner, user_text, "", trigger="deep"
         )
         deep_exploration_done = True
         if outcome.ok:
-            session.record_turn("ASSISTANT", outcome.answer, universe_id)
+            scaffold = _mcts_scaffold(outcome)
+            session.record_turn("USER", scaffold, universe_id)
             session.record_turn("USER", DEEP_EXPLORATION_DIRECTIVE, universe_id)
             yield _content_frame(
                 completion_id,
                 created_time,
                 model_name,
-                "\n\n*[Exploracion profunda: la rama ganadora se ha integrado]*\n\n",
+                _mcts_banner(outcome),
             )
             prepared = session.prepare_turn(user_text, universe_id)
     for iteration in range(max_iterations + 1):
@@ -1096,13 +1149,14 @@ async def _react_stream(
                 planner, problem, "\n".join(failure_details), trigger="failure"
             )
             if outcome.ok:
-                session.record_turn("ASSISTANT", outcome.answer, universe_id)
+                scaffold = _mcts_scaffold(outcome)
+                session.record_turn("USER", scaffold, universe_id)
                 session.record_turn("USER", DEEP_EXPLORATION_DIRECTIVE, universe_id)
                 yield _content_frame(
                     completion_id,
                     created_time,
                     model_name,
-                    "\n\n*[La via lineal ha fallado; exploracion paralela en curso...]*\n\n",
+                    _mcts_banner(outcome),
                 )
                 prepared = session.prepare_turn(user_text, universe_id)
                 consecutive_tool_failures = 0

@@ -20,6 +20,7 @@ import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -30,7 +31,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from multiverse.engine import MultiverseEngine  # noqa: E402
 from reasoning.mcts_planner import (  # noqa: E402
     BRANCH_FAILURE_THRESHOLD,
+    BranchLeaf,
     MCTSPlanner,
+    MCTSResult,
     branch_universe_id,
     should_branch,
     tool_requirements,
@@ -150,9 +153,11 @@ def test_the_branches_are_real_universes_in_kuzudb(graph: Any) -> None:
     for metadata in session.forked.values():
         assert metadata is not None
         assert metadata["parent_universe_id"] == "univ-default"
-    # Each branch recorded its own trajectory inside its own universe.
+    # Each branch recorded its own trajectory inside its own universe, and
+    # nothing reached the universe of the user.
     recorded = {universe for _role, _content, universe in session.turns}
-    assert "univ-default" in recorded
+    assert recorded == {leaf.universe_id for leaf in result.leaves}
+    assert "univ-default" not in recorded
 
 
 def test_the_branches_run_concurrently(graph: Any) -> None:
@@ -305,14 +310,16 @@ def test_the_dead_branches_are_pruned_and_the_winner_is_consolidated(graph: Any)
     for universe_id in result.pruned_universes:
         assert graph.fetch_universe_metadata(universe_id) is None
     assert len(result.pruned_universes) == 2
-    # The winner survives and the trajectory is consolidated in the parent.
+    # The winner survives and its lineage is consolidated in the parent.
     assert graph.fetch_universe_metadata(result.winner.universe_id) is not None
-    consolidated = [
+    # The raw draft of the 3B branch never reaches the history of the user as
+    # an assistant turn: it would anchor the master model to a shallow draft.
+    assistant_turns = [
         content
         for role, content, universe in session.turns
         if universe == "univ-default" and role == "ASSISTANT"
     ]
-    assert any("causa raiz" in content for content in consolidated)
+    assert not any("causa raiz" in content for content in assistant_turns)
     # The consolidation is documented as a decision of the parent universe.
     decisions = graph.fetch_decisions("univ-default")
     assert any("MCTS" in decision["summary"] for decision in decisions)
@@ -437,3 +444,196 @@ def test_the_orchestrator_recovers_a_failed_chapter_with_a_branch(graph: Any) ->
         recovered = orchestrator._explore_alternative(task, plan)
 
     assert "rama paralela" in recovered
+
+
+# --------------------------------------------------------------------------
+# 6. Anti-Fluff Gate
+# --------------------------------------------------------------------------
+def test_an_evasive_answer_is_penalised(graph: Any) -> None:
+    """A branch that dodges the question can never win the search."""
+    session = FakeSession(graph)
+    planner = MCTSPlanner(session=session, branch_count=2, timeout_sec=5.0)
+    objective = "explica como reducir la latencia de inferencia con kv cache"
+
+    evasive = BranchLeaf(
+        index=0,
+        universe_id="univ-mcts-x-branch-0",
+        name="branch 0",
+        strategy="DIAGNOSTICO: identifica la causa raiz del fallo",
+        answer=(
+            "Para obtener más detalles te recomiendo buscar en línea guías y "
+            "ejemplos sobre el tema, depende de tu caso concreto."
+        ),
+    )
+    concrete = BranchLeaf(
+        index=1,
+        universe_id="univ-mcts-x-branch-1",
+        name="branch 1",
+        strategy="ALTERNATIVA: rehaz el paso por un camino distinto",
+        answer=(
+            "Para reducir la latencia de inferencia con kv cache: reutiliza el "
+            "prefijo cacheado del sistema, fija el bloque de prompts y "
+            "desplaza el prefill al contexto compartido entre turnos."
+        ),
+    )
+
+    evasive_score = planner.score_leaf(evasive, objective)
+    concrete_score = planner.score_leaf(concrete, objective)
+
+    assert evasive_score.cop_out == 0.7
+    assert concrete_score.cop_out == 0.0
+    assert concrete_score.total > evasive_score.total + 0.5
+    # The evasive branch cannot even reach the floor of the value function.
+    assert evasive_score.total < 0.1
+
+
+def test_the_cop_out_detection_ignores_case_and_accents(graph: Any) -> None:
+    """A branch that writes the evasion without accents is still penalised."""
+    session = FakeSession(graph)
+    planner = MCTSPlanner(session=session, branch_count=1, timeout_sec=5.0)
+    assert planner.cop_out_penalty("Te recomiendo BUSCAR EN LINEA") > 0.0
+    assert planner.cop_out_penalty("consultar la documentacion") > 0.0
+    assert planner.cop_out_penalty("como modelo de lenguaje no puedo") > 0.0
+    assert planner.cop_out_penalty("usa un buffer lock-free con DMA") == 0.0
+
+
+def test_the_branch_prompt_forbids_the_evasions(graph: Any) -> None:
+    """The branch contract forbids the evasive answers."""
+    session = FakeSession(graph)
+    planner = MCTSPlanner(session=session, branch_count=1, timeout_sec=5.0)
+    payload = planner.build_payload("problema", "", planner.strategies[0])
+    system = payload["messages"][0]["content"]
+    assert "PROHIBIDO" in system
+    assert "buscar en linea" in system
+
+
+# --------------------------------------------------------------------------
+# 7. Epistemic scaffold
+# --------------------------------------------------------------------------
+class FakePlanner:
+    """A planner that returns a fixed search result."""
+
+    def __init__(self, outcome: MCTSResult) -> None:
+        self.outcome = outcome
+
+    async def explore(
+        self,
+        problem: str,
+        context: str = "",
+        *,
+        trigger: str = "",
+        parent_universe_id: str | None = None,
+    ) -> MCTSResult:
+        """Return the canned search result."""
+        return self.outcome
+
+
+class FakeStreamSession:
+    """The session surface used by the ReAct loop."""
+
+    def __init__(self) -> None:
+        self.universe_id = "univ-default"
+        self.turns: list[tuple[str, str]] = []
+        self.offline_simulation = False
+        self.client = SimpleNamespace(last_tool_calls=[])
+
+    def record_turn(self, role: str, content: str, universe_id: str | None = None) -> None:
+        """Record a turn."""
+        self.turns.append((role, content))
+
+    def prepare_turn(self, user_text: str, universe_id: str | None = None) -> Any:
+        """Return a prepared turn."""
+        return SimpleNamespace(
+            prompt="PROMPT",
+            user_text=user_text,
+            universe_id=universe_id or "univ-default",
+            warnings=[],
+            zone_counts={"total_tokens": 10},
+            fast_path_ms=1.0,
+            procedural_heuristics=[],
+        )
+
+    async def stream_raw(
+        self,
+        prompt: str,
+        max_tokens: int = 256,
+        temperature: float = 0.2,
+        tools: Any = None,
+    ) -> Any:
+        """Yield the final answer of the master."""
+        yield "respuesta definitiva del master"
+
+    def known_universes(self) -> list[str]:
+        """Return the universes of the session."""
+        return ["univ-default"]
+
+
+def test_the_scaffold_replaces_the_raw_draft_in_the_history() -> None:
+    """The 3B draft never becomes an assistant turn: the master gets a scaffold."""
+    from gateway.server import _mcts_banner, _mcts_scaffold, _react_stream
+
+    winner = BranchLeaf(
+        index=0,
+        universe_id="univ-mcts-x-branch-0",
+        name="branch 0",
+        strategy="DIAGNOSTICO: identifica la causa raiz del fallo",
+        approach="el cuello de botella es el prefill del contexto",
+        answer="usa un buffer lock-free con DMA y barreras de memoria",
+        score=0.8,
+    )
+    outcome = MCTSResult(
+        parent_universe_id="univ-default",
+        leaves=(winner,),
+        winner=winner,
+        pruned_universes=("univ-mcts-x-branch-1",),
+        elapsed_ms=1234.0,
+        trigger="deep",
+    )
+
+    scaffold = _mcts_scaffold(outcome)
+    assert scaffold.startswith("[Exploración MCTS previa - Estrategia ganadora: DIAGNOSTICO]")
+    assert "Hipótesis evaluada: el cuello de botella es el prefill" in scaffold
+    assert "buffer lock-free con DMA" in scaffold
+    assert "Prohibido usar evasivas" in scaffold
+
+    banner = _mcts_banner(outcome)
+    assert "rama 'DIAGNOSTICO' ganadora" in banner
+    assert "1234ms" in banner
+
+    session = FakeStreamSession()
+    frames: list[str] = []
+
+    async def run() -> None:
+        async for frame in _react_stream(
+            session,
+            session.prepare_turn("explica el cuello de botella"),
+            "univ-default",
+            "synap-reasoning-engine",
+            "chatcmpl-test",
+            1700000000,
+            256,
+            0.2,
+            None,
+            3,
+            None,
+            "",
+            False,
+            60.0,
+            True,
+        ):
+            frames.append(frame)
+
+    with patch("gateway.server._build_mcts_planner", return_value=FakePlanner(outcome)):
+        asyncio.run(run())
+
+    # The raw draft of the branch is not in the history as an assistant turn.
+    assistant_turns = [content for role, content in session.turns if role == "ASSISTANT"]
+    assert not any("lock-free con DMA" in content for content in assistant_turns)
+    # The scaffold reaches the master exactly once, as a user directive.
+    scaffolds = [
+        content for _role, content in session.turns if "Exploración MCTS previa" in content
+    ]
+    assert len(scaffolds) == 1
+    assert "buffer lock-free con DMA" in scaffolds[0]
+    # The client is told that the master is synthesising the answer.
+    assert any("Sintetizando en GPU Master" in frame for frame in frames)

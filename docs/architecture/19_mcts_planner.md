@@ -67,12 +67,28 @@ La suma ponderada es la puntuación de la hoja. Una hoja que no produjo
 respuesta puntúa `0`; una hoja que agotó su presupuesto multiplica su
 puntuación por `TIMEOUT_SCORE_FACTOR`.
 
+### 1.3.b Anti-Fluff Gate (penalización por evasivas)
+
+Una rama que responde *"te recomiendo buscar en línea guías y ejemplos"* no ha
+resuelto nada: es una evasión vestida de respuesta. La función de valor la
+detecta y la penaliza severamente.
+
+| Elemento | Valor |
+| :--- | :--- |
+| `COP_OUT_PATTERNS` | «buscar en línea», «buscar en internet», «consultar la documentación», «depende de tu caso», «depende del caso», «para obtener más detalles», «busca en la web», «como modelo de lenguaje». |
+| `COP_OUT_PENALTY` | `0.7` **restado** al total (el máximo posible es `1.0`, así que una evasiva con cobertura perfecta del objetivo queda en `0.3`). |
+| Comparación | Sin distinguir mayúsculas y **sin distinguir acentos**: «buscar en linea» es tan evasiva como «buscar en línea». |
+| Contrato de la rama | `BRANCH_SYSTEM_PROMPT` prohíbe explícitamente las respuestas elusivas y exige *arquitecturas, primitivas y mecanismos concretos*. |
+
+El resultado aparece en `BranchScore.cop_out` y en `leaf.score_parts`, así que
+la penalización es observable en la telemetría de la búsqueda.
+
 ### 1.4 Consolidación y poda
 
-1. **Consolidación**: la respuesta de la ganadora se registra como turno
-   `ASSISTANT` en el universo del usuario y como nodo `Decision` del universo
-   padre (con la estrategia, la puntuación y sus partes), de modo que la
-   trayectoria consolidada queda en la genealogía del grafo.
+1. **Consolidación**: la **genealogía** de la ganadora se registra como nodo
+   `Decision` del universo padre (con la estrategia, la puntuación y sus
+   partes). El **borrador crudo del 3B no se graba** como turno `ASSISTANT`:
+   anclaría al master a un borrador superficial (ver §2.1).
 2. **Poda**: cada rama perdedora se elimina del grafo con
    `KuzuGraphEngine.delete_universe()`, que borra el universo, sus decisiones y
    sus eventos épicos. Los conceptos que activó la rama **sobreviven**: son del
@@ -82,7 +98,33 @@ puntuación por `TIMEOUT_SCORE_FACTOR`.
 
 ## 2. Integración
 
-### 2.1 Bucle ReAct (`src/gateway/react.py` + `src/gateway/server.py`)
+### 2.1 El MCTS como scaffold epistémico (`src/gateway/server.py`)
+
+El resultado de la rama ganadora **no** se entrega al master como respuesta
+grabada: se entrega como *scaffold epistémico*, una directiva de contexto que
+el master 14B debe desarrollar:
+
+```
+[Exploración MCTS previa - Estrategia ganadora: DIAGNOSTICO]
+Hipótesis evaluada: el cuello de botella es el prefill del contexto
+Puntos clave explorados: usa un buffer lock-free con DMA y barreras de memoria
+Directiva de síntesis: Desarrolla la respuesta definitiva con máximo rigor
+técnico, primitivas exactas de hardware/código y justificación causal.
+Prohibido usar evasivas o recomendar buscar en la web.
+```
+
+El scaffold se registra como turno `USER` (una directiva), nunca como turno
+`ASSISTANT`: el historial del usuario queda **sin borradores espurios del 3B**
+y el master sintetiza desde cero con la hipótesis como material.
+
+El cliente ve el avance de la exploración:
+
+```
+*[Exploración profunda MCTS: rama 'DIAGNOSTICO' ganadora evaluada en CPU
+(1234ms) · Sintetizando en GPU Master...]*
+```
+
+### 2.2 Bucle ReAct (`src/gateway/react.py` + `src/gateway/server.py`)
 
 | Disparador | Comportamiento |
 | :--- | :--- |
@@ -100,7 +142,7 @@ La política vive en `react.py` (`DEEP_THINK_DIRECTIVE`, `detect_deep_exploratio
 `strip_deep_directive`, `should_branch`, `run_deep_exploration`), de modo que el
 módulo de parseo sigue siendo verificable sin tocar la red.
 
-### 2.2 Modo autónomo `/goal` (`src/reasoning/goal_orchestrator.py`)
+### 2.3 Modo autónomo `/goal` (`src/reasoning/goal_orchestrator.py`)
 
 `GoalOrchestrator` acepta un `mcts_planner` opcional. Cuando un capítulo
 falla en **todos** los endpoints (GPU master y pool de CPU), el orquestador no
@@ -108,7 +150,7 @@ lo abandona: explora vías alternativas para ese capítulo y escribe en disco el
 contenido de la rama ganadora. Sin planificador el objetivo conserva su
 comportamiento lineal.
 
-### 2.3 CLI (`src/cli/main.py`)
+### 2.4 CLI (`src/cli/main.py`)
 
 - `synap chat --mcts`: pide una exploración profunda. En modo gateway envía
   `deep_exploration: true`; en modo local construye el planificador sobre la
@@ -120,22 +162,33 @@ comportamiento lineal.
 
 ## 3. Verificación
 
-`tests/test_mcts_planner.py` (12 pruebas) cubre:
+`tests/test_mcts_planner.py` (17 pruebas) cubre:
 
 1. **Ramificación real**: las `K` ramas son universos de KùzuDB con su
    genealogía (`parent_universe_id`), y las ramas se ejecutan **concurrentes**
-   (se comprueba el solapamiento real de las peticiones).
+   (se comprueba el solapamiento real de las peticiones). Nada de lo que ocurre
+   en una rama llega al universo del usuario.
 2. **Poda y selección**: la rama que cubre el objetivo gana; las perdedoras
-   desaparecen del grafo; la ganadora sobrevive y su respuesta queda
-   consolidada en el universo del usuario con su `Decision` correspondiente.
+   desaparecen del grafo; la ganadora sobrevive y su **genealogía** queda
+   consolidada en el universo del usuario con su `Decision` correspondiente
+   (su borrador crudo **no** se graba).
 3. **Tolerancia a timeouts**: un slot que nunca responde no rompe la búsqueda
    (la hoja queda marcada `timed_out`, puntúa menos y se poda); un pool
    completamente muerto devuelve la búsqueda sin ganadora en lugar de
    propagar la excepción.
 4. **Función de valor**: una herramienta inexistente baja la factibilidad; un
    dead-end registrado en la rama baja la libertad de dead-ends.
-5. **Integración**: la política de dos fallos, la directiva `/think:deep` y la
-   recuperación de un capítulo fallido por el orquestador.
+5. **Anti-Fluff Gate**: una rama evasiva («te recomiendo buscar en línea») es
+   penalizada con `0.7` y queda por debajo de `0.1` frente a una rama con
+   solución técnica concreta (> 0.5 de diferencia); la detección ignora
+   mayúsculas y acentos; el contrato de la rama prohíbe las evasivas.
+6. **Scaffold epistémico**: el borrador del 3B **no** aparece como turno
+   `ASSISTANT` en el historial; el scaffold llega al master **exactamente
+   una vez** como directiva `USER`, con la estrategia, la hipótesis, los
+   puntos clave y la directiva de síntesis; el cliente recibe el banner de
+   «Sintetizando en GPU Master».
+7. **Integración**: la política de dos fallos, las directivas `/think:deep` y
+   `/think`, y la recuperación de un capítulo fallido por el orquestador.
 
-Gates: `mypy --strict src/ tests/` sin errores y `pytest -q` con 326 pruebas
+Gates: `mypy --strict src/ tests/` sin errores y `pytest -q` con 343 pruebas
 verdes.

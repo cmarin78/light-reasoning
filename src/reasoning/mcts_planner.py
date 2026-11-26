@@ -27,6 +27,7 @@ import hashlib
 import json
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -63,7 +64,12 @@ DEFAULT_BRANCH_COUNT: Final[int] = 3
 MAX_BRANCH_COUNT: Final[int] = 8
 
 #: Wall-clock budget of a single branch.
-DEFAULT_BRANCH_TIMEOUT_SEC: Final[float] = 45.0
+#:
+#: The CPU pool is shared: a loaded pool can serve a branch in 45 s instead
+#: of the 20 s it takes when it is idle. The budget is wide enough for the
+#: branch to survive a loaded pool, because a branch that times out leaves
+#: the turn without an epistemic scaffold.
+DEFAULT_BRANCH_TIMEOUT_SEC: Final[float] = 120.0
 
 #: Concurrent slots of the CPU worker pool.
 DEFAULT_SLOT_CAPACITY: Final[int] = 4
@@ -77,8 +83,23 @@ WEIGHT_OBJECTIVE: Final[float] = 0.5
 #: Weight of the dead-end freedom in the value function.
 WEIGHT_DEAD_END: Final[float] = 0.3
 
-#: Weight of the tool feasibility in the value function.
+#: Fraction of the score that survives when the branch is normalised.
 WEIGHT_TOOL: Final[float] = 0.2
+
+#: Patterns of an evasive answer ("cop-out") that carries no engineering value.
+COP_OUT_PATTERNS: Final[tuple[str, ...]] = (
+    "buscar en línea",
+    "buscar en internet",
+    "consultar la documentación",
+    "depende de tu caso",
+    "depende del caso",
+    "para obtener más detalles",
+    "busca en la web",
+    "como modelo de lenguaje",
+)
+
+#: Severe penalty applied to a branch that answered with an evasion.
+COP_OUT_PENALTY: Final[float] = 0.7
 
 #: Fraction of the score a leaf keeps when its slot timed out.
 TIMEOUT_SCORE_FACTOR: Final[float] = 0.25
@@ -107,10 +128,13 @@ BRANCH_STRATEGIES: Final[tuple[str, ...]] = (
 BRANCH_SYSTEM_PROMPT: Final[str] = (
     "Eres una rama de busqueda de Synap. Resuelves UNA VIA concreta hacia el "
     "objetivo del usuario, sin repetir las vias de las otras ramas.\n"
+    "PROHIBIDO dar respuestas elusivas, frases vacias como 'buscar en linea' o "
+    "generalidades teoricas. Proporciona arquitecturas, primitivas y mecanismos "
+    "concretos.\n"
     "Responde UNICAMENTE con un objeto JSON valido, sin texto alrededor:\n"
-    '{"approach": "resumen de la via explorada (una frase)", "answer": "la respuesta '
-    'o el plan concreto", "tool_calls": [{"name": "nombre_de_la_herramienta", '
-    '"arguments": {}}]}\n'
+    '{"approach": "resumen de la via explorada (una frase)", "answer": "la '
+    'respuesta o el plan concreto con las primitivas exactas", "tool_calls": '
+    '[{"name": "nombre_de_la_herramienta", "arguments": {}}]}\n'
     "El campo tool_calls solo incluye las herramientas que realmente hacen "
     "falta; si no hace falta ninguna, deja la lista vacia. Cada llamada debe "
     "usar una herramienta existente y argumentos validos."
@@ -200,6 +224,8 @@ class BranchScore:
     objective_consistency: float
     dead_end_freedom: float
     tool_feasibility: float
+    #: Penalty applied to the leaf for an evasive answer (0.0 when concrete).
+    cop_out: float = 0.0
 
     def as_dict(self) -> dict[str, float]:
         """Return the score and its parts as a flat mapping."""
@@ -208,6 +234,7 @@ class BranchScore:
             "objective_consistency": self.objective_consistency,
             "dead_end_freedom": self.dead_end_freedom,
             "tool_feasibility": self.tool_feasibility,
+            "cop_out": self.cop_out,
         }
 
 
@@ -293,6 +320,12 @@ def tool_requirements(
                 required = [str(key) for key in raw_required]
         requirements[name] = {"required": required}
     return requirements
+
+
+def _strip_accents(text: str) -> str:
+    """Return the text without its diacritics."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
 
 
 def _tokens(text: str) -> set[str]:
@@ -587,6 +620,11 @@ class MCTSPlanner:
             + WEIGHT_DEAD_END * freedom
             + WEIGHT_TOOL * feasibility
         )
+        # Anti-Fluff Gate: an evasive answer ("buscar en línea", "depende de tu
+        # caso") carries no engineering value, so it can never win the search.
+        cop_out = self.cop_out_penalty(leaf.answer)
+        if cop_out > 0.0:
+            total = max(0.0, total - cop_out)
         if leaf.timed_out:
             total *= TIMEOUT_SCORE_FACTOR
         return BranchScore(
@@ -594,7 +632,23 @@ class MCTSPlanner:
             objective_consistency=consistency,
             dead_end_freedom=freedom,
             tool_feasibility=feasibility,
+            cop_out=cop_out,
         )
+
+    @staticmethod
+    def cop_out_penalty(text: str) -> float:
+        """Return the penalty of an evasive answer (0.0 when it is concrete).
+
+        The comparison ignores the case and the accents: a branch that writes
+        *"buscar en linea"* is as evasive as one that writes *"buscar en línea"*.
+        """
+        if not text:
+            return 0.0
+        normalized = _strip_accents(text).lower()
+        for pattern in COP_OUT_PATTERNS:
+            if _strip_accents(pattern).lower() in normalized:
+                return COP_OUT_PENALTY
+        return 0.0
 
     def _dead_end_freedom(self, leaf: BranchLeaf) -> float:
         """Return how free the leaf is from the failures recorded in KùzuDB."""
@@ -667,11 +721,14 @@ class MCTSPlanner:
             pass
 
     def _consolidate(self, winner: BranchLeaf, parent_universe_id: str) -> None:
-        """Merge the trajectory of the winner into the user's universe."""
-        try:
-            self.session.record_turn("ASSISTANT", winner.answer, parent_universe_id)
-        except Exception:  # noqa: BLE001 - a missing buffer never kills the search
-            pass
+        """Merge the trajectory of the winner into the user's universe.
+
+        The raw answer of the branch (a 3B draft) is **not** recorded as an
+        assistant turn: it would anchor the master model to a shallow draft.
+        The lineage of the winning branch is recorded as a decision, and the
+        caller decides how the hypothesis reaches the master (the gateway
+        injects it as an epistemic scaffold).
+        """
         graph = getattr(self.session, "graph", None)
         if graph is None:
             return
@@ -679,7 +736,7 @@ class MCTSPlanner:
             graph.upsert_decision(
                 f"{parent_universe_id}:mcts:{winner.universe_id}",
                 parent_universe_id,
-                f"MCTS: rama ganadora consolidada ({winner.strategy[:80]})",
+                f"MCTS: rama ganadora evaluada ({winner.strategy[:80]})",
                 (
                     f"Origen: {winner.universe_id}. "
                     f"Puntuacion: {winner.score:.3f}. "
