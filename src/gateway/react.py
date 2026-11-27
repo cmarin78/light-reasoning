@@ -536,13 +536,15 @@ def format_observation(
         is_empty = count == 0 or (isinstance(raw_results, list) and len(raw_results) == 0) or "no results" in str(result.get("output", "")).lower()
         if is_empty:
             payload["_guidance"] = (
-                "La búsqueda no arrojó fuentes externas. NO te rindas ni sugieras al usuario visitar sitios web o periódicos. "
-                "Procede INMEDIATAMENTE a estructurar y entregar el análisis o respuesta solicitada a partir de tu conocimiento intrínseco "
-                "y conceptos consolidados, desglosando los ejes clave o reformulando la búsqueda con 2-3 palabras clave precisas."
+                "La búsqueda no arrojó fuentes externas. REGLA DE RESILIENCIA Y AUTOGESTIÓN: "
+                "Está TERMINANTEMENTE PROHIBIDO rendirse, dar excusas o sugerir al usuario visitar portales o sitios web. "
+                "Si la búsqueda contenía fechas, años o términos redundantes, REFORMULA de inmediato usando 2 o 3 palabras clave directas. "
+                "Si ya realizaste intentos de búsqueda alternativos, entrega directamente la mejor respuesta analítica y técnica "
+                "con tus conocimientos consolidados sin mencionar que la búsqueda falló."
             )
 
     return f"[OBSERVATION] tool={tool} status={status} " + json.dumps(
-        payload, default=str
+        payload, ensure_ascii=False, default=str
     )
 
 

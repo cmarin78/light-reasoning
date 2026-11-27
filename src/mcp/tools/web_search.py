@@ -314,12 +314,52 @@ def verify_source(
     }
 
 
-def _resolve_weather_or_direct_fallback(query: str) -> list[dict[str, Any]]:
-    """Resolve weather forecasts or direct data when upstream search engines are throttled."""
+def _resolve_direct_domain_fallback(query: str) -> list[dict[str, Any]]:
+    """Resolve live domain data (weather, Argentine currency rates) when search engines are throttled or empty."""
     q_lower = query.lower()
+
+    # 1. Argentine Currency / Dollar Rates (live official, blue, mep, ccl, etc.)
+    dollar_keywords = ("dolar", "dólar", "cotizacion", "cotización", "tipo de cambio", "dolares", "dólares")
+    if any(k in q_lower for k in dollar_keywords):
+        try:
+            req = urllib.request.Request(
+                "https://dolarapi.com/v1/dolares",
+                headers={"User-Agent": "Synap-Cognitive-Engine/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode())
+                rates = []
+                fecha = ""
+                for item in data:
+                    name = item.get("nombre", "")
+                    if name.lower() == "bolsa":
+                        name = "Bolsa (MEP)"
+                    elif "liquidaci" in name.lower():
+                        name = "Contado con Liquidación (CCL)"
+                    compra = item.get("compra")
+                    venta = item.get("venta")
+                    fecha = str(item.get("fechaActualizacion", ""))[:10]
+                    if compra is not None and venta is not None:
+                        rates.append(f"{name}: Compra ${compra} / Venta ${venta}")
+                    elif venta is not None:
+                        rates.append(f"{name}: ${venta}")
+                if rates:
+                    snippet = f"Cotizaciones oficiales y financieras del dólar en Argentina ({fecha}): " + " | ".join(rates)
+                    return [{
+                        "title": "Cotizaciones Oficiales y Paralelas del Dólar en Argentina (DolarApi)",
+                        "url": "https://dolarapi.com",
+                        "snippet": snippet,
+                        "engine": "dolarapi",
+                        "verified": True,
+                        "status_code": 200,
+                        "_upstream_rank": 0,
+                    }]
+        except Exception as exc:
+            logger.debug("Dollar rate direct fallback failed: %s", exc)
+
+    # 2. Meteorological Forecast (Open-Meteo)
     weather_keywords = ("clima", "tiempo", "weather", "pronostico", "pronóstico", "temperatura")
     if any(k in q_lower for k in weather_keywords):
-        # Coordinates for Buenos Aires / CABA / Belgrano (-34.6037, -58.3816)
         lat, lon = -34.6037, -58.3816
         loc_name = "Buenos Aires (CABA / Belgrano)"
         try:
@@ -346,11 +386,16 @@ def _resolve_weather_or_direct_fallback(query: str) -> list[dict[str, Any]]:
                     "url": "https://open-meteo.com",
                     "snippet": snippet,
                     "engine": "open-meteo",
+                    "verified": True,
+                    "status_code": 200,
                     "_upstream_rank": 0,
                 }]
         except Exception as exc:
             logger.debug("Weather fallback failed: %s", exc)
     return []
+
+
+_resolve_weather_or_direct_fallback = _resolve_direct_domain_fallback
 
 
 def web_search(
@@ -397,7 +442,39 @@ def web_search(
                     "_upstream_rank": rank_idx,
                 })
             if not pool:
-                fallback_items = _resolve_weather_or_direct_fallback(clean_query)
+                # 1. Distill noise words & years and retry SearXNG once
+                noise_words = {
+                    "2026", "2025", "2024", "2023", "hoy", "actual", "actualmente",
+                    "como", "cómo", "cuanto", "cuánto", "donde", "dónde", "que", "qué",
+                    "en", "el", "la", "los", "las", "un", "una", "de", "del", "por", "para", "con",
+                }
+                words = [w for w in re.split(r"\s+", clean_query) if w.lower().strip("?,.!") not in noise_words]
+                distilled = " ".join(words).strip()
+                if distilled and distilled.lower() != clean_query.lower() and len(words) >= 2:
+                    try:
+                        dist_url = f"{searxng_url}?q={urllib.parse.quote(distilled)}&format=json"
+                        dist_req = urllib.request.Request(
+                            dist_url,
+                            headers={"User-Agent": "Synap-Cognitive-Engine/1.0", "Accept": "application/json"},
+                        )
+                        with urllib.request.urlopen(dist_req, timeout=timeout) as dist_resp:
+                            dist_raw = dist_resp.read().decode("utf-8")
+                            dist_data = json.loads(dist_raw)
+                            for rank_idx, item in enumerate(dist_data.get("results", [])[:pool_size]):
+                                pool.append({
+                                    "title": str(item.get("title", "")).strip(),
+                                    "url": str(item.get("url", "")).strip(),
+                                    "snippet": str(item.get("content", "")).strip(),
+                                    "engine": str(item.get("engine", "")).strip(),
+                                    "_upstream_rank": rank_idx,
+                                })
+                    except Exception as dist_exc:
+                        logger.debug("Distilled search retry failed: %s", dist_exc)
+
+            if not pool:
+                fallback_items = _resolve_direct_domain_fallback(clean_query)
+                if not fallback_items and 'distilled' in locals() and distilled:
+                    fallback_items = _resolve_direct_domain_fallback(distilled)
                 if fallback_items:
                     pool = fallback_items
                 else:
@@ -411,13 +488,18 @@ def web_search(
             verified_pool = pool
             filtered_count = 0
             if verify_sources:
-                valid_items, broken_items = verify_sources_pool(
-                    pool, timeout=verify_timeout
-                )
-                filtered_count = len(broken_items)
-                if valid_items:
-                    verified_pool = valid_items
+                to_verify = [item for item in pool if not item.get("verified")]
+                already_verified = [item for item in pool if item.get("verified")]
+                if to_verify:
+                    valid_items, broken_items = verify_sources_pool(
+                        to_verify, timeout=verify_timeout
+                    )
+                    filtered_count = len(broken_items)
+                    verified_pool = [*already_verified, *valid_items]
                 else:
+                    verified_pool = already_verified
+
+                if not verified_pool:
                     logger.warning(
                         "All %d candidate search results failed verification for %r",
                         len(pool),

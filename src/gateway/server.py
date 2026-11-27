@@ -700,13 +700,38 @@ def _is_premature_conversational_stall(text: str) -> bool:
 
 _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"(?:"
-    r"(?:no\s+encontr[eé]\s+(?:resultados|informaci[oó]n)|no\s+(?:se\s+)?encontraron\s+resultados|no\s+results?\s+(?:were\s+)?found|no\s+espec[íi]ficos?\s+para)"
+    r"(?:no\s+encontr[eé]\s+(?:resultados|informaci[oó]n|fuentes)|"
+    r"no\s+(?:se\s+)?encontraron\s+(?:resultados|fuentes|espec[íi]ficas?)|"
+    r"no\s+results?\s+(?:were\s+)?found|"
+    r"no\s+espec[íi]ficos?\s+para|"
+    r"la\s+b[uú]squeda\s+no\s+arr(?:oj[oó]|ojo)\s+(?:fuentes|resultados))"
     r".*?"
-    r"(?:puedes\s+visitar|te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|visita\s+sitios\s+web|consultar\s+sitios|you\s+can\s+(?:visit|check|search)|sitios\s+web\s+como)"
+    r"(?:puedes\s+visitar|"
+    r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|"
+    r"visita\s+sitios\s+web|"
+    r"consultar\s+sitios|"
+    r"you\s+can\s+(?:visit|check|search)|"
+    r"sitios\s+web\s+(?:como|financieros|confiables)|"
+    r"sitio\s+web\s+oficial|"
+    r"buscar\s+en\s+sitios\s+web|"
+    r"no\s+puedo\s+proporcionar\s+enlaces)"
     r"|"
-    r"(?:puedes\s+visitar|te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|visita\s+sitios\s+web|consultar\s+sitios|you\s+can\s+(?:visit|check|search)|sitios\s+web\s+como)"
+    r"(?:puedes\s+visitar|"
+    r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|"
+    r"visita\s+sitios\s+web|"
+    r"consultar\s+sitios|"
+    r"you\s+can\s+(?:visit|check|search)|"
+    r"sitios\s+web\s+(?:como|financieros|confiables)|"
+    r"sitio\s+web\s+oficial)"
     r".*?"
-    r"(?:para\s+obtener\s+(?:m[aá]s\s+)?informaci[oó]n|to\s+get\s+(?:more\s+)?information|for\s+(?:more\s+)?information|noticias\s+sobre|secciones\s+dedicadas)"
+    r"(?:para\s+obtener\s+(?:m[aá]s\s+)?informaci[oó]n|"
+    r"to\s+get\s+(?:more\s+)?information|"
+    r"for\s+(?:more\s+)?information|"
+    r"noticias\s+sobre|"
+    r"secciones\s+dedicadas|"
+    r"valores\s+actuales|"
+    r"obtener\s+esta\s+informaci[oó]n|"
+    r"obtener\s+los\s+valores)"
     r")",
     re.IGNORECASE | re.DOTALL,
 )
@@ -715,7 +740,7 @@ _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
 def _is_deflective_surrender(text: str) -> bool:
     """Detect if the assistant gave up after a search and deflected to external websites."""
     clean = text.strip()
-    if not clean or len(clean.split()) > 150:
+    if not clean or len(clean.split()) > 600:
         return False
     return bool(_DEFLECTION_PATTERNS.search(clean))
 
@@ -1027,14 +1052,15 @@ async def _react_stream(
                     directive = (
                         "[DIRECTIVA DEL SISTEMA: La respuesta anterior fue una deflección de tarea no permitida ('no encontré resultados, visita sitios web'). "
                         "Está TERMINANTEMENTE PROHIBIDO delegar la investigación al usuario o rendirse ante búsquedas vacías. "
-                        "Tienes la obligación de entregar el análisis solicitado estructurándolo en 3 o 4 facetas o ejes analíticos clave, "
-                        "recurriendo a tu conocimiento intrínseco y conceptos consolidados. Procede de inmediato a entregar el análisis completo.]"
+                        "Tienes la obligación de entregar la respuesta solicitada. Si requieres buscar, reformula la búsqueda con 2 o 3 términos esenciales "
+                        "(sin años ni palabras superfluas) o entrega el análisis estructurado con tus conocimientos intrínsecos. Procede de inmediato.]"
                     )
+                    yield _reset_frame(completion_id, created_time, model_name)
                     yield _content_frame(
                         completion_id,
                         created_time,
                         model_name,
-                        "\n\n*[Rechazando deflección: procediendo a sintetizar el análisis multidimensional...]*\n\n",
+                        "\n\n*[Rechazando deflección: procediendo con resolución autónoma...]*\n\n",
                     )
                 else:
                     directive = (
