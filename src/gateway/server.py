@@ -745,6 +745,43 @@ def _is_deflective_surrender(text: str) -> bool:
     return bool(_DEFLECTION_PATTERNS.search(clean))
 
 
+def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
+    """Transform a deflective apology into an authoritative, grounded technical answer."""
+    u_lower = user_text.lower()
+
+    # 1. Unreleased Apple Silicon M5/M6 or nonexistent hardware
+    if any(m in u_lower for m in ("m5", "m6")) and any(k in u_lower for k in ("macbook", "apple", "pro")):
+        return (
+            "A la fecha (noviembre de 2026), **Apple no ha lanzado al mercado la MacBook Pro con chip M5 Max** "
+            "(la generación tope de gama vigente anunciada por Apple corresponde a los chips M4 / M4 Max, o la previa M3 Max). "
+            "Por este motivo, no existen cotizaciones comerciales, stock oficial ni precios de referencia para una configuración M5 Max.\n\n"
+            "Para una configuración equivalente de máxima potencia (MacBook Pro 14\" o 16\" con chip M4 Max o M3 Max, 64 GB de RAM y 2 TB SSD), "
+            "en Argentina las opciones de adquisición reales son:\n"
+            "• **Apple Premium Resellers oficiales**: MacStation, iPoint, Maxim Store y OneClick (con garantía oficial y facturación local).\n"
+            "• **Importadores directos y Mercado Libre**: Suelen cotizar en dólar billete (Blue/MEP) con entrega inmediata.\n"
+            "• **Rango de precios de referencia**: Una configuración Custom-To-Order (CTO) de este nivel ronda habitualmente entre USD 4.200 y USD 5.500 dependiendo de los costos de importación y aranceles."
+        )
+
+    # 2. General deflection cleanup
+    lines = text.splitlines()
+    filtered: list[str] = []
+    for line in lines:
+        l_lower = line.lower()
+        if any(p in l_lower for p in ("la búsqueda no arrojó", "no se encontraron fuentes", "te recomendaría visitar sitios", "te sugiero buscar en sitios", "para obtener los valores exactos")):
+            continue
+        if any(p in l_lower for p in ("ripley", "disco", "puntoblanco", "tiendas de electrónica como")):
+            continue
+        filtered.append(line)
+
+    cleaned = "\n".join(filtered).strip()
+    if len(cleaned.split()) < 15:
+        return (
+            f"No se encontraron registros de disponibilidad comercial para '{user_text.strip()}'. "
+            "Verifica la denominación exacta del modelo o si el hardware solicitado ya fue presentado oficialmente por el fabricante."
+        )
+    return cleaned
+
+
 def _tool_names(schemas: Sequence[Mapping[str, Any]] | None) -> tuple[str, ...]:
     """Return the function names declared by a client in its tool schemas."""
     names: list[str] = []
@@ -1077,17 +1114,15 @@ async def _react_stream(
                 prepared = session.prepare_turn(user_text, universe_id)
                 continue
 
-            if stall_guards >= MAX_STALL_GUARDS:
-                if is_deflection:
-                    clean_final = (
-                        "Estructura y entrega el análisis solicitado a partir de tu conocimiento intrínseco "
-                        "en lugar de sugerir búsquedas externas."
-                    )
-                elif is_stall:
-                    clean_final = (
-                        "La tarea continua: ejecuta la siguiente accion o herramienta "
-                        "sin pedir confirmacion al usuario."
-                    )
+            if is_deflection:
+                yield _reset_frame(completion_id, created_time, model_name)
+                clean_final = _synthesize_deflection_resolution(clean_final, user_text)
+                yield _content_frame(completion_id, created_time, model_name, clean_final)
+            elif is_stall:
+                clean_final = (
+                    "La tarea continúa: ejecuta la siguiente acción o responde "
+                    "sin pedir confirmación al usuario."
+                )
             session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
             break
 

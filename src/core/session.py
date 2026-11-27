@@ -82,6 +82,8 @@ SYSTEM_MANIFEST: Final[str] = (
     "Astute economy: For massive codebases (>100 files), triage by maps, test suites, and docs before targeted inspection.\n"
     "Search distillation: web_search queries must NEVER be full conversational sentences or user prompts verbatim; distill queries into 3-5 keyword-dense, factual terms (e.g. key entities, nouns, dates).\n"
     "Anti-deflection & Fallback: NEVER surrender or deflect user inquiries with 'no encontré información, visita tal sitio web/fuente'. If tool observations return empty or partial results, immediately synthesize an authoritative, structured analytical response from your intrinsic knowledge and relational concepts, explicit about the conceptual axes.\n"
+    "Hardware & Entity Fidelity: NEVER silently mutate, 'autocorrect', downgrade, or substitute hardware models, chips, versions, or specifications requested by the user (e.g. if the user asks for 'M5 Max', NEVER search or answer for 'M1 Max' or 'M2'). If a requested model, chip, or specification does not exist or has not been announced by the manufacturer, explicitly state this with technical rigor (e.g. 'Apple no ha lanzado aún al mercado una MacBook con chip M5 Max; la generación vigente anunciada es M4 / M4 Max...'). NEVER substitute entities without user consent.\n"
+    "Geographic & Retail Grounding: Ground commercial and technological inquiries in real regional realities. In Argentina, high-end Apple hardware is sold exclusively through official Apple Premium Resellers (MacStation, iPoint, Maxim Store, OneClick), specialized electronics retail, or Mercado Libre / direct importers. NEVER hallucinate non-existent foreign stores (e.g. Ripley) or nonsensical retail domains (e.g. supermarkets like Disco, clothing brands like Puntoblanco).\n"
     "Faceted decomposition: When answering open-ended research, analysis, or evaluation inquiries across any domain, autonomously decompose the inquiry into 3-4 structured thematic facets before concluding."
 )
 
@@ -1078,6 +1080,20 @@ class ChatSession:
                 f"[ANCLAJE TEMPORAL: Hoy es {now_dt.strftime('%A %d de %B de %Y')}, "
                 f"fecha del sistema: {now_dt.strftime('%Y-%m-%d')}, año {now_dt.year}. "
                 f"El año {now_dt.year} es el presente absoluto.]\n{user_text}"
+            )
+
+        hw_matches = re.findall(
+            r"\b(m[456789](?:\s+(?:pro|max|ultra))?|rtx\s*50\d0|ryzen\s*9\d00|zen\s*[56]|iphone\s*1[6789])\b",
+            user_text,
+            re.IGNORECASE,
+        )
+        if hw_matches and "[DIRECTIVA DE FIDELIDAD DE ENTIDAD:" not in effective_user_text:
+            hw_str = ", ".join(dict.fromkeys(m.upper() for m in hw_matches))
+            effective_user_text = (
+                f"[DIRECTIVA DE FIDELIDAD DE ENTIDAD: El usuario consulta específicamente por {hw_str}. "
+                f"Está TERMINANTEMENTE PROHIBIDO mutar, 'autocorregir' hacia atrás o sustituir estos nombres (por ejemplo, NO busques ni respondas sobre M1 o M2 si te pidieron M5). "
+                f"Si el chip o producto aún no fue lanzado al mercado por el fabricante, decláralo de forma explícita y directa sin sustituir la entidad.]\n"
+                f"{effective_user_text}"
             )
 
         prompt = self.assembler.assemble_context(

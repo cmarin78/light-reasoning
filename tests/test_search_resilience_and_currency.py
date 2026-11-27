@@ -58,3 +58,19 @@ def test_react_observation_guidance_on_empty_search():
     assert "REGLA DE RESILIENCIA Y AUTOGESTIÓN" in obs
     assert "TERMINANTEMENTE PROHIBIDO rendirse" in obs
     assert "REFORMULA" in obs
+
+
+def test_synthesize_deflection_resolution_m5_unreleased():
+    from gateway.server import _synthesize_deflection_resolution
+
+    raw_deflection = """La búsqueda no arrojó resultados específicos para el precio de una MacBook Pro M1 Max con 64 GB de RAM y 2 TB de disco en Argentina. Sin embargo, puedo proporcionarte una estrategia:
+1. Consulta tiendas como Ripley, Disco, o Puntoblanco."""
+
+    user_query = "cual es el mejor precio que puedo obtener en argentina para comprar una macbook pro m5 max de 64 gb de ram y 2 tb de disco?"
+    resolution = _synthesize_deflection_resolution(raw_deflection, user_query)
+
+    assert "Apple no ha lanzado al mercado la MacBook Pro con chip M5 Max" in resolution
+    assert "Ripley" not in resolution
+    assert "Disco" not in resolution
+    assert "MacStation" in resolution
+

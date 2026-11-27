@@ -653,7 +653,11 @@ WEB_SEARCH_SCHEMA: Final[dict[str, Any]] = {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search keywords or question."
+                    "description": (
+                        "Search keywords. CRITICAL FIDELITY RULE: NEVER mutate, 'correct' towards older models, "
+                        "or substitute entities, hardware chips, versions, or model names (e.g. if searching for 'M5 Max', "
+                        "do NOT rewrite to 'M1 Max' or 'M2'). Always preserve the exact entity names requested by the user."
+                    ),
                 },
                 "max_results": {
                     "type": "integer",
