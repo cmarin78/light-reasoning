@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import builtins
+from datetime import datetime
 import hashlib
 import json
 import logging
@@ -2612,6 +2613,18 @@ def create_app(
             dream_block = _build_dream_awareness_block(app.state)
             if dream_block:
                 last_user_msg = f"{dream_block}\n{last_user_msg}"
+
+        # 4. Inject live temporal ground-truth anchor
+        now_dt = datetime.now()
+        date_str = now_dt.strftime("%A %d de %B de %Y")
+        time_str = now_dt.strftime("%H:%M")
+        temporal_anchor = (
+            f"[ANCLAJE TEMPORAL: Hoy es {date_str}, {time_str} ART (Buenos Aires, Argentina). "
+            f"Fecha de ejecución real del sistema: {now_dt.strftime('%Y-%m-%d')}. "
+            f"El año actual es {now_dt.year}. Cualquier referencia a {now_dt.year} es el PRESENTE ABSOLUTO, NO es el futuro. "
+            f"Tus datos, herramientas y análisis operan en tiempo real sobre esta fecha.]"
+        )
+        last_user_msg = f"{temporal_anchor}\n{last_user_msg}"
 
         # Deep exploration: the '/think:deep' directive (or the explicit flag)
         # asks the turn to branch instead of retrying linearly. The directive
