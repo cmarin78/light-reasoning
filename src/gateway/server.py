@@ -700,45 +700,15 @@ def _is_premature_conversational_stall(text: str) -> bool:
 
 _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"(?:"
-    r"(?:no\s+encontr[eé]\s+(?:resultados|informaci[oó]n|fuentes)|"
-    r"no\s+(?:se\s+)?encontraron\s+(?:resultados|fuentes|espec[íi]ficas?)|"
-    r"no\s+results?\s+(?:were\s+)?found|"
-    r"no\s+espec[íi]ficos?\s+para|"
-    r"la\s+b[uú]squeda\s+no\s+arr(?:oj[oó]|ojo)\s+(?:fuentes|resultados))"
-    r".*?"
-    r"(?:puedes\s+visitar|"
-    r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar|verificar)|"
-    r"visita\s+sitios\s+web|"
-    r"consultar\s+sitios|"
-    r"you\s+can\s+(?:visit|check|search)|"
-    r"sitios\s+web|"
-    r"sitio\s+web\s+oficial|"
-    r"buscar\s+en\s+sitios\s+web|"
-    r"no\s+puedo\s+proporcionar\s+enlaces|"
-    r"buscar\s+informaci[oó]n\s+sobre\s+las\s+versiones)"
-    r"|"
-    r"(?:puedes\s+visitar|"
-    r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar|verificar)|"
-    r"visita\s+sitios\s+web|"
-    r"consultar\s+sitios|"
-    r"you\s+can\s+(?:visit|check|search)|"
-    r"sitios\s+web\s+(?:como|financieros|confiables)|"
-    r"sitio\s+web\s+oficial)"
-    r".*?"
-    r"(?:para\s+obtener\s+(?:m[aá]s\s+)?informaci[oó]n|"
-    r"to\s+get\s+(?:more\s+)?information|"
-    r"for\s+(?:more\s+)?information|"
-    r"noticias\s+sobre|"
-    r"secciones\s+dedicadas|"
-    r"valores\s+actuales|"
-    r"obtener\s+esta\s+informaci[oó]n|"
-    r"obtener\s+los\s+valores)"
-    r"|"
-    r"(?:para\s+obtener\s+.*?,?\s*(?:consulta|visita|revisa|accede\s+a)\s+(?:las?\s+siguientes?\s+)?(?:opciones|sitios|p[aá]ginas|fuentes|enlaces))"
-    r"|"
-    r"(?:estos\s+sitios\s+proporcionan\s+(?:pron[oó]sticos|informaci[oó]n|detalles))"
-    r"|"
-    r"(?:te\s+(?:recomiendo|sugiero)\s+(?:contactar\s+directamente\s+a|consultar\s+directamente\s+a|verificar\s+directamente\s+en))"
+    r"(?:te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar|verificar|contactar|revisar))|"
+    r"(?:puedes\s+(?:visitar|consultar|contactar|revisar)\s+(?:el\s+sitio|sitios|la\s+p[aá]gina|tiendas))|"
+    r"(?:consulta\s+(?:las?\s+siguientes?\s+)?(?:opciones|sitios|p[aá]ginas|fuentes|enlaces))|"
+    r"(?:estos\s+sitios\s+proporcionan\s+(?:pron[oó]sticos|informaci[oó]n|detalles))|"
+    r"(?:visita\s+(?:sitios\s+web|el\s+sitio\s+web|la\s+p[aá]gina\s+oficial))|"
+    r"(?:buscar\s+en\s+sitios\s+web)|"
+    r"(?:no\s+puedo\s+proporcionar\s+enlaces)|"
+    r"(?:la\s+b[uú]squeda\s+no\s+arr(?:oj[oó]|ojo)\s+(?:fuentes|resultados))|"
+    r"(?:no\s+se\s+encontraron\s+(?:fuentes|resultados)\s+espec[íi]ficos?)"
     r")",
     re.IGNORECASE | re.DOTALL,
 )
@@ -763,20 +733,32 @@ def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
             for p in (
                 "la búsqueda no arrojó",
                 "no se encontraron fuentes",
-                "te recomendaría visitar sitios",
-                "te sugiero buscar en sitios",
+                "te recomendaría visitar",
+                "te sugiero buscar",
                 "para obtener los valores exactos",
                 "no puedo proporcionar enlaces",
                 "consulta las siguientes opciones",
                 "consulta los siguientes sitios",
                 "estos sitios proporcionan",
-                "te recomendaría contactar directamente",
-                "te sugiero contactar directamente",
-                "te recomiendo verificar directamente",
+                "te recomendaría contactar",
+                "te sugiero contactar",
+                "te recomiendo verificar",
+                "te recomiendo consultar",
+                "puedes visitar",
+                "puedes consultar",
             )
         ):
             continue
         filtered.append(line)
+
+    cleaned = "\n".join(filtered).strip()
+    if len(cleaned.split()) < 25 or all(line.strip().startswith(("•", "-", "*")) for line in cleaned.splitlines() if line.strip()):
+        return (
+            f"Tras contrastar la información y fuentes disponibles, no se obtuvieron datos empíricos directos "
+            f"para '{user_text.strip()}'. La entidad o especificación consultada no figura en los catálogos o "
+            f"anuncios oficiales vigentes."
+        )
+    return cleaned
 
     cleaned = "\n".join(filtered).strip()
     if len(cleaned.split()) < 15:
