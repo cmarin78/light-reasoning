@@ -1869,6 +1869,29 @@ def create_app(
             "status": "ok",
         }
 
+    @app.post("/api/curiosity/seed")
+    async def seed_curiosity_cue(payload: dict[str, Any]) -> dict[str, Any]:
+        """Directly register a new high-priority curiosity cue into the graph."""
+        session = session_manager.session()
+        topic = str(payload.get("topic", "")).strip()
+        if not topic:
+            raise HTTPException(status_code=400, detail="topic is required")
+        domain = str(payload.get("domain", "system")).strip()
+        rationale = str(payload.get("rationale", "")).strip()
+        priority = float(payload.get("priority", 0.5))
+        source_universe = str(payload.get("source_universe", "univ-default")).strip()
+        cue_id = f"cue_{hashlib.sha256(topic.lower().encode()).hexdigest()[:12]}"
+        session.graph.upsert_curiosity_cue(
+            cue_id=cue_id,
+            topic=topic,
+            domain=domain,
+            rationale=rationale,
+            priority=priority,
+            state="PENDING",
+            source_universe=source_universe,
+        )
+        return {"status": "ok", "cue_id": cue_id, "topic": topic}
+
     @app.post("/api/curiosity/explore")
     async def explore_curiosity(
         payload: dict[str, Any] | None = None,

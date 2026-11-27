@@ -2419,6 +2419,27 @@ class KuzuGraphEngine:
             "recorded_at": int(row[8]) if row[8] is not None else 0,
         }
 
+    def fetch_concepts(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return a list of concepts stored in KùzuDB."""
+        rows = self._fetch(
+            """
+            MATCH (c:Concept)
+            RETURN c.id, c.name, c.domain, c.state, coalesce(c.activation_score, 0.0)
+            LIMIT $limit
+            """,
+            {"limit": limit},
+        )
+        return [
+            {
+                "id": str(r[0]),
+                "name": str(r[1]),
+                "domain": str(r[2]),
+                "state": str(r[3]),
+                "activation_score": float(r[4]),
+            }
+            for r in rows
+        ]
+
     def query_as_of(
         self,
         universe_id: str | None = None,

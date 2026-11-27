@@ -105,14 +105,27 @@ class AutonomousDreamLoop:
         except Exception as exc:
             logger.warning("Error during autonomous curiosity exploration: %s", exc)
 
-        # 2. Autonomous Introspection & Dialectic Audit (if curiosity was quiet)
+        # 2. Autonomous Introspection & Dialectic Audit (if curiosity was quiet or periodic)
         dialectic_audited = False
         dialectic_report: DialecticReport | None = None
         if not curiosity_explored and self.inner_dialogue is not None:
-            # Check for recent pending challenges
             try:
-                # Run an audit on a technical frontier if needed
-                dialectic_audited = False
+                concepts = self.curiosity.graph.fetch_concepts(limit=30)
+                if concepts:
+                    target_concept = concepts[self._cycles_completed % len(concepts)]
+                    c_name = target_concept.get("name", "")
+                    c_domain = target_concept.get("domain", "")
+                    debate_topic = (
+                        f"Auditar la validez formal, límites de hardware y posibles fallas de: "
+                        f"{c_name} (dominio: {c_domain})"
+                    )
+                    logger.info("Dream loop launching autonomous dialectic audit on: %s", debate_topic)
+                    dialectic_report = await asyncio.to_thread(
+                        self.inner_dialogue.conduct_debate,
+                        problem=debate_topic,
+                        parent_universe_id="univ-default",
+                    )
+                    dialectic_audited = dialectic_report is not None
             except Exception as exc:
                 logger.warning("Error during autonomous dialectic audit: %s", exc)
 
