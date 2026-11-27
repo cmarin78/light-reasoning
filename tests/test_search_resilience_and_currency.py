@@ -60,17 +60,18 @@ def test_react_observation_guidance_on_empty_search():
     assert "REFORMULA" in obs
 
 
-def test_synthesize_deflection_resolution_m5_unreleased():
+def test_synthesize_deflection_resolution_general():
     from gateway.server import _synthesize_deflection_resolution
 
-    raw_deflection = """La búsqueda no arrojó resultados específicos para el precio de una MacBook Pro M1 Max con 64 GB de RAM y 2 TB de disco en Argentina. Sin embargo, puedo proporcionarte una estrategia:
+    raw_deflection = """La búsqueda no arrojó resultados específicos para el precio en Argentina. Sin embargo, puedo proporcionarte una estrategia:
 1. Consulta tiendas como Ripley, Disco, o Puntoblanco."""
 
-    user_query = "cual es el mejor precio que puedo obtener en argentina para comprar una macbook pro m5 max de 64 gb de ram y 2 tb de disco?"
+    user_query = "cual es el precio del sensor optico xyz 9000 en argentina?"
     resolution = _synthesize_deflection_resolution(raw_deflection, user_query)
 
-    assert "Apple no ha lanzado al mercado la MacBook Pro con chip M5 Max" in resolution
+    assert "no se obtuvieron datos empíricos directos" in resolution
+    assert "xyz 9000" in resolution
+    assert "La búsqueda no arrojó" not in resolution
     assert "Ripley" not in resolution
     assert "Disco" not in resolution
-    assert "MacStation" in resolution
 

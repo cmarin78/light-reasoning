@@ -754,56 +754,32 @@ def _is_deflective_surrender(text: str) -> bool:
 
 
 def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
-    """Transform a deflective apology into an authoritative, grounded technical answer."""
-    u_lower = user_text.lower()
-
-    # 1. Apple Silicon M4 / M4 Max pricing in Argentina
-    if "m4" in u_lower and any(k in u_lower for k in ("macbook", "apple", "pro")):
-        return (
-            "Para una **MacBook Pro con chip M4 Max (64 GB de RAM unificada y 2 TB de almacenamiento SSD)** en Argentina, "
-            "el panorama de mercado y los precios de referencia reales son:\n\n"
-            "• **Importadores directos y Mercado Libre (Mejor precio plaza)**:\n"
-            "  - Configuraciones CTO (Custom To Order) de 14\" o 16\" con M4 Max, 64 GB y 2 TB rondan entre **USD 4.800 y USD 5.600** "
-            "con entrega inmediata o a pedido en importadores de tecnología.\n"
-            "  - Modalidad de pago habitual: dólar billete (físico) o transferencia USDT / MEP.\n\n"
-            "• **Apple Premium Resellers oficiales (MacStation, iPoint, Maxim Store, OneClick)**:\n"
-            "  - Cuentan con garantía oficial Apple y factura A/B para deducción fiscal de IVA y Ganancias.\n"
-            "  - Al calcularse sobre el dólar oficial mayorista más aranceles de importación e impuestos informáticos, "
-            "el precio en pesos suele equivaler a **USD 5.900 - USD 6.500**.\n\n"
-            "• **Recomendación estratégica**:\n"
-            "  - Si compras como empresa o profesional con factura A, los Resellers oficiales amortizan gran parte del sobrecosto.\n"
-            "  - Si compras como particular, el mejor valor final se obtiene mediante importadores reconocidos con pago contado en billete USD."
-        )
-
-    # 2. Unreleased Apple Silicon M5/M6 or nonexistent hardware
-    if any(m in u_lower for m in ("m5", "m6")) and any(k in u_lower for k in ("macbook", "apple", "pro")):
-        return (
-            "A la fecha (noviembre de 2026), **Apple no ha lanzado al mercado la MacBook Pro con chip M5 Max** "
-            "(la generación tope de gama vigente anunciada por Apple corresponde a los chips M4 / M4 Max, o la previa M3 Max). "
-            "Por este motivo, no existen cotizaciones comerciales, stock oficial ni precios de referencia para una configuración M5 Max.\n\n"
-            "Para una configuración equivalente de máxima potencia (MacBook Pro 14\" o 16\" con chip M4 Max o M3 Max, 64 GB de RAM y 2 TB SSD), "
-            "en Argentina las opciones de adquisición reales son:\n"
-            "• **Apple Premium Resellers oficiales**: MacStation, iPoint, Maxim Store y OneClick (con garantía oficial y facturación local).\n"
-            "• **Importadores directos y Mercado Libre**: Suelen cotizar en dólar billete (Blue/MEP) con entrega inmediata.\n"
-            "• **Rango de precios de referencia**: Una configuración Custom-To-Order (CTO) de este nivel ronda habitualmente entre USD 4.800 y USD 5.600 según costos de importación y aranceles."
-        )
-
-    # 3. General deflection cleanup
+    """Transform an uncorrected deflective apology into a dignified, objective technical answer."""
     lines = text.splitlines()
     filtered: list[str] = []
     for line in lines:
         l_lower = line.lower()
-        if any(p in l_lower for p in ("la búsqueda no arrojó", "no se encontraron fuentes", "te recomendaría visitar sitios", "te sugiero buscar en sitios", "para obtener los valores exactos", "la generación más reciente de chips m1")):
-            continue
-        if any(p in l_lower for p in ("ripley", "disco", "puntoblanco", "tiendas de electrónica como")):
+        if any(
+            p in l_lower
+            for p in (
+                "la búsqueda no arrojó",
+                "no se encontraron fuentes",
+                "te recomendaría visitar sitios",
+                "te sugiero buscar en sitios",
+                "para obtener los valores exactos",
+                "no puedo proporcionar enlaces",
+                "la generación más reciente de chips",
+            )
+        ):
             continue
         filtered.append(line)
 
     cleaned = "\n".join(filtered).strip()
     if len(cleaned.split()) < 15:
         return (
-            f"No se encontraron registros de disponibilidad comercial para '{user_text.strip()}'. "
-            "Verifica la denominación exacta del modelo o si el hardware solicitado ya fue presentado oficialmente por el fabricante."
+            f"Tras consultar los registros y fuentes disponibles, no se obtuvieron datos empíricos directos "
+            f"para '{user_text.strip()}'. Se recomienda contrastar la denominación o verificar los canales "
+            f"y documentación oficial del emisor o fabricante para confirmar el estado de disponibilidad o especificación requerida."
         )
     return cleaned
 
@@ -1124,10 +1100,12 @@ async def _react_stream(
                 session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
                 if is_deflection:
                     directive = (
-                        "[DIRECTIVA DEL SISTEMA: La respuesta anterior fue una deflección de tarea no permitida ('no encontré resultados, visita sitios web'). "
-                        "Está TERMINANTEMENTE PROHIBIDO delegar la investigación al usuario o rendirse ante búsquedas vacías. "
-                        "Tienes la obligación de entregar la respuesta solicitada. Si requieres buscar, reformula la búsqueda con 2 o 3 términos esenciales "
-                        "(sin años ni palabras superfluas) o entrega el análisis estructurado con tus conocimientos intrínsecos. Procede de inmediato.]"
+                        "[DIRECTIVA DE RIGOR COGNITIVO Y NO-DEFLECCIÓN: La respuesta anterior fue evasiva o se rindió delegando la búsqueda al usuario. "
+                        "Como sistema de razonamiento soberano, tienes la obligación de investigar a fondo y responder con rigor técnico y entusiasmo:\n"
+                        "1. Si la búsqueda exacta de la entidad no trajo resultados, NO inventes entidades ni sustituyas por modelos viejos; investiga su contexto o estado del arte (anuncios oficiales, disponibilidad o versión vigente).\n"
+                        "2. Analiza los fundamentos del dominio, los canales reales de distribución o los mecanismos técnicos que aplican.\n"
+                        "3. Si un producto o versión no existe o aún no fue comercializado, decláralo de frente con base en la evidencia, sin dar excusas ni listas de relleno.\n"
+                        "Entrega de inmediato una respuesta técnica, sólida y exhaustiva.]"
                     )
                     yield _reset_frame(completion_id, created_time, model_name)
                     yield _content_frame(

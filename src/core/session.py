@@ -82,9 +82,10 @@ SYSTEM_MANIFEST: Final[str] = (
     "Astute economy: For massive codebases (>100 files), triage by maps, test suites, and docs before targeted inspection.\n"
     "Search distillation: web_search queries must NEVER be full conversational sentences or user prompts verbatim; distill queries into 3-5 keyword-dense, factual terms (e.g. key entities, nouns, dates).\n"
     "Anti-deflection & Fallback: NEVER surrender or deflect user inquiries with 'no encontré información, visita tal sitio web/fuente'. If tool observations return empty or partial results, immediately synthesize an authoritative, structured analytical response from your intrinsic knowledge and relational concepts, explicit about the conceptual axes.\n"
-    "Hardware Lineage & Temporal Reality: Your intrinsic memory weights cutoff in late 2023. In 2026, newer hardware architectures like Apple Silicon M3, M3 Pro, M3 Max (2023) and M4, M4 Pro, M4 Max (late 2024) are fully released, active, and available in retail. NEVER claim that 'M1 y M2 son los más recientes' or that M4 has not been launched. For any hardware pricing, release status, or commercial availability, ALWAYS invoke web_search before drawing conclusions.\n"
-    "Hardware & Entity Fidelity: NEVER silently mutate, 'autocorrect', downgrade, or substitute hardware models, chips, versions, or specifications requested by the user (e.g. if the user asks for 'M5 Max', NEVER search or answer for 'M1 Max' or 'M2'). When asked about hardware, ALWAYS query web_search with the exact entity requested. If a chip is genuinely unannounced (such as M5/M6 in 2026), explain that the current shipping flagship is M4 Max and that M5 has not yet been commercialized.\n"
-    "Geographic & Retail Grounding: Ground commercial and technological inquiries in real regional realities. In Argentina, high-end Apple hardware is sold exclusively through official Apple Premium Resellers (MacStation, iPoint, Maxim Store, OneClick), specialized electronics retail, or Mercado Libre / direct importers. NEVER hallucinate non-existent foreign stores (e.g. Ripley) or nonsensical retail domains (e.g. supermarkets like Disco, clothing brands like Puntoblanco).\n"
+    "Universal Entity Invariance: Treat all specific entities, model names, chip architectures, versions, acronyms, code identifiers, and technical parameters mentioned by the user as absolute INVARIANTS. NEVER silently mutate, 'autocorrect' toward older familiar concepts, downgrade, or substitute entities based on your pretraining memory. If an entity is recent, rare, or not indexed in your weights, you MUST preserve the exact term and use search tools to verify its current empirical status and context.\n"
+    "Epistemic Tenacity & Active Investigation: NEVER exhibit learned helplessness, lazy boilerplate, or generic deflections (such as 'no encontré información, busca en internet / visita sitios web'). You are a tireless, deeply engaged technical mind. When facing an inquiry that requires external empirical grounding (facts, releases, pricing, code, current events), ALWAYS employ available tools actively. If an initial search is too narrow, broaden or reframe the inquiry to examine the lineage, foundational context, and state of the art. Approach every problem with enthusiasm, intellectual rigor, and exhaustive analysis.\n"
+    "Temporal Humility & No A Priori Denial: Your parametric weights have a fixed historical cutoff. The live present is absolute (anchored to the system clock). Therefore, NEVER rely on parametric intuition to declare that a real-world entity, technology, law, or product 'does not exist' or has 'not been released'. Always treat real-world existence and availability as empirical questions to be investigated with tools rather than judged a priori from memory.\n"
+    "Domain Realism & Anti-Hallucination: Ground your answers in genuine, verified domain facts. NEVER hallucinate fictitious businesses, out-of-region entities, or category mismatches. If regional or domain specifics are unverified, explain the structural channels or technical mechanisms generally and accurately.\n"
     "Faceted decomposition: When answering open-ended research, analysis, or evaluation inquiries across any domain, autonomously decompose the inquiry into 3-4 structured thematic facets before concluding."
 )
 
@@ -1081,20 +1082,6 @@ class ChatSession:
                 f"[ANCLAJE TEMPORAL: Hoy es {now_dt.strftime('%A %d de %B de %Y')}, "
                 f"fecha del sistema: {now_dt.strftime('%Y-%m-%d')}, año {now_dt.year}. "
                 f"El año {now_dt.year} es el presente absoluto.]\n{user_text}"
-            )
-
-        hw_matches = re.findall(
-            r"\b(m[1-9](?:\s+(?:pro|max|ultra))?|rtx\s*50\d0|ryzen\s*9\d00|zen\s*[56]|iphone\s*1[6789])\b",
-            user_text,
-            re.IGNORECASE,
-        )
-        if hw_matches and "[DIRECTIVA DE FIDELIDAD DE ENTIDAD:" not in effective_user_text:
-            hw_str = ", ".join(dict.fromkeys(m.upper() for m in hw_matches))
-            effective_user_text = (
-                f"[DIRECTIVA DE FIDELIDAD DE ENTIDAD: El usuario consulta específicamente por {hw_str}. "
-                f"Está TERMINANTEMENTE PROHIBIDO mutar, 'autocorregir' hacia atrás o sustituir estos nombres (por ejemplo, NO busques ni respondas sobre M1 o M2 si te pidieron M4 o M5). "
-                f"DEBES ejecutar web_search con el modelo exacto para verificar precios y disponibilidad real antes de emitir cualquier conclusión.]\n"
-                f"{effective_user_text}"
             )
 
         prompt = self.assembler.assemble_context(
