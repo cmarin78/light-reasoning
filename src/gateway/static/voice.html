@@ -428,6 +428,9 @@
     <button id="continuous-toggle-btn" class="glass-btn" title="Activar Diálogo Continuo (Manos Libres sin clics)">
       🎙️ Manos Libres: OFF
     </button>
+    <button id="briefing-btn" class="glass-btn" title="Solicitar Briefing Proactivo de Synap">
+      ⚡ Briefing Proactivo
+    </button>
     <select id="voice-select" class="glass-select" title="Voz de Kokoro TTS">
       <option value="af_heart">Voz: Heart (Español/Multilingual)</option>
     </select>
@@ -529,6 +532,7 @@
   let userSpokeInCurrentTurn = false;
   let silenceStartTs = null;
   const continuousToggleBtn = document.getElementById("continuous-toggle-btn");
+  const briefingBtn = document.getElementById("briefing-btn");
   const emergingCards = document.getElementById("emerging-cards");
   const emergingBody = document.getElementById("emerging-body");
   const emergingCloseBtn = document.getElementById("emerging-close-btn");
@@ -1162,6 +1166,59 @@
       }
     }
   });
+
+  async function triggerProactiveBriefing() {
+    setState("thinking");
+    captionSynap.textContent = "Preparando briefing proactivo...";
+    try {
+      const targetUser = activeUserName || "Carlos";
+      const resp = await fetch(`/api/presence/briefing?audio=true&user=${encodeURIComponent(targetUser)}`);
+      if (!resp.ok) throw new Error("Briefing request failed");
+
+      const b64Text = resp.headers.get("X-Synap-Briefing-Text");
+      if (b64Text) {
+        try {
+          captionSynap.textContent = decodeURIComponent(escape(atob(b64Text)));
+        } catch (_) {
+          captionSynap.textContent = atob(b64Text);
+        }
+      }
+
+      const wavBlob = await resp.blob();
+      const audioUrl = URL.createObjectURL(wavBlob);
+
+      if (currentAudio) {
+        currentAudio.pause();
+        currentAudio = null;
+      }
+
+      currentAudio = new Audio(audioUrl);
+      if (audioContext) {
+        const audioSrc = audioContext.createMediaElementSource(currentAudio);
+        analyser = audioContext.createAnalyser();
+        analyser.fftSize = 128;
+        audioSrc.connect(analyser);
+        analyser.connect(audioContext.destination);
+      }
+      setState("speaking");
+      currentAudio.onended = () => {
+        currentAudio = null;
+        setState("idle");
+        if (continuousMode) {
+          setTimeout(startListening, 450);
+        }
+      };
+      await currentAudio.play();
+    } catch (err) {
+      console.error("Briefing error:", err);
+      captionSynap.textContent = "No se pudo generar el briefing.";
+      setState("idle");
+    }
+  }
+
+  if (briefingBtn) {
+    briefingBtn.addEventListener("click", triggerProactiveBriefing);
+  }
 
 })();
 </script>

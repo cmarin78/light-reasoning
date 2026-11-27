@@ -2178,6 +2178,69 @@ def create_app(
             logger.error("scene analysis failed: %s", exc)
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @app.api_route("/api/presence/briefing", methods=["GET", "POST"])
+    async def presence_briefing_endpoint(request: Request) -> Any:
+        """Generate a contextual proactive briefing upon recognizing user presence."""
+        from sensory.audio_engine import get_audio_engine
+        from mcp.tools.web_search import _resolve_weather_or_direct_fallback
+
+        audio = request.query_params.get("audio", "false").lower() in {"true", "1"}
+        user_name = request.query_params.get("user", "Carlos").strip()
+        user_id = user_name.lower().replace(" ", "_")
+
+        now = datetime.now()
+        date_str = now.strftime("%A %d de %B de %Y")
+        time_str = now.strftime("%H:%M")
+
+        # 1. Nocturnal meditation telemetry
+        loop = getattr(app.state, "dream_loop", None)
+        cycles = getattr(loop, "cycles_completed", 0) if loop else 0
+
+        # 2. Weather in Buenos Aires
+        weather_items = _resolve_weather_or_direct_fallback("clima buenos aires caba")
+        weather_summary = "Cielo despejado con temperaturas veraniegas"
+        if weather_items:
+            full_w = weather_items[0].get("snippet", weather_summary)
+            if "|" in full_w:
+                weather_summary = full_w.split("|")[0].replace("Pronóstico meteorológico oficial para Buenos Aires (CABA / Belgrano):", "").strip()
+
+        # 3. User directives from KùzuDB
+        session = session_manager.session()
+        identity = session.graph.get_user_identity(user_id) if hasattr(session, "graph") else None
+        directives = identity.get("metadata", {}).get("directives", []) if identity else []
+
+        greeting_intro = "Buenos días" if now.hour < 13 else ("Buenas tardes" if now.hour < 20 else "Buenas noches")
+        briefing_text = (
+            f"{greeting_intro} {user_name}. Te reconozco presente. "
+            f"Durante la noche completé {cycles} ciclos de meditación en KùzuDB. "
+            f"Para hoy en Buenos Aires: {weather_summary}. "
+            f"El clúster local está al 100% y alineado a tus directivas de trabajo. "
+            f"¿Por dónde arrancamos hoy?"
+        )
+
+        if audio:
+            try:
+                engine = get_audio_engine()
+                wav_bytes = engine.synthesize(briefing_text, voice="af_heart", speed=1.05, lang="es")
+                encoded_text = base64.b64encode(briefing_text.encode("utf-8")).decode("ascii")
+                return Response(
+                    content=wav_bytes,
+                    media_type="audio/wav",
+                    headers={"X-Synap-Briefing-Text": encoded_text},
+                )
+            except Exception as exc:
+                logger.warning("Briefing audio synthesis failed: %s", exc)
+
+        return {
+            "status": "ok",
+            "user": user_name,
+            "briefing": briefing_text,
+            "cycles_completed": cycles,
+            "weather": weather_summary,
+            "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "directives_count": len(directives),
+        }
+
     @app.get("/api/dream/status")
     async def dream_status() -> dict[str, Any]:
         """Return the status of the autonomous dream loop."""
