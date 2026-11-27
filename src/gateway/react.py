@@ -542,6 +542,13 @@ def format_observation(
                 "Si ya realizaste intentos de búsqueda alternativos, entrega directamente la mejor respuesta analítica y técnica "
                 "con tus conocimientos consolidados sin mencionar que la búsqueda falló."
             )
+        else:
+            payload["_guidance"] = (
+                "EVIDENCIA EMPÍRICA OBTENIDA DE LA WEB. "
+                "Sintetiza y extrae los datos, cifras, temperaturas o hechos concretos DIRECTAMENTE de los fragmentos de búsqueda. "
+                "Está TERMINANTEMENTE PROHIBIDO actuar como un directorio de enlaces o delegar la tarea diciendo 'consulta los siguientes sitios' o 'contacta a las tiendas'. "
+                "Si la entidad o versión consultada no existe o no fue anunciada al mercado (como un chip o producto futuro), decláralo con franqueza y rigor técnico en base a la evidencia, en lugar de alucinar que está disponible o sugerir contactar a vendedores."
+            )
 
     return f"[OBSERVATION] tool={tool} status={status} " + json.dumps(
         payload, ensure_ascii=False, default=str

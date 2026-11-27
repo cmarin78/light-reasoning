@@ -25,6 +25,23 @@ Para obtener los valores exactos, te recomendaría buscar en los siguientes siti
     assert _is_deflective_surrender(cesar_case_1) is True
     assert _is_deflective_surrender(cesar_case_2) is True
 
+    cesar_case_m5 = """Para obtener el mejor precio de una MacBook Pro con chip M5 Max, 64 GB de RAM y 2 TB de disco en Argentina, consulta las siguientes opciones:
+
+• Compumacypc: Ofrece diferentes configuraciones de MacBook Pro, incluyendo modelos con chip M5. Aunque no encuentro específicamente la configuración que buscas, puedes visitar su sitio web para ver las opciones disponibles y contactarlos directamente para obtener un precio personalizado. Compumacypc
+• Apple: El sitio oficial de Apple también tiene información sobre las MacBook Pro con chip M5 Max. Puedes visitar la página para ver las especificaciones y contactar a Apple para obtener un precio personalizado. Apple MacBook Pro
+
+Para obtener el mejor precio, te recomendaría contactar directamente a Compumacypc o a Apple para obtener un precio personalizado para la configuración específica que buscas."""
+
+    cesar_case_clima = """Para obtener la temperatura máxima esperada para este fin de semana en Buenos Aires, consulta los siguientes sitios:
+
+• Clima el fin de semana en Buenos Aires: Clima.com
+• El tiempo en Buenos Aires el fin de semana: Meteored España
+
+Estos sitios proporcionan pronósticos detallados para el fin de semana, incluyendo la temperatura máxima esperada."""
+
+    assert _is_deflective_surrender(cesar_case_m5) is True
+    assert _is_deflective_surrender(cesar_case_clima) is True
+
 
 def test_legitimate_analytical_answer_is_not_deflection():
     legit_answer = """El tipo de cambio en Argentina se segmenta principalmente entre el mercado oficial (Mercado Único y Libre de Cambios - MULC) regulado por el BCRA bajo un esquema de crawling peg, y los mercados financieros libres (Dólar MEP a través de bonos AL30/GD30, Dólar CCL para giro de divisas y Dólar Blue en el mercado informal). La brecha cambiaria histórica fluctúa según las restricciones de acceso a divisas y la emisión monetaria."""

@@ -707,18 +707,18 @@ _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"la\s+b[uú]squeda\s+no\s+arr(?:oj[oó]|ojo)\s+(?:fuentes|resultados))"
     r".*?"
     r"(?:puedes\s+visitar|"
-    r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|"
+    r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar|verificar)|"
     r"visita\s+sitios\s+web|"
     r"consultar\s+sitios|"
     r"you\s+can\s+(?:visit|check|search)|"
-    r"sitios\s+web\s+(?:como|financieros|confiables)|"
+    r"sitios\s+web|"
     r"sitio\s+web\s+oficial|"
     r"buscar\s+en\s+sitios\s+web|"
     r"no\s+puedo\s+proporcionar\s+enlaces|"
     r"buscar\s+informaci[oó]n\s+sobre\s+las\s+versiones)"
     r"|"
     r"(?:puedes\s+visitar|"
-    r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|"
+    r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar|verificar)|"
     r"visita\s+sitios\s+web|"
     r"consultar\s+sitios|"
     r"you\s+can\s+(?:visit|check|search)|"
@@ -733,6 +733,12 @@ _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"valores\s+actuales|"
     r"obtener\s+esta\s+informaci[oó]n|"
     r"obtener\s+los\s+valores)"
+    r"|"
+    r"(?:para\s+obtener\s+.*?,?\s*(?:consulta|visita|revisa|accede\s+a)\s+(?:las?\s+siguientes?\s+)?(?:opciones|sitios|p[aá]ginas|fuentes|enlaces))"
+    r"|"
+    r"(?:estos\s+sitios\s+proporcionan\s+(?:pron[oó]sticos|informaci[oó]n|detalles))"
+    r"|"
+    r"(?:te\s+(?:recomiendo|sugiero)\s+(?:contactar\s+directamente\s+a|consultar\s+directamente\s+a|verificar\s+directamente\s+en))"
     r")",
     re.IGNORECASE | re.DOTALL,
 )
@@ -761,7 +767,12 @@ def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
                 "te sugiero buscar en sitios",
                 "para obtener los valores exactos",
                 "no puedo proporcionar enlaces",
-                "la generación más reciente de chips",
+                "consulta las siguientes opciones",
+                "consulta los siguientes sitios",
+                "estos sitios proporcionan",
+                "te recomendaría contactar directamente",
+                "te sugiero contactar directamente",
+                "te recomiendo verificar directamente",
             )
         ):
             continue
