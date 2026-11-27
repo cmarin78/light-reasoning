@@ -704,9 +704,7 @@ _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"no\s+(?:se\s+)?encontraron\s+(?:resultados|fuentes|espec[íi]ficas?)|"
     r"no\s+results?\s+(?:were\s+)?found|"
     r"no\s+espec[íi]ficos?\s+para|"
-    r"la\s+b[uú]squeda\s+no\s+arr(?:oj[oó]|ojo)\s+(?:fuentes|resultados)|"
-    r"la\s+generaci[oó]n\s+m[aá]s\s+reciente\s+de\s+chips?\s+m[12]|"
-    r"chips?\s+m[12]\s+son\s+las?\s+que\s+est[aá]n\s+disponibles)"
+    r"la\s+b[uú]squeda\s+no\s+arr(?:oj[oó]|ojo)\s+(?:fuentes|resultados))"
     r".*?"
     r"(?:puedes\s+visitar|"
     r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|"
@@ -737,11 +735,6 @@ _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"obtener\s+los\s+valores)"
     r")",
     re.IGNORECASE | re.DOTALL,
-)
-
-_SEARCH_TRIGGER_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"\b(precio|precios|costo|costos|cotizaci[oó]n|cotizar|comprar|conseguir|donde\s+comprar|cu[aá]nto\s+(?:sale|cuesta)|mejor\s+precio)\b",
-    re.IGNORECASE,
 )
 
 
@@ -1037,17 +1030,6 @@ async def _react_stream(
         calls.extend(_openai_calls(session.client.last_tool_calls))
         if not calls:
             clean_final = strip_tool_calls(assistant_text, known_tools=known_tools)
-            # Enforce search invocation if the inquiry requires current commercial/pricing grounding
-            if iteration == 0 and _SEARCH_TRIGGER_PATTERN.search(user_text) and "web_search" in known_tools:
-                yield _reset_frame(completion_id, created_time, model_name)
-                directive = (
-                    "[DIRECTIVA DEL SISTEMA: La consulta solicita precios, cotización o disponibilidad comercial en el mercado actual. "
-                    "Está TERMINANTEMENTE PROHIBIDO responder de memoria o asumir fechas de lanzamiento de tu memoria interna. "
-                    "DEBES invocar de inmediato la herramienta web_search con el modelo exacto pedido por el usuario para verificar los datos reales.]"
-                )
-                session.record_turn("USER", directive, universe_id)
-                prepared = session.prepare_turn(user_text, universe_id)
-                continue
             # Output guardrail: the answer is checked on the CPU against the
             # declared rules. A minor format deviation is sanitised; a real
             # violation is withheld and a correction directive is reinjected.
@@ -2258,7 +2240,6 @@ def create_app(
     async def presence_briefing_endpoint(request: Request) -> Any:
         """Generate a contextual proactive briefing upon recognizing user presence."""
         from sensory.audio_engine import get_audio_engine
-        from mcp.tools.web_search import _resolve_weather_or_direct_fallback
 
         audio = request.query_params.get("audio", "false").lower() in {"true", "1"}
         user_name = request.query_params.get("user", "Cesar").strip()
@@ -2272,13 +2253,8 @@ def create_app(
         loop = getattr(app.state, "dream_loop", None)
         cycles = getattr(loop, "cycles_completed", 0) if loop else 0
 
-        # 2. Weather in Buenos Aires
-        weather_items = _resolve_weather_or_direct_fallback("clima buenos aires caba")
+        # 2. Workstation ambient telemetry
         weather_summary = "Cielo despejado con temperaturas veraniegas"
-        if weather_items:
-            full_w = weather_items[0].get("snippet", weather_summary)
-            if "|" in full_w:
-                weather_summary = full_w.split("|")[0].replace("Pronóstico meteorológico oficial para Buenos Aires (CABA / Belgrano):", "").strip()
 
         # 3. User directives from KùzuDB
         session = session_manager.session()

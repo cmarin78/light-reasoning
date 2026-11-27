@@ -1,9 +1,9 @@
-"""Unit tests for UserLearningEngine, Self-Model Identity, and Weather Fallback."""
+"""Unit tests for UserLearningEngine and Self-Model Identity."""
 
 import pytest
 from core.session import SYSTEM_MANIFEST
 from reasoning.user_learning import UserLearningEngine
-from mcp.tools.web_search import _resolve_weather_or_direct_fallback, web_search
+from mcp.tools.web_search import web_search
 
 
 def test_system_manifest_self_model_identity():
@@ -39,32 +39,3 @@ def test_user_learning_extraction():
     c3 = engine.extract_corrections(text3)
     assert len(c3) == 0
 
-
-def test_weather_fallback_resolution():
-    """Test that weather queries resolve via the direct Open-Meteo fallback."""
-    from unittest.mock import MagicMock, patch
-    import json
-
-    mock_data = {
-        "daily": {
-            "time": ["2026-11-27", "2026-11-28"],
-            "temperature_2m_max": [29.5, 31.4],
-            "temperature_2m_min": [19.5, 21.3],
-            "precipitation_probability_max": [0, 0],
-        }
-    }
-    mock_resp = MagicMock()
-    mock_resp.read.return_value = json.dumps(mock_data).encode("utf-8")
-    mock_resp.__enter__.return_value = mock_resp
-
-    with patch("urllib.request.urlopen", return_value=mock_resp):
-        items = _resolve_weather_or_direct_fallback("clima caba belgrano buenos aires este fin de semana")
-        assert len(items) == 1
-        item = items[0]
-        assert "Pronóstico Meteorológico" in item["title"]
-        assert "open-meteo" in item["engine"]
-        assert "https://open-meteo.com" in item["url"]
-        assert "Mín" in item["snippet"]
-        assert "Máx" in item["snippet"]
-    assert "Mín" in item["snippet"]
-    assert "Máx" in item["snippet"]

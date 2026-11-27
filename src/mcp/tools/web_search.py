@@ -314,90 +314,6 @@ def verify_source(
     }
 
 
-def _resolve_direct_domain_fallback(query: str) -> list[dict[str, Any]]:
-    """Resolve live domain data (weather, Argentine currency rates) when search engines are throttled or empty."""
-    q_lower = query.lower()
-
-    # 1. Argentine Currency / Dollar Rates (live official, blue, mep, ccl, etc.)
-    dollar_keywords = ("dolar", "dólar", "cotizacion", "cotización", "tipo de cambio", "dolares", "dólares")
-    if any(k in q_lower for k in dollar_keywords):
-        try:
-            req = urllib.request.Request(
-                "https://dolarapi.com/v1/dolares",
-                headers={"User-Agent": "Synap-Cognitive-Engine/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
-                data = json.loads(resp.read().decode())
-                rates = []
-                fecha = ""
-                for item in data:
-                    name = item.get("nombre", "")
-                    if name.lower() == "bolsa":
-                        name = "Bolsa (MEP)"
-                    elif "liquidaci" in name.lower():
-                        name = "Contado con Liquidación (CCL)"
-                    compra = item.get("compra")
-                    venta = item.get("venta")
-                    fecha = str(item.get("fechaActualizacion", ""))[:10]
-                    if compra is not None and venta is not None:
-                        rates.append(f"{name}: Compra ${compra} / Venta ${venta}")
-                    elif venta is not None:
-                        rates.append(f"{name}: ${venta}")
-                if rates:
-                    snippet = f"Cotizaciones oficiales y financieras del dólar en Argentina ({fecha}): " + " | ".join(rates)
-                    return [{
-                        "title": "Cotizaciones Oficiales y Paralelas del Dólar en Argentina (DolarApi)",
-                        "url": "https://dolarapi.com",
-                        "snippet": snippet,
-                        "engine": "dolarapi",
-                        "verified": True,
-                        "status_code": 200,
-                        "_upstream_rank": 0,
-                    }]
-        except Exception as exc:
-            logger.debug("Dollar rate direct fallback failed: %s", exc)
-
-    # 2. Meteorological Forecast (Open-Meteo)
-    weather_keywords = ("clima", "tiempo", "weather", "pronostico", "pronóstico", "temperatura")
-    if any(k in q_lower for k in weather_keywords):
-        lat, lon = -34.6037, -58.3816
-        loc_name = "Buenos Aires (CABA / Belgrano)"
-        try:
-            url = (
-                f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
-                f"&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-                f"&timezone=America%2FArgentina%2FBuenos_Aires"
-            )
-            req = urllib.request.Request(url, headers={"User-Agent": "Synap-Cognitive-Engine/1.0"})
-            with urllib.request.urlopen(req, timeout=3.5) as resp:
-                data = json.loads(resp.read().decode())
-                daily = data.get("daily", {})
-                times = daily.get("time", [])
-                maxs = daily.get("temperature_2m_max", [])
-                mins = daily.get("temperature_2m_min", [])
-                rains = daily.get("precipitation_probability_max", [])
-                days_summary = []
-                for t, mn, mx, r in zip(times[:4], mins[:4], maxs[:4], rains[:4]):
-                    cond = "Soleado / Despejado" if r < 20 else ("Probables precipitaciones" if r > 50 else "Parcialmente nublado")
-                    days_summary.append(f"{t}: Mín {mn}°C / Máx {mx}°C, {cond} (prob. precipitación {r}%)")
-                snippet = f"Pronóstico meteorológico oficial para {loc_name}: " + " | ".join(days_summary)
-                return [{
-                    "title": f"Pronóstico Meteorológico Oficial - {loc_name}",
-                    "url": "https://open-meteo.com",
-                    "snippet": snippet,
-                    "engine": "open-meteo",
-                    "verified": True,
-                    "status_code": 200,
-                    "_upstream_rank": 0,
-                }]
-        except Exception as exc:
-            logger.debug("Weather fallback failed: %s", exc)
-    return []
-
-
-_resolve_weather_or_direct_fallback = _resolve_direct_domain_fallback
-
-
 def web_search(
     query: str,
     max_results: int = DEFAULT_MAX_RESULTS,
@@ -472,18 +388,12 @@ def web_search(
                         logger.debug("Distilled search retry failed: %s", dist_exc)
 
             if not pool:
-                fallback_items = _resolve_direct_domain_fallback(clean_query)
-                if not fallback_items and 'distilled' in locals() and distilled:
-                    fallback_items = _resolve_direct_domain_fallback(distilled)
-                if fallback_items:
-                    pool = fallback_items
-                else:
-                    return {
-                        "query": clean_query,
-                        "total_found": 0,
-                        "results": [],
-                        "status": "success",
-                    }
+                return {
+                    "query": clean_query,
+                    "total_found": 0,
+                    "results": [],
+                    "status": "success",
+                }
 
             verified_pool = pool
             filtered_count = 0

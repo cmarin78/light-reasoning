@@ -1,10 +1,7 @@
-"""Unit tests for search resilience, direct currency fallback, and anti-deflection guard."""
-
-from unittest.mock import MagicMock, patch
+"""Unit tests for search resilience and anti-deflection guard."""
 
 from gateway.react import format_observation
 from gateway.server import _is_deflective_surrender
-from mcp.tools.web_search import _resolve_direct_domain_fallback
 
 
 def test_deflective_surrender_detection():
@@ -32,25 +29,6 @@ Para obtener los valores exactos, te recomendaría buscar en los siguientes siti
 def test_legitimate_analytical_answer_is_not_deflection():
     legit_answer = """El tipo de cambio en Argentina se segmenta principalmente entre el mercado oficial (Mercado Único y Libre de Cambios - MULC) regulado por el BCRA bajo un esquema de crawling peg, y los mercados financieros libres (Dólar MEP a través de bonos AL30/GD30, Dólar CCL para giro de divisas y Dólar Blue en el mercado informal). La brecha cambiaria histórica fluctúa según las restricciones de acceso a divisas y la emisión monetaria."""
     assert _is_deflective_surrender(legit_answer) is False
-
-
-def test_direct_currency_fallback():
-    mock_payload = b"""[
-        {"moneda":"USD","casa":"oficial","nombre":"Oficial","compra":1570,"venta":1620,"fechaActualizacion":"2026-11-27T13:00:00.000Z"},
-        {"moneda":"USD","casa":"blue","nombre":"Blue","compra":1680,"venta":1700,"fechaActualizacion":"2026-11-27T15:59:00.000Z"}
-    ]"""
-
-    mock_resp = MagicMock()
-    mock_resp.read.return_value = mock_payload
-    mock_resp.__enter__.return_value = mock_resp
-
-    with patch("urllib.request.urlopen", return_value=mock_resp):
-        items = _resolve_direct_domain_fallback("como cotizo hoy el dolar en argentina? oficial y extraoficial")
-        assert len(items) == 1
-        assert items[0]["engine"] == "dolarapi"
-        assert items[0]["verified"] is True
-        assert "Oficial: Compra $1570 / Venta $1620" in items[0]["snippet"]
-        assert "Blue: Compra $1680 / Venta $1700" in items[0]["snippet"]
 
 
 def test_react_observation_guidance_on_empty_search():
