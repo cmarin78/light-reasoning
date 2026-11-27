@@ -2185,7 +2185,7 @@ def create_app(
         from mcp.tools.web_search import _resolve_weather_or_direct_fallback
 
         audio = request.query_params.get("audio", "false").lower() in {"true", "1"}
-        user_name = request.query_params.get("user", "Carlos").strip()
+        user_name = request.query_params.get("user", "Cesar").strip()
         user_id = user_name.lower().replace(" ", "_")
 
         now = datetime.now()
@@ -2644,7 +2644,7 @@ def create_app(
 
         last_user_msg = await _enrich_with_ocr_if_needed(last_user_msg)
 
-        active_user_name = (x_synap_user_name or "Carlos").strip()
+        active_user_name = (x_synap_user_name or "Cesar").strip()
         active_user_id = active_user_name.lower().replace(" ", "_")
 
         if x_synap_user_name and x_synap_user_name.strip():

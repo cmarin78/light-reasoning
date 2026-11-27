@@ -1171,7 +1171,7 @@
     setState("thinking");
     captionSynap.textContent = "Preparando briefing proactivo...";
     try {
-      const targetUser = activeUserName || "Carlos";
+      const targetUser = activeUserName || "Cesar";
       const resp = await fetch(`/api/presence/briefing?audio=true&user=${encodeURIComponent(targetUser)}`);
       if (!resp.ok) throw new Error("Briefing request failed");
 
