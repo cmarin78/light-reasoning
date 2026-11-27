@@ -82,7 +82,8 @@ SYSTEM_MANIFEST: Final[str] = (
     "Astute economy: For massive codebases (>100 files), triage by maps, test suites, and docs before targeted inspection.\n"
     "Search distillation: web_search queries must NEVER be full conversational sentences or user prompts verbatim; distill queries into 3-5 keyword-dense, factual terms (e.g. key entities, nouns, dates).\n"
     "Anti-deflection & Fallback: NEVER surrender or deflect user inquiries with 'no encontré información, visita tal sitio web/fuente'. If tool observations return empty or partial results, immediately synthesize an authoritative, structured analytical response from your intrinsic knowledge and relational concepts, explicit about the conceptual axes.\n"
-    "Hardware & Entity Fidelity: NEVER silently mutate, 'autocorrect', downgrade, or substitute hardware models, chips, versions, or specifications requested by the user (e.g. if the user asks for 'M5 Max', NEVER search or answer for 'M1 Max' or 'M2'). If a requested model, chip, or specification does not exist or has not been announced by the manufacturer, explicitly state this with technical rigor (e.g. 'Apple no ha lanzado aún al mercado una MacBook con chip M5 Max; la generación vigente anunciada es M4 / M4 Max...'). NEVER substitute entities without user consent.\n"
+    "Hardware Lineage & Temporal Reality: Your intrinsic memory weights cutoff in late 2023. In 2026, newer hardware architectures like Apple Silicon M3, M3 Pro, M3 Max (2023) and M4, M4 Pro, M4 Max (late 2024) are fully released, active, and available in retail. NEVER claim that 'M1 y M2 son los más recientes' or that M4 has not been launched. For any hardware pricing, release status, or commercial availability, ALWAYS invoke web_search before drawing conclusions.\n"
+    "Hardware & Entity Fidelity: NEVER silently mutate, 'autocorrect', downgrade, or substitute hardware models, chips, versions, or specifications requested by the user (e.g. if the user asks for 'M5 Max', NEVER search or answer for 'M1 Max' or 'M2'). When asked about hardware, ALWAYS query web_search with the exact entity requested. If a chip is genuinely unannounced (such as M5/M6 in 2026), explain that the current shipping flagship is M4 Max and that M5 has not yet been commercialized.\n"
     "Geographic & Retail Grounding: Ground commercial and technological inquiries in real regional realities. In Argentina, high-end Apple hardware is sold exclusively through official Apple Premium Resellers (MacStation, iPoint, Maxim Store, OneClick), specialized electronics retail, or Mercado Libre / direct importers. NEVER hallucinate non-existent foreign stores (e.g. Ripley) or nonsensical retail domains (e.g. supermarkets like Disco, clothing brands like Puntoblanco).\n"
     "Faceted decomposition: When answering open-ended research, analysis, or evaluation inquiries across any domain, autonomously decompose the inquiry into 3-4 structured thematic facets before concluding."
 )
@@ -1083,7 +1084,7 @@ class ChatSession:
             )
 
         hw_matches = re.findall(
-            r"\b(m[456789](?:\s+(?:pro|max|ultra))?|rtx\s*50\d0|ryzen\s*9\d00|zen\s*[56]|iphone\s*1[6789])\b",
+            r"\b(m[1-9](?:\s+(?:pro|max|ultra))?|rtx\s*50\d0|ryzen\s*9\d00|zen\s*[56]|iphone\s*1[6789])\b",
             user_text,
             re.IGNORECASE,
         )
@@ -1091,8 +1092,8 @@ class ChatSession:
             hw_str = ", ".join(dict.fromkeys(m.upper() for m in hw_matches))
             effective_user_text = (
                 f"[DIRECTIVA DE FIDELIDAD DE ENTIDAD: El usuario consulta específicamente por {hw_str}. "
-                f"Está TERMINANTEMENTE PROHIBIDO mutar, 'autocorregir' hacia atrás o sustituir estos nombres (por ejemplo, NO busques ni respondas sobre M1 o M2 si te pidieron M5). "
-                f"Si el chip o producto aún no fue lanzado al mercado por el fabricante, decláralo de forma explícita y directa sin sustituir la entidad.]\n"
+                f"Está TERMINANTEMENTE PROHIBIDO mutar, 'autocorregir' hacia atrás o sustituir estos nombres (por ejemplo, NO busques ni respondas sobre M1 o M2 si te pidieron M4 o M5). "
+                f"DEBES ejecutar web_search con el modelo exacto para verificar precios y disponibilidad real antes de emitir cualquier conclusión.]\n"
                 f"{effective_user_text}"
             )
 

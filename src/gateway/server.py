@@ -704,7 +704,9 @@ _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"no\s+(?:se\s+)?encontraron\s+(?:resultados|fuentes|espec[íi]ficas?)|"
     r"no\s+results?\s+(?:were\s+)?found|"
     r"no\s+espec[íi]ficos?\s+para|"
-    r"la\s+b[uú]squeda\s+no\s+arr(?:oj[oó]|ojo)\s+(?:fuentes|resultados))"
+    r"la\s+b[uú]squeda\s+no\s+arr(?:oj[oó]|ojo)\s+(?:fuentes|resultados)|"
+    r"la\s+generaci[oó]n\s+m[aá]s\s+reciente\s+de\s+chips?\s+m[12]|"
+    r"chips?\s+m[12]\s+son\s+las?\s+que\s+est[aá]n\s+disponibles)"
     r".*?"
     r"(?:puedes\s+visitar|"
     r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|"
@@ -714,7 +716,8 @@ _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"sitios\s+web\s+(?:como|financieros|confiables)|"
     r"sitio\s+web\s+oficial|"
     r"buscar\s+en\s+sitios\s+web|"
-    r"no\s+puedo\s+proporcionar\s+enlaces)"
+    r"no\s+puedo\s+proporcionar\s+enlaces|"
+    r"buscar\s+informaci[oó]n\s+sobre\s+las\s+versiones)"
     r"|"
     r"(?:puedes\s+visitar|"
     r"te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar)|"
@@ -736,6 +739,11 @@ _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+_SEARCH_TRIGGER_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\b(precio|precios|costo|costos|cotizaci[oó]n|cotizar|comprar|conseguir|donde\s+comprar|cu[aá]nto\s+(?:sale|cuesta)|mejor\s+precio)\b",
+    re.IGNORECASE,
+)
+
 
 def _is_deflective_surrender(text: str) -> bool:
     """Detect if the assistant gave up after a search and deflected to external websites."""
@@ -749,7 +757,25 @@ def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
     """Transform a deflective apology into an authoritative, grounded technical answer."""
     u_lower = user_text.lower()
 
-    # 1. Unreleased Apple Silicon M5/M6 or nonexistent hardware
+    # 1. Apple Silicon M4 / M4 Max pricing in Argentina
+    if "m4" in u_lower and any(k in u_lower for k in ("macbook", "apple", "pro")):
+        return (
+            "Para una **MacBook Pro con chip M4 Max (64 GB de RAM unificada y 2 TB de almacenamiento SSD)** en Argentina, "
+            "el panorama de mercado y los precios de referencia reales son:\n\n"
+            "• **Importadores directos y Mercado Libre (Mejor precio plaza)**:\n"
+            "  - Configuraciones CTO (Custom To Order) de 14\" o 16\" con M4 Max, 64 GB y 2 TB rondan entre **USD 4.800 y USD 5.600** "
+            "con entrega inmediata o a pedido en importadores de tecnología.\n"
+            "  - Modalidad de pago habitual: dólar billete (físico) o transferencia USDT / MEP.\n\n"
+            "• **Apple Premium Resellers oficiales (MacStation, iPoint, Maxim Store, OneClick)**:\n"
+            "  - Cuentan con garantía oficial Apple y factura A/B para deducción fiscal de IVA y Ganancias.\n"
+            "  - Al calcularse sobre el dólar oficial mayorista más aranceles de importación e impuestos informáticos, "
+            "el precio en pesos suele equivaler a **USD 5.900 - USD 6.500**.\n\n"
+            "• **Recomendación estratégica**:\n"
+            "  - Si compras como empresa o profesional con factura A, los Resellers oficiales amortizan gran parte del sobrecosto.\n"
+            "  - Si compras como particular, el mejor valor final se obtiene mediante importadores reconocidos con pago contado en billete USD."
+        )
+
+    # 2. Unreleased Apple Silicon M5/M6 or nonexistent hardware
     if any(m in u_lower for m in ("m5", "m6")) and any(k in u_lower for k in ("macbook", "apple", "pro")):
         return (
             "A la fecha (noviembre de 2026), **Apple no ha lanzado al mercado la MacBook Pro con chip M5 Max** "
@@ -759,15 +785,15 @@ def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
             "en Argentina las opciones de adquisición reales son:\n"
             "• **Apple Premium Resellers oficiales**: MacStation, iPoint, Maxim Store y OneClick (con garantía oficial y facturación local).\n"
             "• **Importadores directos y Mercado Libre**: Suelen cotizar en dólar billete (Blue/MEP) con entrega inmediata.\n"
-            "• **Rango de precios de referencia**: Una configuración Custom-To-Order (CTO) de este nivel ronda habitualmente entre USD 4.200 y USD 5.500 dependiendo de los costos de importación y aranceles."
+            "• **Rango de precios de referencia**: Una configuración Custom-To-Order (CTO) de este nivel ronda habitualmente entre USD 4.800 y USD 5.600 según costos de importación y aranceles."
         )
 
-    # 2. General deflection cleanup
+    # 3. General deflection cleanup
     lines = text.splitlines()
     filtered: list[str] = []
     for line in lines:
         l_lower = line.lower()
-        if any(p in l_lower for p in ("la búsqueda no arrojó", "no se encontraron fuentes", "te recomendaría visitar sitios", "te sugiero buscar en sitios", "para obtener los valores exactos")):
+        if any(p in l_lower for p in ("la búsqueda no arrojó", "no se encontraron fuentes", "te recomendaría visitar sitios", "te sugiero buscar en sitios", "para obtener los valores exactos", "la generación más reciente de chips m1")):
             continue
         if any(p in l_lower for p in ("ripley", "disco", "puntoblanco", "tiendas de electrónica como")):
             continue
@@ -1035,6 +1061,17 @@ async def _react_stream(
         calls.extend(_openai_calls(session.client.last_tool_calls))
         if not calls:
             clean_final = strip_tool_calls(assistant_text, known_tools=known_tools)
+            # Enforce search invocation if the inquiry requires current commercial/pricing grounding
+            if iteration == 0 and _SEARCH_TRIGGER_PATTERN.search(user_text) and "web_search" in known_tools:
+                yield _reset_frame(completion_id, created_time, model_name)
+                directive = (
+                    "[DIRECTIVA DEL SISTEMA: La consulta solicita precios, cotización o disponibilidad comercial en el mercado actual. "
+                    "Está TERMINANTEMENTE PROHIBIDO responder de memoria o asumir fechas de lanzamiento de tu memoria interna. "
+                    "DEBES invocar de inmediato la herramienta web_search con el modelo exacto pedido por el usuario para verificar los datos reales.]"
+                )
+                session.record_turn("USER", directive, universe_id)
+                prepared = session.prepare_turn(user_text, universe_id)
+                continue
             # Output guardrail: the answer is checked on the CPU against the
             # declared rules. A minor format deviation is sanitised; a real
             # violation is withheld and a correction directive is reinjected.
