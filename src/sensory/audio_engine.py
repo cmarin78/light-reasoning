@@ -107,6 +107,59 @@ class AudioEngine:
                 except OSError:
                     pass
 
+    @staticmethod
+    def normalize_for_speech(text: str) -> str:
+        """Normalize technical, markdown, URL, and symbolic text into natural human spoken phonetics."""
+        import re
+
+        # 1. Code blocks & backticks
+        clean = re.sub(r"```[\s\S]*?```", "El detalle de código podés verlo en la tarjeta en pantalla.", text)
+        clean = re.sub(r"`([^`]+)`", r"\1", clean)
+
+        # 2. Markdown links: [Texto](http...) -> Texto
+        clean = re.sub(r"\[([^\]]+)\]\(https?://[^\)]+\)", r"\1", clean)
+
+        # 3. Bare URLs -> natural spoken references
+        def _clean_url(m: re.Match[str]) -> str:
+            url = m.group(0).lower()
+            if "smn.gob.ar" in url:
+                return "el sitio del Servicio Meteorológico"
+            if "open-meteo" in url:
+                return "el reporte meteorológico"
+            if "github.com" in url:
+                return "GitHub"
+            if "wikipedia.org" in url:
+                return "Wikipedia"
+            m_dom = re.search(r"https?://(?:www\.)?([^/]+)", url)
+            if m_dom:
+                dom = m_dom.group(1).split(".")[0].capitalize()
+                return f"la web de {dom}"
+            return "la web"
+
+        clean = re.sub(r"(?:en\s+(?:el\s+enlace\s+)?)?https?://\S+", lambda m: f"en {_clean_url(m)}", clean)
+        clean = re.sub(r"\ben\s+en\b", "en", clean)
+
+        # 4. Units & abbreviations
+        clean = re.sub(r"(\d+(?:\.\d+)?)\s*°\s*C\b", r"\1 grados", clean)
+        clean = re.sub(r"(\d+)\s*%", r"\1 por ciento", clean)
+        clean = re.sub(r"\bCABA\b", "Caba", clean)
+        clean = re.sub(r"\bSMN\b", "Servicio Meteorológico", clean)
+        clean = re.sub(r"\bprob\.\s*", "probabilidad de ", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"\bm[ií]n(?:\.|\b)\s*", "mínima de ", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"\bm[aá]x(?:\.|\b)\s*", "máxima de ", clean, flags=re.IGNORECASE)
+
+        # 5. Clean symbols, bullets, slashes
+        clean = re.sub(r"[•\*\-]\s*", "", clean)
+        clean = re.sub(r"\s*/\s*", ", ", clean)
+        clean = re.sub(r"\(([^)]+)\)", r", \1, ", clean)
+        clean = re.sub(r"[\*_#~│─╭╰\[\]\<\>|]", "", clean)
+
+        # 6. Natural speech punctuation
+        clean = re.sub(r",\s*,+", ",", clean)
+        clean = re.sub(r"\s+([,\.!?:;])", r"\1", clean)
+        clean = re.sub(r"\s+", " ", clean).strip()
+        return clean
+
     def synthesize(
         self,
         text: str,
@@ -115,7 +168,7 @@ class AudioEngine:
         lang: str = "es",
     ) -> bytes:
         """Synthesize natural voice audio from text into WAV bytes."""
-        clean_text = text.strip()
+        clean_text = self.normalize_for_speech(text)
         if not clean_text:
             raise ValueError("Text to synthesize cannot be empty")
 
