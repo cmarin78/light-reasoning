@@ -314,6 +314,45 @@ def verify_source(
     }
 
 
+def _resolve_weather_or_direct_fallback(query: str) -> list[dict[str, Any]]:
+    """Resolve weather forecasts or direct data when upstream search engines are throttled."""
+    q_lower = query.lower()
+    weather_keywords = ("clima", "tiempo", "weather", "pronostico", "pronóstico", "temperatura")
+    if any(k in q_lower for k in weather_keywords):
+        # Coordinates for Buenos Aires / CABA / Belgrano (-34.6037, -58.3816)
+        lat, lon = -34.6037, -58.3816
+        loc_name = "Buenos Aires (CABA / Belgrano)"
+        try:
+            url = (
+                f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+                f"&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+                f"&timezone=America%2FArgentina%2FBuenos_Aires"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "Synap-Cognitive-Engine/1.0"})
+            with urllib.request.urlopen(req, timeout=3.5) as resp:
+                data = json.loads(resp.read().decode())
+                daily = data.get("daily", {})
+                times = daily.get("time", [])
+                maxs = daily.get("temperature_2m_max", [])
+                mins = daily.get("temperature_2m_min", [])
+                rains = daily.get("precipitation_probability_max", [])
+                days_summary = []
+                for t, mn, mx, r in zip(times[:4], mins[:4], maxs[:4], rains[:4]):
+                    cond = "Soleado / Despejado" if r < 20 else ("Probables precipitaciones" if r > 50 else "Parcialmente nublado")
+                    days_summary.append(f"{t}: Mín {mn}°C / Máx {mx}°C, {cond} (prob. precipitación {r}%)")
+                snippet = f"Pronóstico meteorológico oficial para {loc_name}: " + " | ".join(days_summary)
+                return [{
+                    "title": f"Pronóstico Meteorológico Oficial - {loc_name}",
+                    "url": "https://open-meteo.com",
+                    "snippet": snippet,
+                    "engine": "open-meteo",
+                    "_upstream_rank": 0,
+                }]
+        except Exception as exc:
+            logger.debug("Weather fallback failed: %s", exc)
+    return []
+
+
 def web_search(
     query: str,
     max_results: int = DEFAULT_MAX_RESULTS,
@@ -358,12 +397,16 @@ def web_search(
                     "_upstream_rank": rank_idx,
                 })
             if not pool:
-                return {
-                    "query": clean_query,
-                    "total_found": 0,
-                    "results": [],
-                    "status": "success",
-                }
+                fallback_items = _resolve_weather_or_direct_fallback(clean_query)
+                if fallback_items:
+                    pool = fallback_items
+                else:
+                    return {
+                        "query": clean_query,
+                        "total_found": 0,
+                        "results": [],
+                        "status": "success",
+                    }
 
             verified_pool = pool
             filtered_count = 0
