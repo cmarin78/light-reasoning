@@ -55,8 +55,9 @@ CURIOUS_SYSTEM_PROMPT: Final[str] = (
     "conocimiento técnico riguroso a partir de resultados de investigación para "
     "expandir la memoria permanente del sistema.\n"
     "A partir del tema investigado y la evidencia recopilada, debes generar un "
-    "concepto declarativo riguroso y una heurística procedural concreta (con "
-    "primitivas verificables de hardware o arquitectura, evitando generalidades).\n"
+    "concepto declarativo riguroso, una heurística procedural concreta (con "
+    "primitivas verificables de hardware o arquitectura, evitando generalidades), "
+    "y una nueva pregunta/duda profunda que surja de este aprendizaje para continuar investigando.\n"
     "Responde ÚNICAMENTE con un objeto JSON válido, sin texto adicional:\n"
     "{\n"
     '  "concept": {\n'
@@ -70,6 +71,11 @@ CURIOUS_SYSTEM_PROMPT: Final[str] = (
     '    "avoid": "lo que falla o debe evitarse",\n'
     '    "lesson": "lección técnica aprendida",\n'
     '    "confidence": 0.85\n'
+    "  },\n"
+    '  "next_doubt": {\n'
+    '    "question": "pregunta profunda, límite no resuelto o duda técnica surgida",\n'
+    '    "domain": "dominio de la duda",\n'
+    '    "rationale": "por qué es crítico dudar o verificar esto empíricamente"\n'
     "  }\n"
     "}"
 )
@@ -273,7 +279,29 @@ class CuriosityEngine:
                 universe_id=str(cue.get("source_universe", "univ-default")),
             )
 
-        # 4. Mark cue resolved
+        # 4. Sprout recursive next doubt / curiosity cue if discovered
+        next_doubt = synthesis.get("next_doubt")
+        if next_doubt and isinstance(next_doubt, dict):
+            dq = str(next_doubt.get("question", "")).strip()
+            if len(dq) > 12:
+                d_id = f"cue_{hashlib.sha256(dq.lower().encode()).hexdigest()[:12]}"
+                d_domain = str(next_doubt.get("domain", cue.get("domain", "system"))).strip()
+                d_rat = str(next_doubt.get("rationale", f"Duda derivada de la investigación de {topic}")).strip()
+                try:
+                    self.graph.upsert_curiosity_cue(
+                        cue_id=d_id,
+                        topic=dq,
+                        domain=d_domain,
+                        rationale=d_rat,
+                        priority=0.88,
+                        state=STATE_CURIOUS_PENDING,
+                        source_universe=str(cue.get("source_universe", "univ-default")),
+                    )
+                    logger.info("Sprouted recursive nocturnal curiosity cue: %s", dq)
+                except Exception as exc:
+                    logger.warning("Failed to sprout next doubt cue: %s", exc)
+
+        # 5. Mark cue resolved
         self.graph.resolve_curiosity_cue(cue_id, state=STATE_CURIOUS_RESOLVED)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 

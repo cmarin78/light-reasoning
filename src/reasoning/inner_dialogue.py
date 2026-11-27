@@ -266,6 +266,9 @@ class InnerDialogueEngine:
             elapsed_ms=elapsed_ms,
         )
 
+    # Backward-compatible alias
+    conduct_debate = conduct_dialogue
+
     def _record(self, turn: InnerTurn, universe_id: str) -> None:
         """Record turn into the ephemeral scratchpad universe."""
         try:
