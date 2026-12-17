@@ -176,7 +176,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   the `start`/`stop`/`restart` lifecycle commands moved verbatim to
   `cli/commands/service.py` behind `register_service_commands(app)`.
   `main.py` is now only the Typer app, the callback and the historical
-  re-export surface (120 lines); the lifecycle test patches moved to
+  re-export surface (99 lines); the lifecycle test patches moved to
   `cli.commands.service`. CLI and goal tests 44 passed; full suite 393
   passed, 17 skipped; `mypy --strict src/cli` clean; `ael check --strict`
   0 findings; no OOM. T13 complete.

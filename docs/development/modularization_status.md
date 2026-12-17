@@ -64,7 +64,7 @@ routes and the ReAct helpers the chat group reads at registration time.
   `commands/service.py` (`omp`/`api`, worker pool, `start`/`stop`/`restart`).
 
 `main.py` is now only the Typer app, the callback and the historical
-re-export surface (120 lines). **T13 done.**
+re-export surface (99 lines). **T13 done.**
 
 ### Reasoning goal (`src/reasoning/goal/`)
 
