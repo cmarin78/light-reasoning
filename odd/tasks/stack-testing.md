@@ -28,13 +28,21 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
     method and hunt.py only mutates top-level functions, so it stays covered
     by `tests/test_goal_orchestrator.py` instead.
   - [x] T1.5 Committed with this document.
-- [ ] **T2 Stress battery**
-  - [ ] T2.1 Inventory `tests/stress/` scripts: offline vs live-server.
-  - [ ] T2.2 Run the offline ones with bounded parameters.
-  - [ ] T2.3 Record results and the exact blockers of live ones.
-- [ ] **T3 Quality evaluations**
-  - [ ] T3.1 Inspect `tests/quality/` prerequisites.
-  - [ ] T3.2 Run them if a model endpoint answers, otherwise mark blocked.
+- [x] **T2 Stress battery**
+  - [x] T2.1 `tests/stress/` holds scripts, not pytest tests: 3 offline
+    (`test_concurrent_workers`, `test_prefix_cache_latency`,
+    `test_vram_saturation`), 11 needing live llama-server/gateway endpoints.
+  - [x] T2.2 Offline runs: concurrent workers 430.7 q/s, P95 19.90 ms (gate
+    < 25 ms) PASS; prefix cache speedup 41.03x, warm TTFT gate passed; VRAM
+    saturation safe limit 15155 MB, Q4 fits, FP16 overflows.
+  - [x] T2.3 Blocked with evidence: no Synap gateway or llama-server answers
+    on 127.0.0.1:8000/8081/8082 (`/health` unreachable), so the live
+    benchmarks cannot run in this environment.
+- [x] **T3 Quality evaluations**
+  - [x] T3.1 Both `tests/quality/` scripts are live-model evaluations
+    (hallucination rate, retrieval precision) driven by the same gateway.
+  - [x] T3.2 Blocked with the same evidence: no model endpoint is listening;
+    they were not run rather than run against nothing.
 - [ ] **T4 Delivery**
   - [ ] T4.1 Final full suite, mypy and ael on a clean tree.
   - [ ] T4.2 Push the branch.
