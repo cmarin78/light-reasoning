@@ -1,7 +1,7 @@
 """Unit tests for search resilience and anti-deflection guard."""
 
 from gateway.react import format_observation
-from gateway.server import _is_deflective_surrender
+from gateway.guards import _is_deflective_surrender
 
 
 def test_deflective_surrender_detection() -> None:
@@ -56,7 +56,7 @@ def test_react_observation_guidance_on_empty_search() -> None:
 
 
 def test_synthesize_deflection_resolution_general() -> None:
-    from gateway.server import _synthesize_deflection_resolution
+    from gateway.guards import _synthesize_deflection_resolution
 
     raw_deflection = """La búsqueda no arrojó resultados específicos para el precio en Argentina. Sin embargo, puedo proporcionarte una estrategia:
 1. Consulta tiendas como Ripley, Disco, o Puntoblanco."""

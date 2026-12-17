@@ -1,6 +1,6 @@
 """Tests for the premature conversational stall detector and autonomous continuation guard."""
 
-from gateway.server import _is_premature_conversational_stall
+from gateway.guards import _is_premature_conversational_stall
 
 
 def test_detects_spanish_conversational_stalls() -> None:

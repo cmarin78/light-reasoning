@@ -1,0 +1,157 @@
+"""Anti-stall and anti-deflection guards for the ReAct loop.
+
+These pure text classifiers decide whether an assistant turn ended by asking
+permission to continue (a premature stall) or by delegating the search back
+to the user (a deflection surrender). They hold no session state, so they live
+apart from the gateway wiring.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Final
+
+__all__ = [
+    "_is_deflective_surrender",
+    "_is_premature_conversational_stall",
+    "_synthesize_deflection_resolution",
+]
+
+_STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"¿(?:deseas|quieres|te\s+gustar[íi]a)\s+que\s+(?:contin[uú]e|siga|proceda|comience|avance|genere|revise)\b"
+    r"|¿(?:procedo|comienzo|contin[uú]o|continuamos|seguimos)\s+(?:con\s+)?(?:el\s+|la\s+)?(?:siguiente|pr[óo]xim[oa]|cap[íi]tulo|secci[óo]n|paso|parte|revisi[óo]n)\b"
+    r"|¿(?:comienzo|procedo)\s+con\s+el\s+paso\b"
+    r"|¿deseas\s+que\s+siga\b"
+    r"|¿(?:te\s+gustar[íi]a|deseas|quieres)\s+que\s+revise\s+(?:alg[uú]n\s+)?otro\s+archivo\b"
+    r"|si\s+necesitas\s+ayuda\s+para\s+generar\b.*?\b(?:deseas|quieres)\s+que\s+siga\b"
+    r"|puedes\s+seguir\s+el\s+mismo\s+proceso\s+para\s+cada\s+secci[óo]n\b"
+    r"|si\s+necesitas\s+(?:una\s+)?revisi[óo]n\s+m[áa]s\s+detallada\s+de\s+alg[uú]n\s+otro\s+archivo.*?,\s*av[íi]same\b"
+    r"|shall\s+i\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r"|would\s+you\s+like\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r"|do\s+you\s+want\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r"|should\s+i\s+proceed\b"
+    r")"
+    r".*?[.?!¿?]?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_BLOCKER_OR_NOT_FOUND_PATTERNS: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"no\s+se\s+encontr[óoóa-z]*\b"
+    r"|no\s+existe\b"
+    r"|archivo\s+no\s+encontrado\b"
+    r"|no\s+pude\s+encontrar\b"
+    r"|file\s+not\s+found\b"
+    r"|not\s+found\b"
+    r"|no\s+tengo\s+acceso\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_PIPELINE_STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"¿(?:deseas|quieres|te\s+gustar[íi]a)\s+que\s+(?:contin[uú]e|siga|proceda|comience|avance|genere)\s+(?:con\s+)?(?:el\s+|la\s+)?(?:siguiente|pr[óo]xim[oa])\b"
+    r"|¿(?:procedo|comienzo|contin[uú]o|continuamos|seguimos)\s+(?:con\s+)?(?:el\s+|la\s+)?(?:siguiente|pr[óo]xim[oa]|cap[íi]tulo|secci[óo]n|paso|parte)\b"
+    r"|¿(?:comienzo|procedo)\s+con\s+el\s+paso\b"
+    r"|shall\s+i\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r"|would\s+you\s+like\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r"|do\s+you\s+want\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
+    r")"
+    r".*?[.?!¿?]?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"(?:te\s+(?:recomiendo|sugiero)\s+(?:visitar|buscar|consultar|verificar|contactar|revisar))|"
+    r"(?:puedes\s+(?:visitar|consultar|contactar|revisar)\s+(?:el\s+sitio|sitios|la\s+p[aá]gina|tiendas))|"
+    r"(?:consulta\s+(?:las?\s+siguientes?\s+)?(?:opciones|sitios|p[aá]ginas|fuentes|enlaces))|"
+    r"(?:estos\s+sitios\s+proporcionan\s+(?:pron[oó]sticos|informaci[oó]n|detalles))|"
+    r"(?:visita\s+(?:sitios\s+web|el\s+sitio\s+web|la\s+p[aá]gina\s+oficial))|"
+    r"(?:buscar\s+en\s+sitios\s+web)|"
+    r"(?:no\s+puedo\s+proporcionar\s+enlaces)|"
+    r"(?:la\s+b[uú]squeda\s+no\s+arr(?:oj[oó]|ojo)\s+(?:fuentes|resultados))|"
+    r"(?:no\s+se\s+encontraron\s+(?:fuentes|resultados)\s+espec[íi]ficos?)|"
+    r"(?:you\s+can\s+(?:visit|check|consult|see)\s+(?:the\s+|these\s+|external\s+)*(?:websites?|sites?|forums?|pages?|links?|resources?))|"
+    r"(?:for\s+more\s+information,?\s+(?:please\s+)?(?:visit|see|check|consult))|"
+    r"(?:refer\s+to\s+(?:the\s+)?(?:official\s+)?(?:website|documentation|forums?|docs))|"
+    r"(?:no\s+results?\s+(?:were|was)\s+found[^.]{0,120}?(?:visit|consult|check)\b)"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_premature_conversational_stall(text: str) -> bool:
+    """Detect if the assistant finished turn by asking whether to continue rather than completing the task."""
+    clean = text.strip()
+    if not clean:
+        return False
+    # If the assistant is legitimately reporting a missing file, error, or access blocker,
+    # asking the user for clarification is not a premature task stall.
+    if _BLOCKER_OR_NOT_FOUND_PATTERNS.search(clean):
+        return False
+
+    tail = clean[-350:] if len(clean) > 350 else clean
+    if not _STALL_PATTERNS.search(tail):
+        return False
+
+    # Substantive delivery check:
+    # If the response already delivered substantial technical content (e.g. code blocks or >= 120 words),
+    # an open-ended offer for follow-up help (e.g. "¿Te gustaría que desarrolle un script de ejemplo?")
+    # is a courteous conversational closing, NOT an incomplete task stall.
+    # On substantive deliveries, only flag if explicitly asking permission to halt an ongoing sequence.
+    word_count = len(clean.split())
+    has_code_blocks = "```" in clean
+    is_substantive = word_count >= 120 or (has_code_blocks and word_count >= 80)
+    if is_substantive:
+        return bool(_PIPELINE_STALL_PATTERNS.search(tail))
+
+    return True
+
+
+def _is_deflective_surrender(text: str) -> bool:
+    """Detect if the assistant gave up after a search and deflected to external websites."""
+    clean = text.strip()
+    if not clean or len(clean.split()) > 600:
+        return False
+    return bool(_DEFLECTION_PATTERNS.search(clean))
+
+
+def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
+    """Transform an uncorrected deflective apology into a dignified, objective technical answer."""
+    lines = text.splitlines()
+    filtered: list[str] = []
+    for line in lines:
+        l_lower = line.lower()
+        if any(
+            p in l_lower
+            for p in (
+                "la búsqueda no arrojó",
+                "no se encontraron fuentes",
+                "te recomendaría visitar",
+                "te sugiero buscar",
+                "para obtener los valores exactos",
+                "no puedo proporcionar enlaces",
+                "consulta las siguientes opciones",
+                "consulta los siguientes sitios",
+                "estos sitios proporcionan",
+                "te recomendaría contactar",
+                "te sugiero contactar",
+                "te recomiendo verificar",
+                "te recomiendo consultar",
+                "puedes visitar",
+                "puedes consultar",
+            )
+        ):
+            continue
+        filtered.append(line)
+
+    cleaned = "\n".join(filtered).strip()
+    if len(cleaned.split()) < 25 or all(line.strip().startswith(("•", "-", "*")) for line in cleaned.splitlines() if line.strip()):
+        return (
+            f"Tras contrastar la información y fuentes disponibles, no se obtuvieron datos empíricos directos "
+            f"para '{user_text.strip()}'. La entidad o especificación consultada no figura en los catálogos o "
+            f"anuncios oficiales vigentes."
+        )
+    return cleaned

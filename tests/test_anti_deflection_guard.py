@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from gateway.react import format_observation
-from gateway.server import _is_deflective_surrender
+from gateway.guards import _is_deflective_surrender
 from core.session import SYSTEM_MANIFEST
 
 
