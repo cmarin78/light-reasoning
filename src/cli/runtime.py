@@ -12,6 +12,7 @@ from storage.kuzu_graph import KuzuGraphEngine
 
 DEFAULT_DB_PATH: Final[str] = "./data/kuzu_reasoning_graph"
 DEFAULT_GATEWAY_URL: Final[str] = "http://127.0.0.1:8000"
+DEFAULT_WAL_PATH: Final[str] = "./data/episodic_wal.duckdb"
 
 def _open_graph(db_path: str) -> KuzuGraphEngine:
     return KuzuGraphEngine(db_path)

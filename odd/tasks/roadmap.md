@@ -133,3 +133,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   `register_graph_commands(app)`. `main.py` re-exports the runtime names for
   existing importers and patchers. CLI tests 12 passed; full suite 393
   passed, 17 skipped; mypy clean; no OOM.
+- 2026-12-17 - T13 second slice: the `session` group (6 functions) moved to
+  `cli/commands/session.py` behind `register_session_commands(app)`;
+  `DEFAULT_WAL_PATH` joined the shared runtime module. CLI tests 12 passed;
+  full suite 393 passed, 17 skipped; mypy clean; no OOM.
