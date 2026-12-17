@@ -59,6 +59,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 3. After the move: full suite, `mypy`, `ael check`, and a mutation run on the
    extracted pure logic.
 4. Update this file and commit the slice with its evidence.
+5. Every batch closes with both documentation channels updated (human-readable `docs/development/` and AI-readable `odd/tasks/`) and the branch pushed.
 
 ## Progress log
 

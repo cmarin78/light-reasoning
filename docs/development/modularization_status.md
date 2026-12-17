@@ -21,6 +21,7 @@ with tests, and keeps the public facade unchanged.
 3. After every slice: full suite, `mypy --strict`, `ael check --strict`,
    and a mutation run where the moved logic is pure.
 4. One commit per slice, with its evidence recorded in `odd/tasks/`.
+5. Every batch closes with both documentation channels updated (human-readable `docs/development/` and AI-readable `odd/tasks/`) and the branch pushed.
 
 ## Current state
 
