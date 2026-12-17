@@ -48,7 +48,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 
 | Task | Artifact | Tests |
 | --- | --- | --- |
-| T13 Split `cli/main.py` by command group | `cli/commands/*.py` | CLI tests |
+| T13 Split `cli/main.py` by command group (in progress: shared runtime helpers and the graph group moved) | `cli/commands/*.py` | CLI tests |
 | T14 Split `goal_orchestrator.py` (planning, dispatch, verification) | `reasoning/goal/*.py` | goal orchestrator tests |
 | T15 Split `workspace/indexer.py` (index, query, parsers) | `workspace/indexing/*.py` | workspace indexer tests |
 
@@ -126,3 +126,10 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   and stay re-exported. `kuzu_graph.py` keeps only construction, migrations,
   the Kùzu primitives and `close`: 2744 -> 621 lines, same facade. Storage
   suites 37 passed; full suite 393 passed, 17 skipped; mypy clean; no OOM.
+- 2026-12-17 - T13 first slice: shared runtime helpers (`DEFAULT_DB_PATH`,
+  `DEFAULT_GATEWAY_URL`, `_open_graph`, `_use_gateway`, `_gateway_online`,
+  `_gateway_json`) moved to `cli/runtime.py`, and the `graph` command group
+  (12 functions) to `cli/commands/graph.py` behind
+  `register_graph_commands(app)`. `main.py` re-exports the runtime names for
+  existing importers and patchers. CLI tests 12 passed; full suite 393
+  passed, 17 skipped; mypy clean; no OOM.
