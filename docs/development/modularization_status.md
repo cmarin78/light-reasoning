@@ -56,13 +56,14 @@ routes and the ReAct helpers the chat group reads at registration time.
 ### CLI (`src/cli/`)
 
 - `runtime.py`: shared gateway fallback, graph access, process-state helpers,
-  URL defaults and the llama probe.
+  URL defaults, the llama probe and the model/context defaults.
 - `agents.py`: Hermes/OMP launchers.
 - `commands/graph.py`, `commands/session.py`, `commands/status.py`
-  (status + tui).
+  (status + tui), `commands/server.py` (llama-server and gateway
+  supervision).
 
-`main.py` still owns the `chat`, `goal` and `server` commands and their
-helpers. **T13 in progress.**
+`main.py` still owns the `chat` and `goal` commands and their helpers.
+**T13 in progress.**
 
 ### Reasoning goal (`src/reasoning/goal/`)
 
