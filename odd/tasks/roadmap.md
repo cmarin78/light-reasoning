@@ -41,7 +41,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 
 | Task | Artifact | Tests |
 | --- | --- | --- |
-| T11 Split `kuzu_graph.py` by aggregate behind the engine facade (in progress: aggregates, bulk paths and activation walk moved; links and query surface remain) | `storage/graph/*.py` | phase 1/4 + bitemporal + WAL tests |
+| T11 Split `kuzu_graph.py` by aggregate behind the engine facade (done) | `storage/graph/*.py` | phase 1/4 + bitemporal + WAL tests |
 | T12 Vector index and procedural memory ownership | `storage/vector_index.py`, `storage/procedural_memory.py` | phase 1/3 tests |
 
 ## Phase 5 - CLI and reasoning
@@ -119,3 +119,10 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   suite 393 passed, 17 skipped; mypy clean; no OOM. `kuzu_graph.py` is down
   from 2744 to 1201 lines; remaining: cross-aggregate links, correlation
   edges, bitemporal query and connection lifecycle.
+- 2026-12-17 - T11 final slice: the remaining 19 aggregate methods moved to
+  `storage/graph/{links,correlation,queries,episodic}.py`, and the shared
+  staging helpers to `bulk.py` (inherited by the concept and correlation
+  mixins). `NODE_TABLES`/`REL_TABLES` moved to `storage/graph/constants.py`
+  and stay re-exported. `kuzu_graph.py` keeps only construction, migrations,
+  the Kùzu primitives and `close`: 2744 -> 621 lines, same facade. Storage
+  suites 37 passed; full suite 393 passed, 17 skipped; mypy clean; no OOM.

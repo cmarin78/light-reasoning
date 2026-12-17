@@ -17,3 +17,26 @@ DEAD_END_GAMMA: Final[float] = 1.5
 SUPERSEDED_GAMMA: Final[float] = 0.5
 FRONTIER_MIN_ACTIVATION: Final[float] = 0.1
 BASE_ACTIVATION_SCORE: Final[float] = 0.5
+
+NODE_TABLES: Final[tuple[str, ...]] = (
+    "Universe",
+    "Concept",
+    "EpisodicEvent",
+    "Decision",
+    "TaskPattern",
+    "Recipe",
+    "ProceduralHeuristic",
+    "CuriosityCue",
+    "UserIdentity",
+)
+
+REL_TABLES: Final[tuple[str, ...]] = (
+    "CONTAINS",
+    "ACTIVATES",
+    "CORRELATES_WITH",
+    "RESULTED_IN",
+    "RESOLVED_BY",
+    "OPERATES_ON",
+    "GROUNDED_BY",
+    "RECOGNIZED_IN",
+)

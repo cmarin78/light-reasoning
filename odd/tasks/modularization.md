@@ -32,7 +32,7 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
 - **T6** Extract the universe, thread and upload routes into
   `gateway/routes/workspace.py`. (done)
 - **T7** Split `storage/kuzu_graph.py` by aggregate (concepts, universes,
-  procedural memory, dead ends) behind the existing engine facade.
+  procedural memory, dead ends) behind the existing engine facade. (done)
 - **T8** Split `cli/main.py` by command group.
 - **T9** Split `reasoning/goal_orchestrator.py` (planning, dispatch,
   verification) and `workspace/indexer.py` (index, query, parsers).
@@ -71,3 +71,8 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   spreading-activation walk moved to `storage/graph/`. `kuzu_graph.py` keeps
   the construction, migrations, primitives, links and query surface.
   `393 passed, 17 skipped`, `mypy` clean, `ael check --strict` at 0 findings.
+- **L9** T7 final slice: links, correlation edges, query surface and episodic
+  writes moved to `storage/graph/`; staging helpers live in `bulk.py`.
+  `kuzu_graph.py` is down to 621 lines holding construction, migrations,
+  primitives and `close`. `393 passed, 17 skipped`, `mypy` clean,
+  `ael check --strict` at 0 findings.
