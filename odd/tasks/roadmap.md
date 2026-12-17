@@ -50,7 +50,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 | --- | --- | --- |
 | T13 Split `cli/main.py` by command group (in progress: shared runtime helpers and the graph group moved) | `cli/commands/*.py` | CLI tests |
 | T14 Split `goal_orchestrator.py` (planning, dispatch, verification) (in progress: dispatch primitives moved) | `reasoning/goal/*.py` | goal orchestrator tests |
-| T15 Split `workspace/indexer.py` (index, query, parsers) | `workspace/indexing/*.py` | workspace indexer tests |
+| T15 Split `workspace/indexer.py` (index, query, parsers) (in progress: parsing helpers and modality constants moved) | `workspace/indexing/*.py` | workspace indexer tests |
 
 ## Working agreement
 
@@ -148,3 +148,9 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   `reasoning/goal/dispatch.py` and stay re-exported from
   `reasoning.goal_orchestrator` for the existing test imports. Goal tests 64
   passed; full suite 393 passed, 17 skipped; mypy clean; no OOM.
+- 2026-12-17 - T15 first slice: the eight module-level parsing helpers and
+  the modality extension sets moved to `workspace/indexing/`
+  (`parsing.py`, `constants.py`) and stay re-exported from
+  `workspace.indexer` (`_prefilter_candidates` explicitly, for its test).
+  Workspace indexer tests 14 passed; full suite 392 passed + one latency
+  flake that passed on rerun; mypy clean; no OOM.
