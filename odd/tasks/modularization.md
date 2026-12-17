@@ -30,7 +30,7 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
 - **T5** Extract the vision, audio and presence routes into
   `gateway/routes/sensory.py`. (done)
 - **T6** Extract the universe, thread and upload routes into
-  `gateway/routes/workspace.py`.
+  `gateway/routes/workspace.py`. (done)
 - **T7** Split `storage/kuzu_graph.py` by aggregate (concepts, universes,
   procedural memory, dead ends) behind the existing engine facade.
 - **T8** Split `cli/main.py` by command group.
@@ -56,3 +56,8 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   `gateway/routes/sensory.py` behind `register_sensory_routes`. Added the
   missing presence briefing endpoint test; `393 passed, 17 skipped`,
   `mypy` clean, `ael check --strict` at 0 findings, no OOM.
+- **L6** T6 evidence: universe, thread and upload routes moved verbatim to
+  `gateway/routes/workspace.py` behind `register_workspace_routes`. The
+  request model moved too and stays importable from `gateway.server` through
+  an explicit re-export. `393 passed, 17 skipped`, `mypy` clean,
+  `ael check --strict` at 0 findings, no OOM.

@@ -34,7 +34,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 | --- | --- | --- |
 | T7 Cognitive routes (curiosity, experiences, dream, dialectic) (done) | `gateway/routes/cognitive.py` | `tests/test_gateway.py` cognitive endpoint tests |
 | T8 Sensory routes (audio, vision, presence) (done) | `gateway/routes/sensory.py` | sensory endpoint tests |
-| T9 Workspace routes (universes, threads, uploads) | `gateway/routes/workspace.py` | gateway/goal tests |
+| T9 Workspace routes (universes, threads, uploads) (done) | `gateway/routes/workspace.py` | gateway/goal tests |
 | T10 Chat and ReAct routes | `gateway/routes/chat.py` | react loop + gateway tests |
 
 ## Phase 4 - Storage
@@ -88,3 +88,9 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   `tests/test_gateway.py`; audio and vision endpoint suites already existed
   and still pass. Full suite 393 passed, 17 skipped; mypy clean; no OOM even
   with the real sensory engines loaded.
+- 2026-12-17 - T9: universes, threads and uploads handlers moved verbatim to
+  `gateway/routes/workspace.py` behind `register_workspace_routes(app,
+  session_manager, thread_store, upload_path)`. `OutputConstraintsRequest`
+  moved with them and is re-exported from `gateway.server` for existing
+  importers. Orphan imports pruned from `server.py`. Full suite 393 passed,
+  17 skipped; mypy clean; no OOM.
