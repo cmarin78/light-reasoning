@@ -245,50 +245,12 @@ VOICE_FILE: Final[Path] = STATIC_DIR / "voice.html"
 
 #: Directory holding the persisted conversation threads.
 
-#: Directory holding uploaded files and images.
-DEFAULT_UPLOADS_DIR: Final[str] = "./data/uploads"
-
 #: Identifiers accepted for a conversation thread (no path traversal).
-
-#: Safe filename pattern for uploads.
-_SAFE_FILENAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.-]+")
 
 #: Pattern matching attached images in prompts: [Attached Image: /path (name)]
 _ATTACHED_IMAGE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\[Attached Image:\s*([^\s()]+)(?:\s*\([^)]*\))?\]"
 )
-
-#: Extensions recognized as images for OCR processing.
-ALLOWED_IMAGE_EXTS: Final[frozenset[str]] = frozenset({
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".webp",
-    ".bmp",
-    ".tiff",
-    ".tif",
-})
-
-#: Extensions recognized as readable text documents.
-ALLOWED_TEXT_EXTS: Final[frozenset[str]] = frozenset({
-    ".txt",
-    ".md",
-    ".py",
-    ".json",
-    ".csv",
-    ".log",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".sh",
-    ".html",
-    ".js",
-    ".css",
-    ".sql",
-    ".xml",
-    ".ini",
-    ".env",
-})
 
 
 class ChatMessage(BaseModel):
@@ -404,6 +366,15 @@ from gateway.routing import (
     MAX_UNIVERSE_SLUG_CHARS,
     _tool_names,
     derive_universe,
+)
+
+
+from gateway.uploads import (
+    ALLOWED_IMAGE_EXTS,
+    ALLOWED_TEXT_EXTS,
+    DEFAULT_UPLOADS_DIR,
+    classify_upload,
+    safe_upload_name,
 )
 
 
@@ -1149,20 +1120,13 @@ def create_app(
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
-        clean_name = _SAFE_FILENAME_PATTERN.sub("_", Path(filename).name)
-        if not clean_name:
-            clean_name = "upload.bin"
-        ext = Path(clean_name).suffix.lower()
+        clean_name = safe_upload_name(filename)
 
         saved_name = f"{int(time.time() * 1000)}_{clean_name}"
         dest_path = upload_path / saved_name
         dest_path.write_bytes(raw_bytes)
 
-        file_type = "unknown"
-        if ext in ALLOWED_IMAGE_EXTS:
-            file_type = "image"
-        elif ext in ALLOWED_TEXT_EXTS:
-            file_type = "text"
+        file_type = classify_upload(clean_name)
 
         content_snippet: str | None = None
         if file_type == "text":
