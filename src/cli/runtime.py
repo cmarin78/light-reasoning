@@ -115,6 +115,14 @@ SERVER_STATE_PATH: Final[str] = "./data/synap_server.json"
 WORKER_STATE_PATH: Final[str] = "./data/synap_worker.json"
 GATEWAY_STATE_PATH: Final[str] = "./data/synap_gateway.json"
 DEFAULT_WAL_PATH: Final[str] = "./data/episodic_wal.duckdb"
+DEFAULT_MODEL: Final[str] = (
+    "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+    if os.path.exists("models/Qwen2.5-14B-Instruct-Q4_K_M.gguf")
+    else "models/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+)
+DEFAULT_WORKER_MODEL: Final[str] = "models/qwen2.5-3b-instruct-q8_0.gguf"
+DEFAULT_DRAFT_MODEL: Final[str] = "models/Qwen2.5-0.5B-Instruct-Q8_0.gguf"
+DEFAULT_CTX_SIZE: Final[int] = 32768
 
 def _open_graph(db_path: str) -> KuzuGraphEngine:
     return KuzuGraphEngine(db_path)

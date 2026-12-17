@@ -48,7 +48,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 
 | Task | Artifact | Tests |
 | --- | --- | --- |
-| T13 Split `cli/main.py` by command group (in progress: shared runtime helpers and the graph group moved) | `cli/commands/*.py` | CLI tests |
+| T13 Split `cli/main.py` by command group (in progress: shared runtime helpers, graph, session, status/tui and server groups moved) | `cli/commands/*.py` | CLI tests |
 | T14 Split `goal_orchestrator.py` (planning, dispatch, verification) (in progress: dispatch primitives moved) | `reasoning/goal/*.py` | goal orchestrator tests |
 | T15 Split `workspace/indexer.py` (index, query, parsers) (in progress: parsing helpers and modality constants moved) | `workspace/indexing/*.py` | workspace indexer tests |
 
@@ -155,3 +155,11 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   `workspace.indexer` (`_prefilter_candidates` explicitly, for its test).
   Workspace indexer tests 14 passed; full suite 392 passed + one latency
   flake that passed on rerun; mypy clean; no OOM.
+- 2026-12-17 - T13 fourth slice: the `server` command and its supervision
+  helpers (`_server_start`, `_server_stop`, `_gateway_start`, `_gateway_stop`,
+  `_server_status`) moved verbatim to `cli/commands/server.py` behind
+  `register_server_commands(app)`; the model/context defaults joined
+  `cli/runtime.py`. `main.py` re-exports the helpers so the existing
+  `cli.main.*` patch targets keep working. CLI tests 12 passed; full suite
+  393 passed, 17 skipped; `mypy --strict src/cli` clean; `ael check --strict`
+  0 errors; no OOM.

@@ -76,3 +76,12 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   `kuzu_graph.py` is down to 621 lines holding construction, migrations,
   primitives and `close`. `393 passed, 17 skipped`, `mypy` clean,
   `ael check --strict` at 0 findings.
+- **L10** T8 fourth slice: the `server` command group (`server`,
+  `_server_start`, `_server_stop`, `_gateway_start`, `_gateway_stop`,
+  `_server_status`) moved verbatim to `cli/commands/server.py` behind
+  `register_server_commands(app)`; `DEFAULT_MODEL`, `DEFAULT_WORKER_MODEL`,
+  `DEFAULT_DRAFT_MODEL` and `DEFAULT_CTX_SIZE` moved to `cli/runtime.py` and
+  stay re-exported from `cli.main`. `_gateway_start`'s `__file__`-relative
+  project root was rebased for the deeper module path. `393 passed,
+  17 skipped`, `mypy --strict src/cli` clean, `ael check --strict` at
+  0 findings.
