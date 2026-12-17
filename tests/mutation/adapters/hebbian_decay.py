@@ -11,6 +11,7 @@ The three search-generated cases of the first run were folded into
 """
 
 import math
+from typing import Any, Callable, Sequence
 
 SUBJECT = "../../../src/pipeline/hebbian_decay.py"
 FUNCTION = "updated_weight"
@@ -27,12 +28,14 @@ EQUIVALENT = {
 }
 
 
-def _formula(weight, decay_lambda, co, delta, alpha):
+def _formula(
+    weight: float, decay_lambda: float, co: int, delta: float, alpha: float
+) -> float:
     elapsed = delta if delta > 0.0 else 0.0
     return weight * math.exp(-decay_lambda * elapsed) + alpha * math.log(1.0 + max(co, 0))
 
 
-TESTS = {
+TESTS: dict[str, Callable[[Callable[..., float]], bool]] = {
     "matches_the_architectural_formula": lambda f: abs(
         f(0.5, 0.015, 1, 1.0, 0.12) - _formula(0.5, 0.015, 1, 1.0, 0.12)
     ) < 1e-12,
@@ -48,7 +51,7 @@ TESTS = {
 }
 
 
-def generate(rng):
+def generate(rng: Any) -> list[Any]:
     return [
         rng.uniform(0.01, 2.0),
         rng.uniform(0.0, 0.1),
@@ -59,7 +62,7 @@ def generate(rng):
     ]
 
 
-def mutate(case, rng):
+def mutate(case: Sequence[Any], rng: Any) -> list[Any]:
     out = list(case)
     i = rng.randrange(len(out))
     if i == 5:
