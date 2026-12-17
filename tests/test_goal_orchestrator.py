@@ -565,7 +565,7 @@ def test_execute_task_writes_file_directly(tmp_path: Path) -> None:
 def test_cli_goal_command_runner(tmp_path: Path) -> None:
     """Test `synap goal` CLI invocation with mocked orchestrator."""
     out_dir = str(tmp_path / "cli_goal_output")
-    with patch("cli.main.GoalOrchestrator") as mock_orch_cls:
+    with patch("cli.commands.chat.GoalOrchestrator") as mock_orch_cls:
         mock_instance = MagicMock()
         mock_orch_cls.return_value = mock_instance
 

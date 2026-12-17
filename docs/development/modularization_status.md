@@ -60,10 +60,10 @@ routes and the ReAct helpers the chat group reads at registration time.
 - `agents.py`: Hermes/OMP launchers.
 - `commands/graph.py`, `commands/session.py`, `commands/status.py`
   (status + tui), `commands/server.py` (llama-server and gateway
-  supervision).
+  supervision), `commands/chat.py` (interactive `chat` and `goal`).
 
-`main.py` still owns the `chat` and `goal` commands and their helpers.
-**T13 in progress.**
+`main.py` now only wires the app and keeps the legacy `omp`/`api` and
+`start`/`stop`/`restart` commands. **T13 in progress.**
 
 ### Reasoning goal (`src/reasoning/goal/`)
 

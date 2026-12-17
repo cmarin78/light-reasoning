@@ -48,7 +48,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 
 | Task | Artifact | Tests |
 | --- | --- | --- |
-| T13 Split `cli/main.py` by command group (in progress: shared runtime helpers, graph, session, status/tui and server groups moved) | `cli/commands/*.py` | CLI tests |
+| T13 Split `cli/main.py` by command group (in progress: shared runtime helpers, graph, session, status/tui, server, chat and goal groups moved) | `cli/commands/*.py` | CLI tests |
 | T14 Split `goal_orchestrator.py` (planning, dispatch, verification) (in progress: dispatch primitives moved) | `reasoning/goal/*.py` | goal orchestrator tests |
 | T15 Split `workspace/indexer.py` (index, query, parsers) (in progress: parsing helpers and modality constants moved) | `workspace/indexing/*.py` | workspace indexer tests |
 
@@ -163,3 +163,12 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   `cli.main.*` patch targets keep working. CLI tests 12 passed; full suite
   393 passed, 17 skipped; `mypy --strict src/cli` clean; `ael check --strict`
   0 errors; no OOM.
+- 2026-12-17 - T13 fifth slice: the interactive block (`chat`, `goal`, the
+  gateway turn helpers, the goal live monitor and host-command executor, and
+  the direct REPL helpers) moved verbatim to `cli/commands/chat.py` behind
+  `register_chat_commands(app)`. `main.py` re-exports the helpers the tests
+  patch; the affected patch targets in `tests/test_cli.py` and
+  `tests/test_goal_orchestrator.py` now point at `cli.commands.chat`. CLI and
+  goal tests 44 passed; full suite 392 passed + the known latency flake that
+  passed on rerun; `mypy --strict src/cli` clean; `ael check --strict`
+  0 findings; no OOM.

@@ -85,3 +85,12 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   project root was rebased for the deeper module path. `393 passed,
   17 skipped`, `mypy --strict src/cli` clean, `ael check --strict` at
   0 findings.
+- **L11** T8 fifth slice: `chat`, `goal` and every interactive helper
+  (gateway turn streaming, goal live monitor, host commands, REPL and
+  consolidation) moved verbatim to `cli/commands/chat.py` behind
+  `register_chat_commands(app)`. `main.py` re-exports `_run_gateway_repl`,
+  `_execute_host_command`, `_stream_gateway_turn` and
+  `_consolidate_via_gateway`; test patch targets follow the code to
+  `cli.commands.chat`. `393 passed, 17 skipped` after the known latency
+  flake passed on rerun, `mypy --strict src/cli` clean, `ael check --strict`
+  at 0 findings.

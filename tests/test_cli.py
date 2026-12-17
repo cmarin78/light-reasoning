@@ -448,10 +448,10 @@ def test_cli_slash_commands() -> None:
         "/think ¿cómo optimizar el grafo?",
         "/exit",
     ]
-    with patch("cli.main.read_user_input", side_effect=inputs), \
-         patch("cli.main._execute_host_command") as mock_exec, \
-         patch("cli.main._stream_gateway_turn") as mock_stream, \
-         patch("cli.main._consolidate_via_gateway"):
+    with patch("cli.commands.chat.read_user_input", side_effect=inputs), \
+         patch("cli.commands.chat._execute_host_command") as mock_exec, \
+         patch("cli.commands.chat._stream_gateway_turn") as mock_stream, \
+         patch("cli.commands.chat._consolidate_via_gateway"):
 
         _run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
 
@@ -464,8 +464,8 @@ def test_cli_slash_commands() -> None:
         check(call_kwargs[1].get("deep_exploration") is True, "must pass deep_exploration=True")
 
     # 4. Test /abort exits without calling consolidation
-    with patch("cli.main.read_user_input", side_effect=["/abort"]), \
-         patch("cli.main._consolidate_via_gateway") as mock_consolidate:
+    with patch("cli.commands.chat.read_user_input", side_effect=["/abort"]), \
+         patch("cli.commands.chat._consolidate_via_gateway") as mock_consolidate:
         _run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
         check(not mock_consolidate.called, "/abort must NOT call consolidation")
 
@@ -476,8 +476,8 @@ def test_cli_slash_commands() -> None:
         "/reject sugerir mutex entre cpu y gpu",
         "/abort",
     ]
-    with patch("cli.main.read_user_input", side_effect=purge_inputs), \
-         patch("cli.main._gateway_json", return_value={"removed_turns": 2, "purged_count": 1}) as mock_gw_json:
+    with patch("cli.commands.chat.read_user_input", side_effect=purge_inputs), \
+         patch("cli.commands.chat._gateway_json", return_value={"removed_turns": 2, "purged_count": 1}) as mock_gw_json:
         _run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
         check(mock_gw_json.called, "_gateway_json must be called for /purge and /reject")
 
