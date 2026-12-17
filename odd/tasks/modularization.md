@@ -1,7 +1,7 @@
 # Modularization of the Synap monoliths
 
 Objective: split the four oversized modules of `src/` into cohesive units
-without changing behavior. Branch `feature/modularization`. Test runner:
+without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
 `pytest tests --ignore=tests/stress` (plus `mypy --strict` and `ael check --strict`).
 
 ## Specs
