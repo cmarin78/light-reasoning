@@ -26,7 +26,7 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
 - **T2** Extract `ThreadStore` into `gateway/thread_store.py`. (done)
 - **T3** Extract `SessionManager` into `gateway/session_manager.py`. (done)
 - **T4** Extract the curiosity, experience and dream routes into
-  `gateway/routes/cognitive.py`.
+  `gateway/routes/cognitive.py`. (done)
 - **T5** Extract the vision, audio and presence routes into
   `gateway/routes/sensory.py`.
 - **T6** Extract the universe, thread and upload routes into
@@ -47,3 +47,8 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   `server.py`; every slice kept `373 passed`, `mypy` clean and
   `ael check --strict` at 0 findings. Engram mirror pending: the memory
   server is degraded in this session.
+- **L4** T4 evidence: cognitive routes moved verbatim to
+  `gateway/routes/cognitive.py` behind `register_cognitive_routes`. Seven
+  endpoint tests added to `tests/test_gateway.py` before the move was
+  accepted: `392 passed, 17 skipped`, `mypy` clean, `ael check --strict` at
+  0 findings.

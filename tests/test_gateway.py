@@ -868,6 +868,78 @@ def test_enrich_with_ocr_if_needed(monkeypatch: Any = None) -> None:
             assert "Total: $500.00" in enriched
 
 
+def test_cognitive_experiences_endpoint() -> None:
+    """GET /api/experiences must list heuristics for the active universe."""
+    status, _headers, body = _request("GET", "/api/experiences")
+    assert status == 200, f"Experiences returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["universe_id"]
+    assert data["count"] == len(data["experiences"])
+
+
+def test_cognitive_curiosity_seed_and_list() -> None:
+    """A seeded cue must appear in the cue listing."""
+    status, _headers, body = _request(
+        "POST", "/api/curiosity/seed", payload={"topic": "mutation testing", "priority": 0.9}
+    )
+    assert status == 200, f"Seed returned {status}: {body.decode()}"
+    seeded = json.loads(body)
+    assert seeded["status"] == "ok"
+    assert seeded["cue_id"].startswith("cue_")
+
+    status, _headers, body = _request("GET", "/api/curiosity/cues?limit=200")
+    assert status == 200, f"Cue listing returned {status}: {body.decode()}"
+    cues = json.loads(body)["cues"]
+    assert seeded["cue_id"] in [cue["id"] for cue in cues]
+
+
+def test_cognitive_curiosity_seed_requires_topic() -> None:
+    """POST /api/curiosity/seed must reject an empty topic."""
+    status, _headers, _body = _request("POST", "/api/curiosity/seed", payload={})
+    assert status == 400
+
+
+def test_cognitive_curiosity_explore_missing_cue() -> None:
+    """Exploring an unknown cue must report the error without crashing."""
+    status, _headers, body = _request(
+        "POST", "/api/curiosity/explore", payload={"cue_id": "cue_missing"}
+    )
+    assert status == 200, f"Explore returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["status"] == "error"
+    assert "not found" in (data["error"] or "").lower()
+
+
+def test_cognitive_curiosity_harvest_and_purge() -> None:
+    """Harvest and purge must answer ok on an empty workload."""
+    status, _headers, body = _request("POST", "/api/curiosity/harvest", payload={})
+    assert status == 200, f"Harvest returned {status}: {body.decode()}"
+    assert json.loads(body)["status"] == "ok"
+
+    status, _headers, body = _request("POST", "/api/experiences/purge", payload={})
+    assert status == 200, f"Purge returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["status"] == "ok"
+    assert data["purged_count"] == 0
+
+
+def test_cognitive_dream_endpoints_without_lifespan() -> None:
+    """Without a started lifespan the dream loop is inactive."""
+    status, _headers, body = _request("GET", "/api/dream/status")
+    assert status == 200
+    assert json.loads(body) == {"status": "inactive"}
+
+    status, _headers, body = _request("POST", "/api/dream/cycle")
+    assert status == 200
+    assert json.loads(body)["status"] == "error"
+
+
+def test_cognitive_dialectic_requires_problem() -> None:
+    """POST /api/dialectic/debate must reject an empty problem."""
+    status, _headers, _body = _request("POST", "/api/dialectic/debate", payload={})
+    assert status == 400
+
+
 def main() -> int:
     """Run the gateway checks without a test runner."""
     setup_module()
@@ -893,6 +965,13 @@ def main() -> int:
         test_upload_file_endpoint_text,
         test_get_uploaded_file,
         test_enrich_with_ocr_if_needed,
+        test_cognitive_experiences_endpoint,
+        test_cognitive_curiosity_seed_and_list,
+        test_cognitive_curiosity_seed_requires_topic,
+        test_cognitive_curiosity_explore_missing_cue,
+        test_cognitive_curiosity_harvest_and_purge,
+        test_cognitive_dream_endpoints_without_lifespan,
+        test_cognitive_dialectic_requires_problem,
     )
     try:
         for check in checks:
