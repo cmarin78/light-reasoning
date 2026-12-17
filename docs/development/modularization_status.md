@@ -70,8 +70,13 @@ re-export surface (99 lines). **T13 done.**
 
 - `dispatch.py`: `DispatchSlot`, `ThroughputDispatcher`, `WorkerSlotState`,
   `GoalTask`, re-exported from `reasoning.goal_orchestrator`.
+- `models.py`: shared plan/result dataclasses and the domain-profile model.
+- `planning.py`: `PlanningMixin` (`decompose` and its helpers).
+- `verification.py`: `VerificationMixin` (`verify` and the markdown
+  sanitizer).
 
-Planning and verification extraction remain. **T14 in progress.**
+`goal_orchestrator.py` keeps the composed `GoalOrchestrator`, execution and
+the re-export surface (832 lines). **T14 done.**
 
 ### Workspace indexing (`src/workspace/indexing/`)
 

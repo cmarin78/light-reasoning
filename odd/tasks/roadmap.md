@@ -49,7 +49,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 | Task | Artifact | Tests |
 | --- | --- | --- |
 | T13 Split `cli/main.py` by command group (done) | `cli/commands/*.py` | CLI tests |
-| T14 Split `goal_orchestrator.py` (planning, dispatch, verification) (in progress: dispatch primitives moved) | `reasoning/goal/*.py` | goal orchestrator tests |
+| T14 Split `goal_orchestrator.py` (planning, dispatch, verification) (done) | `reasoning/goal/*.py` | goal orchestrator tests |
 | T15 Split `workspace/indexer.py` (index, query, parsers) (in progress: parsing helpers and modality constants moved) | `workspace/indexing/*.py` | workspace indexer tests |
 
 ## Working agreement
@@ -180,3 +180,13 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   `cli.commands.service`. CLI and goal tests 44 passed; full suite 393
   passed, 17 skipped; `mypy --strict src/cli` clean; `ael check --strict`
   0 findings; no OOM. T13 complete.
+- 2026-12-17 - T14 final slices: shared dataclasses and the domain-profile
+  model moved to `reasoning/goal/models.py`; the planning concern
+  (`decompose` and its helpers, topic constants and the semantic sanity
+  exceptions) to `reasoning/goal/planning.py` as `PlanningMixin`; the
+  verification concern (`verify`, `_sanitize_markdown_output`) to
+  `reasoning/goal/verification.py` as `VerificationMixin`. `GoalOrchestrator`
+  composes both mixins and re-exports every historical name;
+  `goal_orchestrator.py` went 1797 -> 832 lines. Goal and gateway-goal tests
+  37 passed; full suite 393 passed, 17 skipped; `mypy --strict src/reasoning`
+  clean; `ael check --strict` 0 findings. T14 complete.

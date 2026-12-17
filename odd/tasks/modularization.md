@@ -101,3 +101,9 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   `cli.main.*` lifecycle patch targets in `tests/test_cli.py` now point at
   `cli.commands.service`. `393 passed, 17 skipped`, `mypy --strict src/cli`
   clean, `ael check --strict` at 0 findings. T8 done.
+- **L13** T9 goal slice: `models.py` (shared dataclasses + domain profile),
+  `planning.py` (`PlanningMixin`) and `verification.py`
+  (`VerificationMixin`) extracted from `goal_orchestrator.py`; all 32 moved
+  definitions were diffed byte-for-byte against `HEAD` and every name stays
+  importable from `reasoning.goal_orchestrator`. `393 passed, 17 skipped`,
+  `mypy --strict src/reasoning` clean, `ael check --strict` at 0 findings.
