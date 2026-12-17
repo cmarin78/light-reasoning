@@ -49,7 +49,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 | Task | Artifact | Tests |
 | --- | --- | --- |
 | T13 Split `cli/main.py` by command group (in progress: shared runtime helpers and the graph group moved) | `cli/commands/*.py` | CLI tests |
-| T14 Split `goal_orchestrator.py` (planning, dispatch, verification) | `reasoning/goal/*.py` | goal orchestrator tests |
+| T14 Split `goal_orchestrator.py` (planning, dispatch, verification) (in progress: dispatch primitives moved) | `reasoning/goal/*.py` | goal orchestrator tests |
 | T15 Split `workspace/indexer.py` (index, query, parsers) | `workspace/indexing/*.py` | workspace indexer tests |
 
 ## Working agreement
@@ -143,3 +143,8 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   to `cli/commands/status.py`. `_render_status` stays re-exported from `main`
   for the existing patch target. CLI tests 12 passed; full suite 393 passed,
   17 skipped; mypy clean; no OOM.
+- 2026-12-17 - T14 first slice: `DispatchSlot`, `ThroughputDispatcher`,
+  `WorkerSlotState` and `GoalTask` moved verbatim to
+  `reasoning/goal/dispatch.py` and stay re-exported from
+  `reasoning.goal_orchestrator` for the existing test imports. Goal tests 64
+  passed; full suite 393 passed, 17 skipped; mypy clean; no OOM.
