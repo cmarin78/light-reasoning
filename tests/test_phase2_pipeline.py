@@ -496,3 +496,32 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_hebbian_weight_law_clamps_and_gates_the_bonus() -> None:
+    """Regression: the elapsed time and the co-occurrence count are clamped.
+
+    Mutation testing of ``updated_weight`` generated these inputs; each one
+    distinguishes a one-token defect in the clamping or in the Hebbian gate.
+    """
+    # A negative delta behaves exactly like no elapsed time.
+    check(
+        updated_weight(0.5, 0.015, 1, -5.0, 0.12)
+        == updated_weight(0.5, 0.015, 1, 0.0, 0.12),
+        "a negative elapsed time must be clamped to zero",
+    )
+    # Without co-activation the result is pure exponential decay.
+    check(
+        abs(
+            updated_weight(0.8, 0.02, 5, 4.0, 0.1, reinforced=False)
+            - 0.8 * math.exp(-0.02 * 4.0)
+        )
+        < 1e-12,
+        "without reinforcement the weight must be pure decay, whatever N is",
+    )
+    # A negative co-occurrence count is clamped at zero before the logarithm.
+    check(
+        updated_weight(0.5, 0.015, -3, 1.0, 0.12)
+        == updated_weight(0.5, 0.015, 0, 1.0, 0.12),
+        "a negative co-occurrence count must be clamped to zero",
+    )

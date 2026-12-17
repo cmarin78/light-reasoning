@@ -1,0 +1,4 @@
+interface:
+  display_name: "Break Invariants"
+  short_description: "Find edge cases and shrink failing inputs"
+  default_prompt: "Use $break-invariants to find a minimal counterexample to a documented invariant."

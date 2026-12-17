@@ -1,0 +1,7 @@
+interface:
+  display_name: "Gate Release"
+  short_description: "Run eight review stages with evidence and a verdict"
+  default_prompt: "Use $gate-release to test this project and explain the most important gaps."
+
+policy:
+  allow_implicit_invocation: true

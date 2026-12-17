@@ -1,0 +1,4 @@
+interface:
+  display_name: "Kill Mutants"
+  short_description: "Find defects your tests miss and search for the input that catches each one"
+  default_prompt: "Use $kill-mutants to find surviving mutants and write the smallest test that kills each one."

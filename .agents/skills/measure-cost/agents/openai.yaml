@@ -1,0 +1,4 @@
+interface:
+  display_name: "Measure Cost"
+  short_description: "Measure latency, CPU time and retained memory"
+  default_prompt: "Use $measure-cost to measure the latency and memory cost of repeated operations."
