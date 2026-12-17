@@ -4,7 +4,7 @@ from gateway.react import format_observation
 from gateway.server import _is_deflective_surrender
 
 
-def test_deflective_surrender_detection():
+def test_deflective_surrender_detection() -> None:
     # Cesar's real-world examples that previously bypassed the guard due to word count
     cesar_case_1 = """La búsqueda no arrojó fuentes externas para la cotización del dólar oficial y extraoficial en Argentina para hoy, 27 de noviembre de 2026. Sin embargo, puedo proporcionarte una estructura general de cómo obtendrías esta información en tiempo real:
 
@@ -43,19 +43,19 @@ Estos sitios proporcionan pronósticos detallados para el fin de semana, incluye
     assert _is_deflective_surrender(cesar_case_clima) is True
 
 
-def test_legitimate_analytical_answer_is_not_deflection():
+def test_legitimate_analytical_answer_is_not_deflection() -> None:
     legit_answer = """El tipo de cambio en Argentina se segmenta principalmente entre el mercado oficial (Mercado Único y Libre de Cambios - MULC) regulado por el BCRA bajo un esquema de crawling peg, y los mercados financieros libres (Dólar MEP a través de bonos AL30/GD30, Dólar CCL para giro de divisas y Dólar Blue en el mercado informal). La brecha cambiaria histórica fluctúa según las restricciones de acceso a divisas y la emisión monetaria."""
     assert _is_deflective_surrender(legit_answer) is False
 
 
-def test_react_observation_guidance_on_empty_search():
+def test_react_observation_guidance_on_empty_search() -> None:
     obs = format_observation("web_search", {"results": [], "count": 0, "status": "success"})
     assert "REGLA DE RESILIENCIA Y AUTOGESTIÓN" in obs
     assert "TERMINANTEMENTE PROHIBIDO rendirse" in obs
     assert "REFORMULA" in obs
 
 
-def test_synthesize_deflection_resolution_general():
+def test_synthesize_deflection_resolution_general() -> None:
     from gateway.server import _synthesize_deflection_resolution
 
     raw_deflection = """La búsqueda no arrojó resultados específicos para el precio en Argentina. Sin embargo, puedo proporcionarte una estrategia:

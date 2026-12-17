@@ -4,7 +4,7 @@ import pytest
 from sensory.audio_engine import AudioEngine
 
 
-def test_normalize_for_speech_urls():
+def test_normalize_for_speech_urls() -> None:
     """Verify that bare URLs and markdown links are converted into natural spoken phrases."""
     norm = AudioEngine.normalize_for_speech
 
@@ -26,7 +26,7 @@ def test_normalize_for_speech_urls():
     assert out3 == "Accede al Servicio Meteorológico Nacional."
 
 
-def test_normalize_for_speech_units_and_bullets():
+def test_normalize_for_speech_units_and_bullets() -> None:
     """Verify that temperature, percentages, bullets, and slashes are humanized."""
     norm = AudioEngine.normalize_for_speech
 
@@ -47,7 +47,7 @@ def test_normalize_for_speech_units_and_bullets():
     assert "probabilidad de lluvia 0 por ciento" in res
 
 
-def test_normalize_for_speech_code_blocks():
+def test_normalize_for_speech_code_blocks() -> None:
     """Verify that code blocks are replaced with natural audio summaries."""
     norm = AudioEngine.normalize_for_speech
 

@@ -6,7 +6,7 @@ from reasoning.user_learning import UserLearningEngine
 from mcp.tools.web_search import web_search
 
 
-def test_system_manifest_self_model_identity():
+def test_system_manifest_self_model_identity() -> None:
     """Verify that SYSTEM_MANIFEST contains explicit Synap identity and anti-deflection directives."""
     assert "Identity & Embodiment: You are SYNAP" in SYSTEM_MANIFEST
     assert "sovereign cognitive system" in SYSTEM_MANIFEST
@@ -17,7 +17,7 @@ def test_system_manifest_self_model_identity():
     assert "NEVER tell the user to visit an external website" in SYSTEM_MANIFEST
 
 
-def test_user_learning_extraction():
+def test_user_learning_extraction() -> None:
     """Test extracting behavioral corrections from natural language user input."""
     engine = UserLearningEngine()
 

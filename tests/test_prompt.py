@@ -63,13 +63,12 @@ def test_completer_filters_prefix() -> None:
     assert len(completions_w) == 1
     assert completions_w[0].text == "/warnings"
 
-    # Prefix '/c' -> '/command', '/clear'
-    completions_c = [c.text for c in completer.get_completions(Document("/c"), event)]
-    assert set(completions_c) == {"/command", "/clear"}
-
-    # Prefix '/t' -> '/think', '/think:deep'
-    completions_t = [c.text for c in completer.get_completions(Document("/t"), event)]
-    assert set(completions_t) == {"/think", "/think:deep"}
+    # Prefix filtering is exact: every completion shares the prefix and no
+    # registered command that shares it is missing.
+    for prefix in ("/c", "/t"):
+        got = {c.text for c in completer.get_completions(Document(prefix), event)}
+        expected = {cmd for cmd in SLASH_COMMANDS if cmd.startswith(prefix)}
+        assert got == expected
 
 
 def test_completer_suppressed_after_space() -> None:
