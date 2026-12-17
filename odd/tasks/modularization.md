@@ -23,16 +23,18 @@ without changing behavior. Branch `feature/modularization`. Test runner:
 - **T1** Extract the anti-stall and anti-deflection guards into
   `gateway/guards.py`; drop the unreachable block after the first `return`
   in `_synthesize_deflection_resolution`. (done)
-- **T2** Extract the curiosity, experience and dream routes into
+- **T2** Extract `ThreadStore` into `gateway/thread_store.py`. (done)
+- **T3** Extract `SessionManager` into `gateway/session_manager.py`. (done)
+- **T4** Extract the curiosity, experience and dream routes into
   `gateway/routes/cognitive.py`.
-- **T3** Extract the vision, audio and presence routes into
+- **T5** Extract the vision, audio and presence routes into
   `gateway/routes/sensory.py`.
-- **T4** Extract the universe, thread and upload routes into
+- **T6** Extract the universe, thread and upload routes into
   `gateway/routes/workspace.py`.
-- **T5** Split `storage/kuzu_graph.py` by aggregate (concepts, universes,
+- **T7** Split `storage/kuzu_graph.py` by aggregate (concepts, universes,
   procedural memory, dead ends) behind the existing engine facade.
-- **T6** Split `cli/main.py` by command group.
-- **T7** Split `reasoning/goal_orchestrator.py` (planning, dispatch,
+- **T8** Split `cli/main.py` by command group.
+- **T9** Split `reasoning/goal_orchestrator.py` (planning, dispatch,
   verification) and `workspace/indexer.py` (index, query, parsers).
 
 ## Log
@@ -41,3 +43,7 @@ without changing behavior. Branch `feature/modularization`. Test runner:
 - **L2** T1 evidence: guards extracted verbatim; the 12 lines after the first
   `return cleaned` in `_synthesize_deflection_resolution` were unreachable
   and were deleted.
+- **L3** T2/T3 evidence: `ThreadStore` and `SessionManager` moved out of
+  `server.py`; every slice kept `373 passed`, `mypy` clean and
+  `ael check --strict` at 0 findings. Engram mirror pending: the memory
+  server is degraded in this session.

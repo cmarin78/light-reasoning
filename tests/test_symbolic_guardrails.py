@@ -339,7 +339,7 @@ def test_gateway_accepts_and_merges_output_constraints() -> None:
 
 def test_gateway_exposes_the_universe_constraints_endpoint() -> None:
     """The universe level endpoint stores the rules for the whole session."""
-    from gateway.server import SessionManager
+    from gateway.session_manager import SessionManager
     from mcp.guardrails import OutputConstraints
 
     manager = SessionManager()
