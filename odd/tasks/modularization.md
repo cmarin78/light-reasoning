@@ -61,3 +61,9 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   request model moved too and stays importable from `gateway.server` through
   an explicit re-export. `393 passed, 17 skipped`, `mypy` clean,
   `ael check --strict` at 0 findings, no OOM.
+- **L7** T7 first slice evidence: the aggregate mixins
+  (`curiosity`, `user_identity`, `procedural`, `dead_ends`, `universes`) now
+  live under `storage/graph/` over a `GraphPrimitives` ABC; `kuzu_graph.py`
+  keeps the facade and the low-level connection/transaction code. State
+  constants moved to `storage/graph/constants.py` with explicit re-exports.
+  `393 passed, 17 skipped`, `mypy` clean, `ael check --strict` at 0 findings.

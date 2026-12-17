@@ -1,0 +1,15 @@
+"""Graph state constants shared by the engine and its aggregate mixins."""
+
+from __future__ import annotations
+
+from typing import Final
+
+STATE_HYPOTHESIS: Final[str] = "HYPOTHESIS"
+STATE_ACTIVE: Final[str] = "ACTIVE"
+STATE_VALIDATED: Final[str] = "VALIDATED"
+STATE_FAILED_DEAD_END: Final[str] = "FAILED_DEAD_END"
+STATE_SUPERSEDED: Final[str] = "SUPERSEDED"
+STATE_CURIOUS_PENDING: Final[str] = "PENDING"
+STATE_CURIOUS_EXPLORING: Final[str] = "EXPLORING"
+STATE_CURIOUS_RESOLVED: Final[str] = "RESOLVED"
+STATE_CURIOUS_DISCARDED: Final[str] = "DISCARDED"

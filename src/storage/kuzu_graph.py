@@ -26,6 +26,22 @@ from typing import Any, Final, Iterator, Mapping, Sequence
 
 import kuzu
 
+from .graph.curiosity import CuriosityGraphMixin
+from .graph.dead_ends import DeadEndGraphMixin
+from .graph.procedural import ProceduralGraphMixin
+from .graph.universes import UniverseGraphMixin
+from .graph.user_identity import UserIdentityGraphMixin
+
+from .graph.constants import STATE_HYPOTHESIS as STATE_HYPOTHESIS
+from .graph.constants import STATE_ACTIVE as STATE_ACTIVE
+from .graph.constants import STATE_VALIDATED as STATE_VALIDATED
+from .graph.constants import STATE_FAILED_DEAD_END as STATE_FAILED_DEAD_END
+from .graph.constants import STATE_SUPERSEDED as STATE_SUPERSEDED
+from .graph.constants import STATE_CURIOUS_PENDING as STATE_CURIOUS_PENDING
+from .graph.constants import STATE_CURIOUS_EXPLORING as STATE_CURIOUS_EXPLORING
+from .graph.constants import STATE_CURIOUS_RESOLVED as STATE_CURIOUS_RESOLVED
+from .graph.constants import STATE_CURIOUS_DISCARDED as STATE_CURIOUS_DISCARDED
+
 __all__ = ["KuzuGraphEngine", "NODE_TABLES", "REL_TABLES"]
 
 _BYTES_PER_GB: Final[int] = 1024 * 1024 * 1024
@@ -33,17 +49,8 @@ _DEFAULT_BUFFER_POOL_GB: Final[int] = 32
 _DEFAULT_NUM_THREADS: Final[int] = 16
 
 #: Node state constants (see architecture doc, section 3).
-STATE_HYPOTHESIS: Final[str] = "HYPOTHESIS"
-STATE_ACTIVE: Final[str] = "ACTIVE"
-STATE_VALIDATED: Final[str] = "VALIDATED"
-STATE_FAILED_DEAD_END: Final[str] = "FAILED_DEAD_END"
-STATE_SUPERSEDED: Final[str] = "SUPERSEDED"
 
 #: Curiosity cue state constants
-STATE_CURIOUS_PENDING: Final[str] = "PENDING"
-STATE_CURIOUS_EXPLORING: Final[str] = "EXPLORING"
-STATE_CURIOUS_RESOLVED: Final[str] = "RESOLVED"
-STATE_CURIOUS_DISCARDED: Final[str] = "DISCARDED"
 
 #: Penalty scalars applied when activation reaches a dampened node.
 DEAD_END_GAMMA: Final[float] = 1.5
@@ -284,7 +291,13 @@ SCHEMA_DDL: Final[tuple[str, ...]] = (
 )
 
 
-class KuzuGraphEngine:
+class KuzuGraphEngine(
+    CuriosityGraphMixin,
+    UserIdentityGraphMixin,
+    ProceduralGraphMixin,
+    DeadEndGraphMixin,
+    UniverseGraphMixin,
+):
     """Embedded KùzuDB graph engine with buffered, batched write paths.
 
     The engine runs entirely inside the host process, so the only cost of a
@@ -518,35 +531,6 @@ class KuzuGraphEngine:
     # ------------------------------------------------------------------
     # Node upserts
     # ------------------------------------------------------------------
-    def upsert_universe(
-        self,
-        universe_id: str,
-        name: str,
-        active_branch: str,
-        metadata: dict[str, Any],
-    ) -> None:
-        """Create or update the top-level session/branch boundary node."""
-        self._execute(
-            """
-            MERGE (u:Universe {id: $universe_id})
-            ON CREATE SET
-                u.created_at = $timestamp,
-                u.name = $name,
-                u.active_branch = $active_branch,
-                u.metadata = $metadata
-            ON MATCH SET
-                u.name = $name,
-                u.active_branch = $active_branch,
-                u.metadata = $metadata
-            """,
-            {
-                "universe_id": universe_id,
-                "name": name,
-                "active_branch": active_branch,
-                "metadata": json.dumps(metadata, sort_keys=True, default=str),
-                "timestamp": self._now_ms(),
-            },
-        )
 
     def upsert_concept(
         self,
@@ -787,366 +771,22 @@ class KuzuGraphEngine:
             },
         )
 
-    def upsert_recipe(
-        self,
-        recipe_id: str,
-        name: str,
-        tool_sequence: list[str] | str,
-        guidelines: str,
-        state: str = STATE_VALIDATED,
-        reward_weight: float = 1.0,
-        penalty_weight: float = 0.0,
-        execution_count: int = 0,
-    ) -> None:
-        """Create or update an operational recipe/heuristic node."""
-        seq_str = (
-            json.dumps(tool_sequence)
-            if isinstance(tool_sequence, list)
-            else str(tool_sequence)
-        )
-        self._execute(
-            """
-            MERGE (r:Recipe {id: $recipe_id})
-            ON CREATE SET
-                r.name = $name,
-                r.tool_sequence = $tool_sequence,
-                r.guidelines = $guidelines,
-                r.state = $state,
-                r.reward_weight = $reward_weight,
-                r.penalty_weight = $penalty_weight,
-                r.last_used = $timestamp,
-                r.execution_count = $execution_count
-            ON MATCH SET
-                r.name = $name,
-                r.tool_sequence = $tool_sequence,
-                r.guidelines = $guidelines,
-                r.state = $state,
-                r.reward_weight = $reward_weight,
-                r.penalty_weight = $penalty_weight,
-                r.last_used = $timestamp,
-                r.execution_count = $execution_count
-            """,
-            {
-                "recipe_id": recipe_id,
-                "name": name,
-                "tool_sequence": seq_str,
-                "guidelines": guidelines,
-                "state": state,
-                "reward_weight": float(reward_weight),
-                "penalty_weight": float(penalty_weight),
-                "execution_count": int(execution_count),
-                "timestamp": self._now_ms(),
-            },
-        )
 
     # ------------------------------------------------------------------
     # Procedural heuristics (post-mortem consolidation)
     # ------------------------------------------------------------------
-    def upsert_procedural_heuristic(
-        self,
-        heuristic_id: str,
-        trigger: str,
-        lesson: str,
-        avoid: str,
-        action: str,
-        confidence: float = 0.5,
-        universe_id: str = "",
-        source: str = "post-mortem",
-    ) -> None:
-        """Create or update a consolidated heuristic.
 
-        The heuristic is the procedural counterpart of the declarative facts:
-        it records *when* a situation appeared, *what* was learned, *what*
-        must be avoided and *what* to do instead.
-        """
-        self._execute(
-            """
-            MERGE (h:ProceduralHeuristic {id: $heuristic_id})
-            ON CREATE SET
-                h.trigger = $trigger,
-                h.lesson = $lesson,
-                h.avoid = $avoid,
-                h.action = $action,
-                h.confidence = $confidence,
-                h.universe_id = $universe_id,
-                h.source = $source,
-                h.created_at = $timestamp,
-                h.usage_count = 0
-            ON MATCH SET
-                h.trigger = $trigger,
-                h.lesson = $lesson,
-                h.avoid = $avoid,
-                h.action = $action,
-                h.confidence = $confidence,
-                h.universe_id = $universe_id,
-                h.source = $source
-            """,
-            {
-                "heuristic_id": heuristic_id,
-                "trigger": trigger,
-                "lesson": lesson,
-                "avoid": avoid,
-                "action": action,
-                "confidence": float(confidence),
-                "universe_id": universe_id,
-                "source": source,
-                "timestamp": self._now_ms(),
-            },
-        )
 
-    def fetch_procedural_heuristics(
-        self,
-        universe_id: str | None = None,
-        limit: int = 200,
-    ) -> list[dict[str, Any]]:
-        """Return the consolidated heuristics, optionally scoped to a universe."""
-        if universe_id:
-            rows = self._fetch(
-                """
-                MATCH (h:ProceduralHeuristic)
-                WHERE h.universe_id = $universe_id
-                RETURN h.id, h.trigger, h.lesson, h.avoid, h.action,
-                       h.confidence, h.universe_id, h.source, h.created_at,
-                       h.usage_count
-                LIMIT $limit
-                """,
-                {"universe_id": universe_id, "limit": int(limit)},
-            )
-        else:
-            rows = self._fetch(
-                """
-                MATCH (h:ProceduralHeuristic)
-                RETURN h.id, h.trigger, h.lesson, h.avoid, h.action,
-                       h.confidence, h.universe_id, h.source, h.created_at,
-                       h.usage_count
-                LIMIT $limit
-                """,
-                {"limit": int(limit)},
-            )
-        return [
-            {
-                "id": str(row[0]),
-                "trigger": str(row[1]),
-                "lesson": str(row[2]),
-                "avoid": str(row[3]),
-                "action": str(row[4]),
-                "confidence": float(row[5] or 0.0),
-                "universe_id": str(row[6]),
-                "source": str(row[7]),
-                "created_at": int(row[8] or 0),
-                "usage_count": int(row[9] or 0),
-            }
-            for row in rows
-        ]
 
-    def get_procedural_heuristic(self, heuristic_id: str) -> dict[str, Any] | None:
-        """Return a consolidated heuristic by id (``None`` when unknown)."""
-        rows = self._fetch(
-            """
-            MATCH (h:ProceduralHeuristic {id: $heuristic_id})
-            RETURN h.id, h.trigger, h.lesson, h.avoid, h.action,
-                   h.confidence, h.universe_id, h.source, h.created_at,
-                   h.usage_count
-            """,
-            {"heuristic_id": heuristic_id},
-        )
-        if not rows:
-            return None
-        row = rows[0]
-        return {
-            "id": str(row[0]),
-            "trigger": str(row[1]),
-            "lesson": str(row[2]),
-            "avoid": str(row[3]),
-            "action": str(row[4]),
-            "confidence": float(row[5] or 0.0),
-            "universe_id": str(row[6]),
-            "source": str(row[7]),
-            "created_at": int(row[8] or 0),
-            "usage_count": int(row[9] or 0),
-        }
 
-    def mark_procedural_heuristic_used(self, heuristic_id: str) -> None:
-        """Record that a consolidated heuristic was injected into a turn."""
-        self._execute(
-            """
-            MATCH (h:ProceduralHeuristic {id: $heuristic_id})
-            SET h.usage_count = h.usage_count + 1
-            """,
-            {"heuristic_id": heuristic_id},
-        )
 
-    def delete_procedural_heuristic(self, heuristic_id: str) -> bool:
-        """Delete a consolidated heuristic from KùzuDB by its exact ID."""
-        clean = str(heuristic_id).strip()
-        if not clean:
-            return False
-        existing = self.get_procedural_heuristic(clean)
-        if existing is None:
-            return False
-        self._execute(
-            """
-            MATCH (h:ProceduralHeuristic {id: $heuristic_id})
-            DELETE h
-            """,
-            {"heuristic_id": clean},
-        )
-        return True
-
-    def purge_procedural_heuristics(self, query: str) -> int:
-        """Delete heuristics matching ID, trigger, lesson, or avoid text."""
-        clean = str(query).strip().lower()
-        if not clean:
-            return 0
-        if self.delete_procedural_heuristic(query.strip()):
-            return 1
-        all_heuristics = self.fetch_procedural_heuristics(limit=1000)
-        to_delete = [
-            h["id"]
-            for h in all_heuristics
-            if clean in str(h.get("id", "")).lower()
-            or clean in str(h.get("trigger", "")).lower()
-            or clean in str(h.get("lesson", "")).lower()
-            or clean in str(h.get("avoid", "").lower())
-            or clean in str(h.get("action", "").lower())
-        ]
-        for hid in to_delete:
-            self.delete_procedural_heuristic(hid)
-        return len(to_delete)
 
     # ------------------------------------------------------------------
     # Curiosity Cues
     # ------------------------------------------------------------------
-    def upsert_curiosity_cue(
-        self,
-        cue_id: str,
-        topic: str,
-        domain: str = "general",
-        rationale: str = "",
-        priority: float = 0.5,
-        state: str = STATE_CURIOUS_PENDING,
-        source_universe: str = "univ-default",
-        created_at: int | None = None,
-        resolved_at: int | None = None,
-    ) -> None:
-        """Upsert a curiosity cue node."""
-        clean_id = str(cue_id).strip()
-        ts = created_at if created_at is not None else self._now_ms()
-        res_ts = resolved_at if resolved_at is not None else 0
-        self._execute(
-            """
-            MERGE (c:CuriosityCue {id: $cue_id})
-            ON CREATE SET
-                c.topic = $topic,
-                c.domain = $domain,
-                c.rationale = $rationale,
-                c.priority = $priority,
-                c.state = $state,
-                c.source_universe = $source_universe,
-                c.created_at = $created_at,
-                c.resolved_at = $resolved_at
-            ON MATCH SET
-                c.topic = $topic,
-                c.domain = $domain,
-                c.rationale = $rationale,
-                c.priority = $priority,
-                c.state = $state,
-                c.source_universe = $source_universe,
-                c.resolved_at = $resolved_at
-            """,
-            {
-                "cue_id": clean_id,
-                "topic": topic.strip(),
-                "domain": domain.strip(),
-                "rationale": rationale.strip(),
-                "priority": float(priority),
-                "state": state,
-                "source_universe": source_universe,
-                "created_at": ts,
-                "resolved_at": res_ts,
-            },
-        )
 
-    def get_curiosity_cue(self, cue_id: str) -> dict[str, Any] | None:
-        """Return a curiosity cue by its exact ID."""
-        rows = self._fetch(
-            """
-            MATCH (c:CuriosityCue {id: $cue_id})
-            RETURN c.id, c.topic, c.domain, c.rationale, c.priority, c.state, c.source_universe, c.created_at, c.resolved_at
-            """,
-            {"cue_id": cue_id.strip()},
-        )
-        if not rows:
-            return None
-        row = rows[0]
-        return {
-            "id": str(row[0]),
-            "topic": str(row[1]),
-            "domain": str(row[2]),
-            "rationale": str(row[3]),
-            "priority": float(row[4] or 0.0),
-            "state": str(row[5]),
-            "source_universe": str(row[6]),
-            "created_at": int(row[7] or 0),
-            "resolved_at": int(row[8] or 0),
-        }
 
-    def fetch_curiosity_cues(
-        self,
-        state: str | None = None,
-        limit: int = 50,
-    ) -> list[dict[str, Any]]:
-        """Fetch curiosity cues, optionally filtered by state."""
-        if state:
-            rows = self._fetch(
-                """
-                MATCH (c:CuriosityCue)
-                WHERE c.state = $state
-                RETURN c.id, c.topic, c.domain, c.rationale, c.priority, c.state, c.source_universe, c.created_at, c.resolved_at
-                ORDER BY c.priority DESC, c.created_at DESC
-                LIMIT $limit
-                """,
-                {"state": state, "limit": limit},
-            )
-        else:
-            rows = self._fetch(
-                """
-                MATCH (c:CuriosityCue)
-                RETURN c.id, c.topic, c.domain, c.rationale, c.priority, c.state, c.source_universe, c.created_at, c.resolved_at
-                ORDER BY c.priority DESC, c.created_at DESC
-                LIMIT $limit
-                """,
-                {"limit": limit},
-            )
-        return [
-            {
-                "id": str(r[0]),
-                "topic": str(r[1]),
-                "domain": str(r[2]),
-                "rationale": str(r[3]),
-                "priority": float(r[4] or 0.0),
-                "state": str(r[5]),
-                "source_universe": str(r[6]),
-                "created_at": int(r[7] or 0),
-                "resolved_at": int(r[8] or 0),
-            }
-            for r in rows
-        ]
 
-    def resolve_curiosity_cue(self, cue_id: str, state: str = STATE_CURIOUS_RESOLVED) -> bool:
-        """Mark a curiosity cue as resolved or discarded."""
-        clean = cue_id.strip()
-        existing = self.get_curiosity_cue(clean)
-        if existing is None:
-            return False
-        self._execute(
-            """
-            MATCH (c:CuriosityCue {id: $cue_id})
-            SET c.state = $state, c.resolved_at = $now
-            """,
-            {"cue_id": clean, "state": state, "now": self._now_ms()},
-        )
-        return True
 
     def link_grounded_by(self, concept_id: str, cue_id: str, relevance: float = 1.0) -> None:
         """Link a declarative Concept to the CuriosityCue that motivated its discovery."""
@@ -1163,113 +803,9 @@ class KuzuGraphEngine:
     # ------------------------------------------------------------------
     # User identity & facial recognition nodes
     # ------------------------------------------------------------------
-    def upsert_user_identity(
-        self,
-        user_id: str,
-        name: str,
-        metadata: dict[str, Any] | None = None,
-        timestamp: int | None = None,
-    ) -> None:
-        """Insert or update a recognized user identity node."""
-        clean_id = user_id.strip()
-        ts = timestamp if timestamp is not None else self._now_ms()
-        meta_str = json.dumps(metadata or {}, ensure_ascii=False)
-        self._execute(
-            """
-            MERGE (u:UserIdentity {id: $user_id})
-            ON CREATE SET
-                u.name = $name,
-                u.first_seen = $ts,
-                u.last_seen = $ts,
-                u.interaction_count = 1,
-                u.metadata = $metadata
-            ON MATCH SET
-                u.name = $name,
-                u.last_seen = $ts,
-                u.interaction_count = u.interaction_count + 1,
-                u.metadata = $metadata
-            """,
-            {
-                "user_id": clean_id,
-                "name": name.strip(),
-                "ts": ts,
-                "metadata": meta_str,
-            },
-        )
 
-    def get_user_identity(self, user_id: str) -> dict[str, Any] | None:
-        """Return a user identity by user_id."""
-        rows = self._fetch(
-            """
-            MATCH (u:UserIdentity {id: $user_id})
-            RETURN u.id, u.name, u.first_seen, u.last_seen, u.interaction_count, u.metadata
-            """,
-            {"user_id": user_id.strip()},
-        )
-        if not rows:
-            return None
-        row = rows[0]
-        try:
-            meta = json.loads(row[5]) if row[5] else {}
-        except Exception:
-            meta = {}
-        return {
-            "id": row[0],
-            "name": row[1],
-            "first_seen": row[2],
-            "last_seen": row[3],
-            "interaction_count": row[4],
-            "metadata": meta,
-        }
 
-    def record_user_recognition(
-        self,
-        user_id: str,
-        universe_id: str = "univ-default",
-        timestamp: int | None = None,
-    ) -> None:
-        """Record that a user was recognized within an active universe session."""
-        ts = timestamp if timestamp is not None else self._now_ms()
-        self._execute(
-            """
-            MATCH (u:UserIdentity {id: $user_id}), (univ:Universe {id: $universe_id})
-            MERGE (u)-[r:RECOGNIZED_IN]->(univ)
-            ON CREATE SET r.timestamp = $ts
-            ON MATCH SET r.timestamp = $ts
-            """,
-            {
-                "user_id": user_id.strip(),
-                "universe_id": universe_id.strip(),
-                "ts": ts,
-            },
-        )
 
-    def list_user_identities(self, limit: int = 50) -> list[dict[str, Any]]:
-        """List all registered user identities ordered by last_seen descending."""
-        rows = self._fetch(
-            """
-            MATCH (u:UserIdentity)
-            RETURN u.id, u.name, u.first_seen, u.last_seen, u.interaction_count, u.metadata
-            ORDER BY u.last_seen DESC
-            LIMIT $limit
-            """,
-            {"limit": limit},
-        )
-        results = []
-        for row in rows:
-            try:
-                meta = json.loads(row[5]) if row[5] else {}
-            except Exception:
-                meta = {}
-            results.append({
-                "id": row[0],
-                "name": row[1],
-                "first_seen": row[2],
-                "last_seen": row[3],
-                "interaction_count": row[4],
-                "metadata": meta,
-            })
-        return results
 
     # ------------------------------------------------------------------
     # Edge upserts
@@ -1308,27 +844,6 @@ class KuzuGraphEngine:
             },
         )
 
-    def link_universe_contains(
-        self,
-        universe_id: str,
-        node_table: str,
-        node_id: str,
-    ) -> None:
-        """Attach a node to a universe via the ``CONTAINS`` relation."""
-        if node_table not in ("Concept", "EpisodicEvent", "Decision"):
-            raise ValueError(f"unsupported node table for CONTAINS: {node_table}")
-        self._execute(
-            f"""
-            MATCH (u:Universe {{id: $universe_id}}), (n:{node_table} {{id: $node_id}})
-            MERGE (u)-[r:CONTAINS]->(n)
-            ON CREATE SET r.created_at = $timestamp
-            """,
-            {
-                "universe_id": universe_id,
-                "node_id": node_id,
-                "timestamp": self._now_ms(),
-            },
-        )
 
     def link_activates(
         self,
@@ -1719,68 +1234,10 @@ class KuzuGraphEngine:
             )
         return len(payload)
 
-    def link_universe_contains_bulk(
-        self,
-        universe_id: str,
-        node_table: str,
-        node_ids: Sequence[str],
-    ) -> int:
-        """Attach many nodes of ``node_table`` to a universe via ``CONTAINS``."""
-        if node_table not in ("Concept", "EpisodicEvent", "Decision"):
-            raise ValueError(f"unsupported node table for CONTAINS: {node_table}")
-        unique_ids = list(dict.fromkeys(node_ids))
-        if not unique_ids:
-            return 0
-        rows = [
-            {"universe_id": universe_id, "node_id": node_id} for node_id in unique_ids
-        ]
-        timestamp = self._now_ms()
-        with self._transaction():
-            self._execute(
-                f"""
-                UNWIND $rows AS row
-                MATCH (u:Universe {{id: row.universe_id}}), (n:{node_table} {{id: row.node_id}})
-                MERGE (u)-[r:CONTAINS]->(n)
-                ON CREATE SET r.created_at = $timestamp
-                """,
-                {"rows": rows, "timestamp": timestamp},
-            )
-        return len(rows)
 
     # ------------------------------------------------------------------
     # Multiverse helpers (Phase 4: canonical bridging, dead ends, conflicts)
     # ------------------------------------------------------------------
-    def link_universe_activates(
-        self,
-        universe_id: str,
-        concept_id: str,
-        weight: float = 0.5,
-    ) -> None:
-        """Link a universe to a canonical concept it activates.
-
-        This is the cross-universe entity bridge of the multiverse
-        architecture doc (section 3.1).
-        """
-        self._execute(
-            """
-            MATCH (u:Universe {id: $universe_id}), (c:Concept {id: $concept_id})
-            MERGE (u)-[r:ACTIVATES]->(c)
-            ON CREATE SET r.weight = $weight,
-                            r.last_reinforced = $timestamp,
-                            r.co_occurrences = 1
-            ON MATCH SET r.weight = CASE WHEN (r.weight + $reinforcement) > 1.0
-                                        THEN 1.0 ELSE (r.weight + $reinforcement) END,
-                            r.last_reinforced = $timestamp,
-                            r.co_occurrences = r.co_occurrences + 1
-            """,
-            {
-                "universe_id": universe_id,
-                "concept_id": concept_id,
-                "weight": float(weight),
-                "reinforcement": 0.1,
-                "timestamp": self._now_ms(),
-            },
-        )
 
     def set_concept_state(
         self,
@@ -1831,86 +1288,7 @@ class KuzuGraphEngine:
         )
         return [str(row[0]) for row in rows]
 
-    def fetch_dead_end_origins(
-        self,
-        concept_ids: Sequence[str],
-    ) -> list[dict[str, Any]]:
-        """Return the failure provenance of the dead-end concepts.
 
-        Each entry describes the universe that proved the path fatal, the
-        rationale of the rejected decision and the applied penalty. The dead
-        ends are resolved first and their provenance second, so the rel
-        tables are only joined for the concepts that actually failed.
-        """
-        if not concept_ids:
-            return []
-        dead_ends = self._fetch(
-            """
-            MATCH (c:Concept)
-            WHERE c.id IN $ids AND c.state = $dead_end_state
-            RETURN c.id, c.name, c.penalty_weight
-            """,
-            {"ids": list(concept_ids), "dead_end_state": "FAILED_DEAD_END"},
-        )
-        if not dead_ends:
-            return []
-        dead_ids = [str(row[0]) for row in dead_ends]
-        names = {str(row[0]): str(row[1]) for row in dead_ends}
-        penalties = {str(row[0]): float(row[2] or 0.0) for row in dead_ends}
-
-        rows = self._fetch(
-            """
-            MATCH (d:Decision)-[r:ACTIVATES]->(c:Concept)
-            WHERE c.id IN $ids
-            RETURN c.id, d.universe_id, d.summary, d.rationale
-            """,
-            {"ids": dead_ids},
-        )
-        origins: list[dict[str, Any]] = []
-        found_ids: set[str] = set()
-        for row in rows:
-            concept_id = str(row[0])
-            found_ids.add(concept_id)
-            origins.append(
-                {
-                    "concept_id": concept_id,
-                    "concept_name": names.get(concept_id, concept_id),
-                    "origin_universe_id": str(row[1]),
-                    "summary": str(row[2]),
-                    "rationale": str(row[3]),
-                    "penalty_weight": penalties.get(concept_id, 0.0),
-                    "outcome_status": "FAILED_DEAD_END",
-                }
-            )
-        for dead_id in dead_ids:
-            if dead_id not in found_ids:
-                origins.append(
-                    {
-                        "concept_id": dead_id,
-                        "concept_name": names.get(dead_id, dead_id),
-                        "origin_universe_id": "global",
-                        "summary": f"Dead-end concept: {names.get(dead_id, dead_id)}",
-                        "rationale": "Prohibited antipattern or security hazard.",
-                        "penalty_weight": penalties.get(dead_id, 2.0),
-                        "outcome_status": "FAILED_DEAD_END",
-                    }
-                )
-        return origins
-
-    def fetch_all_dead_ends(self) -> list[dict[str, Any]]:
-        """Return all concepts recorded in state FAILED_DEAD_END with failure origins."""
-        rows = self._fetch(
-            """
-            MATCH (c:Concept)
-            WHERE c.state = $state
-            RETURN c.id
-            """,
-            {"state": STATE_FAILED_DEAD_END},
-        )
-        if not rows:
-            return []
-        ids = [str(row[0]) for row in rows]
-        return self.fetch_dead_end_origins(ids)
 
     def link_supersedes(
         self,
@@ -1963,70 +1341,7 @@ class KuzuGraphEngine:
             for row in rows
         ]
 
-    def fetch_universe_metadata(self, universe_id: str) -> dict[str, Any] | None:
-        """Return the metadata of a universe (``None`` when it is unknown)."""
-        rows = self._fetch(
-            """
-            MATCH (u:Universe {id: $universe_id})
-            RETURN u.name, u.active_branch, u.metadata, u.created_at
-            """,
-            {"universe_id": universe_id},
-        )
-        if not rows:
-            return None
-        metadata: dict[str, Any] = {}
-        raw_metadata = rows[0][2]
-        if isinstance(raw_metadata, str) and raw_metadata.strip():
-            try:
-                parsed = json.loads(raw_metadata)
-            except json.JSONDecodeError:
-                parsed = {}
-            if isinstance(parsed, dict):
-                metadata.update(parsed)
-        return {
-            "id": universe_id,
-            "name": str(rows[0][0]),
-            "active_branch": str(rows[0][1]),
-            "created_at": int(rows[0][3]) if rows[0][3] is not None else 0,
-            **metadata,
-        }
 
-    def delete_universe(self, universe_id: str) -> bool:
-        """Delete a universe and the nodes it owns.
-
-        The decisions and the episodic events recorded inside the universe are
-        deleted with it, so a pruned branch leaves no orphan rows behind.
-        The concepts activated by the branch survive: they belong to the
-        global ontology, not to the branch.
-
-        Returns ``True`` when the universe existed and was deleted.
-        """
-        if self.fetch_universe_metadata(universe_id) is None:
-            return False
-        self._execute(
-            """
-            MATCH (d:Decision)
-            WHERE d.universe_id = $universe_id
-            DETACH DELETE d
-            """,
-            {"universe_id": universe_id},
-        )
-        self._execute(
-            """
-            MATCH (e:EpisodicEvent)
-            WHERE e.universe_id = $universe_id
-            DETACH DELETE e
-            """,
-            {"universe_id": universe_id},
-        )
-        self._execute(
-            """
-            MATCH (u:Universe {id: $universe_id})
-            DETACH DELETE u
-            """,
-            {"universe_id": universe_id},
-        )
-        return True
 
     # ------------------------------------------------------------------
     # Edge maintenance (Phase 2: Hebbian decay & compaction)
@@ -2554,141 +1869,9 @@ class KuzuGraphEngine:
             "failure_count": int(row[6]),
         }
 
-    def get_recipe(self, recipe_id: str) -> dict[str, Any] | None:
-        """Return a single Recipe node, or None when absent."""
-        rows = self._fetch(
-            """
-            MATCH (r:Recipe {id: $id})
-            RETURN r.id, r.name, r.tool_sequence, r.guidelines, r.state,
-                   coalesce(r.reward_weight, 1.0), coalesce(r.penalty_weight, 0.0),
-                   coalesce(r.last_used, 0), coalesce(r.execution_count, 0)
-            """,
-            {"id": recipe_id},
-        )
-        if not rows:
-            return None
-        row = rows[0]
-        tools: list[str] = []
-        try:
-            tools = json.loads(str(row[2]))
-        except Exception:
-            tools = [str(row[2])] if str(row[2]) else []
-        return {
-            "id": str(row[0]),
-            "name": str(row[1]),
-            "tool_sequence": tools,
-            "guidelines": str(row[3]),
-            "state": str(row[4]),
-            "reward_weight": float(row[5]),
-            "penalty_weight": float(row[6]),
-            "last_used": int(row[7]),
-            "execution_count": int(row[8]),
-        }
 
-    def get_recipes_for_pattern(self, pattern_id: str) -> list[dict[str, Any]]:
-        """Fetch all recipes linked to a task pattern ordered by net weight."""
-        rows = self._fetch(
-            """
-            MATCH (p:TaskPattern {id: $pattern_id})-[rel:RESOLVED_BY]->(r:Recipe)
-            RETURN r.id, r.name, r.tool_sequence, r.guidelines, r.state,
-                   coalesce(r.reward_weight, 1.0), coalesce(r.penalty_weight, 0.0),
-                   coalesce(rel.weight, 1.0)
-            ORDER BY (coalesce(r.reward_weight, 1.0) - coalesce(r.penalty_weight, 0.0)) DESC
-            """,
-            {"pattern_id": pattern_id},
-        )
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            tools: list[str] = []
-            try:
-                tools = json.loads(str(row[2]))
-            except Exception:
-                tools = [str(row[2])] if str(row[2]) else []
-            results.append({
-                "id": str(row[0]),
-                "name": str(row[1]),
-                "tool_sequence": tools,
-                "guidelines": str(row[3]),
-                "state": str(row[4]),
-                "reward_weight": float(row[5]),
-                "penalty_weight": float(row[6]),
-                "rel_weight": float(row[7]),
-            })
-        return results
 
-    def get_all_procedural_recipes(self) -> list[dict[str, Any]]:
-        """Return all recipes across the procedural memory graph."""
-        rows = self._fetch(
-            """
-            MATCH (r:Recipe)
-            RETURN r.id, r.name, r.tool_sequence, r.guidelines, r.state,
-                   coalesce(r.reward_weight, 1.0), coalesce(r.penalty_weight, 0.0),
-                   coalesce(r.execution_count, 0)
-            ORDER BY (coalesce(r.reward_weight, 1.0) - coalesce(r.penalty_weight, 0.0)) DESC
-            """
-        )
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            tools: list[str] = []
-            try:
-                tools = json.loads(str(row[2]))
-            except Exception:
-                tools = [str(row[2])] if str(row[2]) else []
-            results.append({
-                "id": str(row[0]),
-                "name": str(row[1]),
-                "tool_sequence": tools,
-                "guidelines": str(row[3]),
-                "state": str(row[4]),
-                "reward_weight": float(row[5]),
-                "penalty_weight": float(row[6]),
-                "execution_count": int(row[7]),
-            })
-        return results
 
-    def reinforce_recipe(
-        self,
-        recipe_id: str,
-        success: bool,
-        reward_delta: float = 0.2,
-        penalty_delta: float = 0.5,
-    ) -> None:
-        """Reinforce or penalize a recipe based on outcome."""
-        rec = self.get_recipe(recipe_id)
-        if not rec:
-            return
-        reward = rec["reward_weight"]
-        penalty = rec["penalty_weight"]
-        count = rec["execution_count"] + 1
-        state = rec["state"]
-
-        if success:
-            reward += reward_delta
-            if state == STATE_FAILED_DEAD_END and reward > penalty * 1.5:
-                state = STATE_VALIDATED
-        else:
-            penalty += penalty_delta
-            if penalty >= 2.0 and penalty > reward * 1.5:
-                state = STATE_FAILED_DEAD_END
-
-        self._execute(
-            """
-            MATCH (r:Recipe {id: $recipe_id})
-            SET r.reward_weight = $reward,
-                r.penalty_weight = $penalty,
-                r.execution_count = $count,
-                r.state = $state,
-                r.last_used = $timestamp
-            """,
-            {
-                "recipe_id": recipe_id,
-                "reward": float(reward),
-                "penalty": float(penalty),
-                "count": int(count),
-                "state": state,
-                "timestamp": self._now_ms(),
-            },
-        )
 
     def fetch_ids(
         self,

@@ -41,7 +41,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 
 | Task | Artifact | Tests |
 | --- | --- | --- |
-| T11 Split `kuzu_graph.py` by aggregate behind the engine facade | `storage/graph/*.py` | phase 1/4 + bitemporal + WAL tests |
+| T11 Split `kuzu_graph.py` by aggregate behind the engine facade (in progress: curiosity, user identity, procedural, dead ends, universes moved) | `storage/graph/*.py` | phase 1/4 + bitemporal + WAL tests |
 | T12 Vector index and procedural memory ownership | `storage/vector_index.py`, `storage/procedural_memory.py` | phase 1/3 tests |
 
 ## Phase 5 - CLI and reasoning
@@ -102,3 +102,11 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   in `server.py` are resolved at registration time. Orphan imports pruned.
   Full suite 393 passed, 17 skipped (one reranker latency flake passed on
   retry); mypy clean; no OOM.
+- 2026-12-17 - T11 first slice: 27 methods moved verbatim from
+  `KuzuGraphEngine` into `storage/graph/{curiosity,user_identity,procedural,
+  dead_ends,universes}.py` mixins over an abstract `GraphPrimitives` base
+  (`_fetch`, `_execute`, `_now_ms`, `_transaction`). State constants moved to
+  `storage/graph/constants.py` and stay importable from `storage.kuzu_graph`.
+  The facade is unchanged: same class, same public methods, same MRO surface.
+  Storage/phase suites 37 passed; full suite 393 passed, 17 skipped; mypy
+  clean; no OOM. Remaining: concepts, bulk copy paths and activation walk.
