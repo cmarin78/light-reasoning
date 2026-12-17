@@ -107,3 +107,11 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   definitions were diffed byte-for-byte against `HEAD` and every name stays
   importable from `reasoning.goal_orchestrator`. `393 passed, 17 skipped`,
   `mypy --strict src/reasoning` clean, `ael check --strict` at 0 findings.
+- **L14** T9 workspace slice: `IngestionMixin` (`indexing/ingestion.py`),
+  `QueryMixin` (`indexing/query.py`) and the leaf `IndexerCore` ABC
+  (`indexing/base.py`) extracted from `WorkspaceIndexer`; constants and the
+  polyglot/SQL regexes moved to `indexing/constants.py`. The facade keeps the
+  cache/root helpers, `write_file`, `execute_in_workspace`, the singleton and
+  every historical re-export. `393 passed, 17 skipped`,
+  `mypy --strict src/workspace` clean, `ael check --strict` at 0 findings.
+  T9 done.

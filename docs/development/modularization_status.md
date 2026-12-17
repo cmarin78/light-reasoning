@@ -81,9 +81,15 @@ the re-export surface (832 lines). **T14 done.**
 ### Workspace indexing (`src/workspace/indexing/`)
 
 - `parsing.py`: file parsing and modality helpers.
-- `constants.py`: modality extension sets and alias regex.
+- `constants.py`: modality extension sets, alias regex, indexer limits and
+  the polyglot/SQL regexes.
+- `base.py`: `IndexerCore`, the leaf ABC shared by the concern mixins.
+- `ingestion.py`: `IngestionMixin` (indexing pipeline, format adapters,
+  chunkers).
+- `query.py`: `QueryMixin` (atlas/compass/microscope queries).
 
-Index and query groups remain in `workspace/indexer.py`. **T15 in progress.**
+`indexer.py` is now a 254-line facade composing the mixins and keeping the
+cache helpers, write/exec methods and re-exports. **T15 done.**
 
 ## Verification
 

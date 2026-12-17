@@ -50,7 +50,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 | --- | --- | --- |
 | T13 Split `cli/main.py` by command group (done) | `cli/commands/*.py` | CLI tests |
 | T14 Split `goal_orchestrator.py` (planning, dispatch, verification) (done) | `reasoning/goal/*.py` | goal orchestrator tests |
-| T15 Split `workspace/indexer.py` (index, query, parsers) (in progress: parsing helpers and modality constants moved) | `workspace/indexing/*.py` | workspace indexer tests |
+| T15 Split `workspace/indexer.py` (index, query, parsers) (done) | `workspace/indexing/*.py` | workspace indexer tests |
 
 ## Working agreement
 
@@ -190,3 +190,14 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   `goal_orchestrator.py` went 1797 -> 832 lines. Goal and gateway-goal tests
   37 passed; full suite 393 passed, 17 skipped; `mypy --strict src/reasoning`
   clean; `ael check --strict` 0 findings. T14 complete.
+- 2026-12-17 - T15 final slices: `indexing/ingestion.py` (`IngestionMixin`
+  with the ingestion pipeline, format adapters and chunkers),
+  `indexing/query.py` (`QueryMixin` with the atlas/compass/microscope
+  queries and `_RERANKER`) and `indexing/base.py` (the leaf `IndexerCore`
+  ABC shared by both concerns); the indexer constants and regexes joined
+  `indexing/constants.py`. `WorkspaceIndexer` is now a facade composing the
+  mixins and keeping the cache/root helpers, write/exec methods and the
+  historical re-exports; `indexer.py` went 1785 -> 254 lines. All 27 moved
+  methods were diffed byte-for-byte against HEAD. Workspace indexer tests 14
+  passed; full suite 393 passed, 17 skipped; `mypy --strict src/workspace`
+  clean; `ael check --strict` 0 findings. T15 complete.
