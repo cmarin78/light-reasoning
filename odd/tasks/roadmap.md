@@ -35,7 +35,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 | T7 Cognitive routes (curiosity, experiences, dream, dialectic) (done) | `gateway/routes/cognitive.py` | `tests/test_gateway.py` cognitive endpoint tests |
 | T8 Sensory routes (audio, vision, presence) (done) | `gateway/routes/sensory.py` | sensory endpoint tests |
 | T9 Workspace routes (universes, threads, uploads) (done) | `gateway/routes/workspace.py` | gateway/goal tests |
-| T10 Chat and ReAct routes | `gateway/routes/chat.py` | react loop + gateway tests |
+| T10 Chat and ReAct routes (done) | `gateway/routes/chat.py` | react loop + gateway tests |
 
 ## Phase 4 - Storage
 
@@ -94,3 +94,11 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   moved with them and is re-exported from `gateway.server` for existing
   importers. Orphan imports pruned from `server.py`. Full suite 393 passed,
   17 skipped; mypy clean; no OOM.
+- 2026-12-17 - T10: the goal streaming, `/v1/models` and
+  `/v1/chat/completions` handlers moved verbatim to
+  `gateway/routes/chat.py` behind `register_chat_routes(app,
+  session_manager)`. Request models stay in `server.py` (tests import them
+  from there) and are read by chat.py through a late import; helpers defined
+  in `server.py` are resolved at registration time. Orphan imports pruned.
+  Full suite 393 passed, 17 skipped (one reranker latency flake passed on
+  retry); mypy clean; no OOM.
