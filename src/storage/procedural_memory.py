@@ -24,11 +24,7 @@ import re
 import unicodedata
 from typing import Any, Final, Mapping, Protocol, Sequence
 
-from storage.kuzu_graph import (
-    STATE_FAILED_DEAD_END,
-    STATE_VALIDATED,
-    KuzuGraphEngine,
-)
+from storage.graph.constants import STATE_FAILED_DEAD_END, STATE_VALIDATED
 from storage.vector_index import VectorIndex
 
 logger = logging.getLogger("synap.procedural")
@@ -74,6 +70,86 @@ class HeuristicEmbedder(Protocol):
     def embed(self, text: str) -> Any:
         """Return the embedding of ``text`` as a 1-D float32 array."""
         ...
+
+
+class ProceduralGraph(Protocol):
+    """The graph operations procedural memory owns.
+
+    The storage engine implements them through its procedural mixins; typing
+    the dependency here keeps this module independent of the engine facade.
+    """
+
+    def upsert_task_pattern(
+        self,
+        pattern_id: str,
+        name: str,
+        signature: str,
+        domain: str = "general",
+        success_count: int = 0,
+        failure_count: int = 0,
+    ) -> None: ...
+
+    def upsert_recipe(
+        self,
+        recipe_id: str,
+        name: str,
+        tool_sequence: list[str] | str,
+        guidelines: str,
+        state: str = STATE_VALIDATED,
+        reward_weight: float = 1.0,
+        penalty_weight: float = 0.0,
+        execution_count: int = 0,
+    ) -> None: ...
+
+    def link_resolved_by(
+        self,
+        pattern_id: str,
+        recipe_id: str,
+        weight: float = 1.0,
+        success_rate: float = 1.0,
+    ) -> None: ...
+
+    def link_operates_on(
+        self,
+        recipe_id: str,
+        concept_id: str,
+        relevance: float = 1.0,
+    ) -> None: ...
+
+    def get_recipes_for_pattern(self, pattern_id: str) -> list[dict[str, Any]]: ...
+
+    def get_all_procedural_recipes(self) -> list[dict[str, Any]]: ...
+
+    def reinforce_recipe(
+        self,
+        recipe_id: str,
+        success: bool,
+        reward_delta: float = 0.2,
+        penalty_delta: float = 0.5,
+    ) -> None: ...
+
+    def upsert_procedural_heuristic(
+        self,
+        heuristic_id: str,
+        trigger: str,
+        lesson: str,
+        avoid: str,
+        action: str,
+        confidence: float = 0.5,
+        universe_id: str = "",
+        source: str = "post-mortem",
+    ) -> None: ...
+
+    def fetch_procedural_heuristics(
+        self,
+        universe_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]: ...
+
+    def get_procedural_heuristic(self, heuristic_id: str) -> dict[str, Any] | None: ...
+
+    def purge_procedural_heuristics(self, query: str) -> int: ...
+
 
 
 
@@ -300,7 +376,7 @@ class ProceduralMemoryEngine:
 
     def __init__(
         self,
-        graph: KuzuGraphEngine,
+        graph: ProceduralGraph,
         embedder: HeuristicEmbedder | None = None,
         index_path: str | None = None,
         dimensions: int = HEURISTIC_INDEX_DIMENSIONS,

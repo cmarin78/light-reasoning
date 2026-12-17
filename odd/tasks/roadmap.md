@@ -42,7 +42,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 | Task | Artifact | Tests |
 | --- | --- | --- |
 | T11 Split `kuzu_graph.py` by aggregate behind the engine facade (done) | `storage/graph/*.py` | phase 1/4 + bitemporal + WAL tests |
-| T12 Vector index and procedural memory ownership | `storage/vector_index.py`, `storage/procedural_memory.py` | phase 1/3 tests |
+| T12 Vector index and procedural memory ownership (done) | `storage/vector_index.py`, `storage/procedural_memory.py` | phase 1/3 tests |
 
 ## Phase 5 - CLI and reasoning
 
@@ -201,3 +201,11 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   methods were diffed byte-for-byte against HEAD. Workspace indexer tests 14
   passed; full suite 393 passed, 17 skipped; `mypy --strict src/workspace`
   clean; `ael check --strict` 0 findings. T15 complete.
+- 2026-12-17 - T12: `storage/procedural_memory.py` now owns its dependency
+  surface: it imports the `STATE_*` constants from `storage.graph.constants`
+  instead of the `kuzu_graph` facade and types its graph against a local
+  `ProceduralGraph` Protocol listing exactly the eleven engine methods it
+  calls. `storage/vector_index.py` was audited as an already-pure leaf
+  (stdlib + numpy + usearch, no storage imports). Phase 1/3 tests 18 passed;
+  full suite 393 passed, 17 skipped; `mypy --strict src/storage` clean;
+  `ael check --strict` 0 findings. Roadmap complete.

@@ -53,6 +53,12 @@ routes and the ReAct helpers the chat group reads at registration time.
 `kuzu_graph.py`: 2744 → 621 lines (construction, migrations, primitives,
 `close`). **T11 done.**
 
+`procedural_memory.py` imports the `STATE_*` constants from
+`storage.graph.constants` and types its graph against a local
+`ProceduralGraph` Protocol (the eleven methods it calls), so it no longer
+depends on the engine facade. `vector_index.py` is a pure leaf (stdlib +
+numpy + usearch). **T12 done.**
+
 ### CLI (`src/cli/`)
 
 - `runtime.py`: shared gateway fallback, graph access, process-state helpers,
