@@ -28,7 +28,7 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
 - **T4** Extract the curiosity, experience and dream routes into
   `gateway/routes/cognitive.py`. (done)
 - **T5** Extract the vision, audio and presence routes into
-  `gateway/routes/sensory.py`.
+  `gateway/routes/sensory.py`. (done)
 - **T6** Extract the universe, thread and upload routes into
   `gateway/routes/workspace.py`.
 - **T7** Split `storage/kuzu_graph.py` by aggregate (concepts, universes,
@@ -52,3 +52,7 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   endpoint tests added to `tests/test_gateway.py` before the move was
   accepted: `392 passed, 17 skipped`, `mypy` clean, `ael check --strict` at
   0 findings.
+- **L5** T5 evidence: audio, vision and presence routes moved verbatim to
+  `gateway/routes/sensory.py` behind `register_sensory_routes`. Added the
+  missing presence briefing endpoint test; `393 passed, 17 skipped`,
+  `mypy` clean, `ael check --strict` at 0 findings, no OOM.

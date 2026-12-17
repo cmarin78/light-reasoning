@@ -33,7 +33,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 | Task | Artifact | Tests |
 | --- | --- | --- |
 | T7 Cognitive routes (curiosity, experiences, dream, dialectic) (done) | `gateway/routes/cognitive.py` | `tests/test_gateway.py` cognitive endpoint tests |
-| T8 Sensory routes (audio, vision, presence) | `gateway/routes/sensory.py` | sensory endpoint tests |
+| T8 Sensory routes (audio, vision, presence) (done) | `gateway/routes/sensory.py` | sensory endpoint tests |
 | T9 Workspace routes (universes, threads, uploads) | `gateway/routes/workspace.py` | gateway/goal tests |
 | T10 Chat and ReAct routes | `gateway/routes/chat.py` | react loop + gateway tests |
 
@@ -82,3 +82,9 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   `register_cognitive_routes(app, session_manager)`; `server.py` keeps the
   call site. Added 7 endpoint tests to `tests/test_gateway.py` (none existed
   before the move). Full suite 392 passed, 17 skipped; mypy clean; no OOM.
+- 2026-12-17 - T8: audio, vision and presence handlers moved verbatim to
+  `gateway/routes/sensory.py` behind `register_sensory_routes(app,
+  session_manager)`. Presence gained its first endpoint test in
+  `tests/test_gateway.py`; audio and vision endpoint suites already existed
+  and still pass. Full suite 393 passed, 17 skipped; mypy clean; no OOM even
+  with the real sensory engines loaded.

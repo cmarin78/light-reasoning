@@ -940,6 +940,19 @@ def test_cognitive_dialectic_requires_problem() -> None:
     assert status == 400
 
 
+def test_sensory_presence_briefing_endpoint() -> None:
+    """GET /api/presence/briefing must greet the recognized user with telemetry."""
+    status, _headers, body = _request("GET", "/api/presence/briefing?user=Cesar&audio=false")
+    assert status == 200, f"Briefing returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["status"] == "ok"
+    assert data["user"] == "Cesar"
+    assert "Cesar" in data["briefing"]
+    # The lifespan never ran in this harness: no dream cycles are reported.
+    assert data["cycles_completed"] == 0
+    assert data["directives_count"] >= 0
+
+
 def main() -> int:
     """Run the gateway checks without a test runner."""
     setup_module()
@@ -972,6 +985,7 @@ def main() -> int:
         test_cognitive_curiosity_harvest_and_purge,
         test_cognitive_dream_endpoints_without_lifespan,
         test_cognitive_dialectic_requires_problem,
+        test_sensory_presence_briefing_endpoint,
     )
     try:
         for check in checks:
