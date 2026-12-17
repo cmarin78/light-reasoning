@@ -25,8 +25,8 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 | Task | Artifact | Tests | Mutation target |
 | --- | --- | --- | --- |
 | T4 Universe routing (done) | `gateway/routing.py` | `tests/test_gateway_helpers.py` | `derive_universe`: 7/7 mutants killed |
-| T5 SSE frame builders (done) | `gateway/frames.py` | `tests/test_gateway_helpers.py` | pending `_openai_calls` adapter |
-| T6 Upload file naming and validation | `gateway/uploads.py` | endpoint tests | `_safe_upload_name` adapter |
+| T5 SSE frame builders (done) | `gateway/frames.py` | `tests/test_gateway_helpers.py` | `_openai_calls`: 5/5 mutants killed |
+| T6 Upload file naming and validation (done) | `gateway/uploads.py` | `tests/test_gateway_uploads.py` | `safe_upload_name`: 1/1 mutant killed |
 
 ## Phase 3 - Route groups
 
@@ -69,3 +69,11 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 - 2026-12-17 - T5: `_reset_frame`, `_content_frame`, `_tool_call_frame`,
   `_tool_frame` and `_openai_calls` moved to `gateway/frames.py`. Covered by
   the same helper tests plus `test_react_loop`.
+- 2026-12-17 - T5 closure: added `tests/mutation/adapters/openai_calls.py`.
+  MutantQA: 5 mutants, 5/5 killed by the pinned tests, no survivors.
+- 2026-12-17 - T6: `safe_upload_name` and `classify_upload` moved to
+  `gateway/uploads.py` with the extension sets and `DEFAULT_UPLOADS_DIR`;
+  `server.py` re-exports them and the upload endpoint now calls the helpers.
+  Added `tests/test_gateway_uploads.py` (6 tests) and
+  `tests/mutation/adapters/upload_naming.py` (1 mutant, killed by all pinned
+  tests). Full suite 385 passed, 17 skipped; mypy clean; no OOM in any run.
