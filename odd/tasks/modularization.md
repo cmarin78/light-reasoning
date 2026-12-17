@@ -67,3 +67,7 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   keeps the facade and the low-level connection/transaction code. State
   constants moved to `storage/graph/constants.py` with explicit re-exports.
   `393 passed, 17 skipped`, `mypy` clean, `ael check --strict` at 0 findings.
+- **L8** T7 second slice: concept aggregate + bulk copy paths and the
+  spreading-activation walk moved to `storage/graph/`. `kuzu_graph.py` keeps
+  the construction, migrations, primitives, links and query surface.
+  `393 passed, 17 skipped`, `mypy` clean, `ael check --strict` at 0 findings.
