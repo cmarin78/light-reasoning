@@ -64,10 +64,10 @@ from cli.agents import (
     launch_omp,
 )
 from cli.commands.chat import (
-    _consolidate_via_gateway,
-    _execute_host_command,
-    _run_gateway_repl,
-    _stream_gateway_turn,
+    _consolidate_via_gateway as _consolidate_via_gateway,
+    _execute_host_command as _execute_host_command,
+    _run_gateway_repl as _run_gateway_repl,
+    _stream_gateway_turn as _stream_gateway_turn,
     register_chat_commands,
 )
 from cli.commands.graph import register_graph_commands
