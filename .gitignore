@@ -17,3 +17,5 @@ historia_computacion/
 hola_mundo.*
 HolaMundo.*
 
+.coverage
+htmlcov/
