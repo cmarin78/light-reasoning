@@ -137,13 +137,10 @@ TURN_DEADLINE_NOTICE: Final[str] = (
 )
 
 #: Universe used when a request carries no client identifier.
-DEFAULT_UNIVERSE: Final[str] = "univ-default"
 
 #: Prefix of the universes derived for external OpenAI-compatible clients.
-EXTERNAL_UNIVERSE_PREFIX: Final[str] = "univ-hermes-"
 
 #: Maximum length of the slug derived from an external client identifier.
-MAX_UNIVERSE_SLUG_CHARS: Final[int] = 48
 
 #: Tools that never need a review: they only read state.
 #: Every other call (system execution, disk modification, or a tool this
@@ -401,62 +398,13 @@ from gateway.guards import (
 )
 
 
-def _tool_names(schemas: Sequence[Mapping[str, Any]] | None) -> tuple[str, ...]:
-    """Return the function names declared by a client in its tool schemas."""
-    names: list[str] = []
-    for schema in schemas or ():
-        function = schema.get("function") if isinstance(schema, Mapping) else None
-        if not isinstance(function, Mapping):
-            continue
-        name = str(function.get("name") or "").strip()
-        if name and name not in names:
-            names.append(name)
-    return tuple(names)
-
-
-def derive_universe(identifier: str | None) -> str:
-    """Derive the universe of a turn from an external client identifier.
-
-    External OpenAI-compatible clients (Hermes, or any other) identify their
-    conversation with a session key: the ``X-Synap-Universe`` header (the
-    session-affinity header Hermes sends) or the ``user`` field of the request.
-    Each key gets its own sanitized, isolated universe so its subgraph in
-    KùzuDB and its WAL in DuckDB never contaminate another conversation.
-
-    An identifier that already names a universe (``univ-...``) is honoured
-    verbatim; anything else is slugified and prefixed.
-    """
-    raw = (identifier or "").strip()
-    if not raw:
-        return DEFAULT_UNIVERSE
-    if raw.startswith("univ-"):
-        return raw
-    slug = re.sub(r"[^A-Za-z0-9]+", "-", raw).strip("-").lower()
-    slug = "-".join(part for part in slug.split("-") if part)
-    if not slug:
-        slug = "session"
-    if len(slug) > MAX_UNIVERSE_SLUG_CHARS:
-        digest = hashlib.blake2b(raw.encode("utf-8"), digest_size=6).hexdigest()
-        slug = f"{slug[: MAX_UNIVERSE_SLUG_CHARS - 13]}-{digest}"
-    return f"{EXTERNAL_UNIVERSE_PREFIX}{slug}"
-
-
-def _reset_frame(completion_id: str, created_time: int, model_name: str) -> str:
-    """Return the SSE frame that drops the text streamed so far in the bubble."""
-    reset_event = {
-        "id": completion_id,
-        "object": "chat.completion.chunk",
-        "created": created_time,
-        "model": model_name,
-        "choices": [
-            {
-                "index": 0,
-                "delta": {"content": "", "reset": True},
-                "finish_reason": None,
-            }
-        ],
-    }
-    return f"data: {json.dumps(reset_event)}\n\n"
+from gateway.routing import (
+    DEFAULT_UNIVERSE,
+    EXTERNAL_UNIVERSE_PREFIX,
+    MAX_UNIVERSE_SLUG_CHARS,
+    _tool_names,
+    derive_universe,
+)
 
 
 async def _review_with_critic(call: ToolCall, user_text: str) -> CriticVerdict:
@@ -925,99 +873,13 @@ async def _react_stream(
         prepared = session.prepare_turn(user_text, universe_id)
 
 
-def _openai_calls(raw_calls: Sequence[Any]) -> list[ToolCall]:
-    """Convert the transport's tool calls into :class:`ToolCall` objects."""
-    calls: list[ToolCall] = []
-    for raw in raw_calls:
-        if not isinstance(raw, Mapping):
-            continue
-        name = str(raw.get("name") or "").strip()
-        if not name:
-            continue
-        arguments = raw.get("arguments")
-        parsed: dict[str, Any] = {}
-        if isinstance(arguments, Mapping):
-            parsed = {str(key): value for key, value in arguments.items()}
-        elif isinstance(arguments, str) and arguments.strip():
-            try:
-                decoded = json.loads(arguments)
-            except json.JSONDecodeError:
-                decoded = None
-            if isinstance(decoded, Mapping):
-                parsed = {str(key): value for key, value in decoded.items()}
-        calls.append(ToolCall(name=name, arguments=parsed, raw=json.dumps(raw, default=str)))
-    return calls
-
-
-def _content_frame(
-    completion_id: str,
-    created_time: int,
-    model_name: str,
-    content: str,
-) -> str:
-    """Render an assistant text chunk as an SSE frame."""
-    event = {
-        "id": completion_id,
-        "object": "chat.completion.chunk",
-        "created": created_time,
-        "model": model_name,
-        "choices": [
-            {
-                "index": 0,
-                "delta": {"content": content},
-                "finish_reason": None,
-            }
-        ],
-    }
-    return f"data: {json.dumps(event)}\n\n"
-
-
-def _tool_call_frame(
-    completion_id: str,
-    created_time: int,
-    model_name: str,
-    calls: Sequence[ToolCall],
-    finish_reason: str | None = None,
-) -> str:
-    """Render the tool calls of a turn as OpenAI-compatible SSE deltas.
-
-    External orchestrators (Hermes and any other OpenAI-compatible client)
-    own the execution of their own tools: the gateway only forwards the call.
-    """
-    event = {
-        "id": completion_id,
-        "object": "chat.completion.chunk",
-        "created": created_time,
-        "model": model_name,
-        "choices": [
-            {
-                "index": 0,
-                "delta": {
-                    "tool_calls": [call.to_openai(index) for index, call in enumerate(calls)]
-                },
-                "finish_reason": finish_reason,
-            }
-        ],
-    }
-    return f"data: {json.dumps(event)}\n\n"
-
-
-def _tool_frame(
-    completion_id: str,
-    created_time: int,
-    model_name: str,
-    payload: Mapping[str, Any],
-) -> str:
-    """Render a tool telemetry frame as an SSE chunk."""
-    event = {
-        "id": completion_id,
-        "object": "chat.completion.chunk",
-        "created": created_time,
-        "model": model_name,
-        "choices": [],
-        **dict(payload),
-    }
-    return f"data: {json.dumps(event)}\n\n"
+from gateway.frames import (
+    _content_frame,
+    _openai_calls,
+    _reset_frame,
+    _tool_call_frame,
+    _tool_frame,
+)
 
 
 def create_app(

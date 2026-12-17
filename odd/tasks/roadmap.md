@@ -1,0 +1,71 @@
+# Modularization roadmap
+
+Versioned plan for breaking the Synap monoliths apart. Each task is one
+reviewable slice with its tests and regression guard, checked with
+`pytest`, `mypy --strict`, `ael check --strict` and, where the moved logic is
+pure, a MutantQA adapter under `tests/mutation/adapters/`.
+
+## Phase 0 - Stability baseline (done)
+
+- Suite no longer crashes: goal workers are joined before KùzuDB closes.
+- `mypy --strict` clean; the stale prompt and anti-deflection assertions fixed.
+- CI runs mypy, pytest with a 73% coverage gate, `ael check` and a manual
+  mutation sample.
+
+## Phase 1 - First gateway extractions (done)
+
+| Task | Artifact | Guard |
+| --- | --- | --- |
+| T1 ReAct text guards | `gateway/guards.py` | existing anti-stall/anti-deflection tests |
+| T2 Thread store | `gateway/thread_store.py` | gateway thread endpoints |
+| T3 Session owner | `gateway/session_manager.py` | gateway + symbolic guardrails |
+
+## Phase 2 - Pure gateway helpers
+
+| Task | Artifact | Tests | Mutation target |
+| --- | --- | --- | --- |
+| T4 Universe routing (done) | `gateway/routing.py` | `tests/test_gateway_helpers.py` | `derive_universe`: 7/7 mutants killed |
+| T5 SSE frame builders (done) | `gateway/frames.py` | `tests/test_gateway_helpers.py` | pending `_openai_calls` adapter |
+| T6 Upload file naming and validation | `gateway/uploads.py` | endpoint tests | `_safe_upload_name` adapter |
+
+## Phase 3 - Route groups
+
+| Task | Artifact | Tests |
+| --- | --- | --- |
+| T7 Cognitive routes (curiosity, experiences, dream, dialectic) | `gateway/routes/cognitive.py` | gateway endpoint tests |
+| T8 Sensory routes (audio, vision, presence) | `gateway/routes/sensory.py` | sensory endpoint tests |
+| T9 Workspace routes (universes, threads, uploads) | `gateway/routes/workspace.py` | gateway/goal tests |
+| T10 Chat and ReAct routes | `gateway/routes/chat.py` | react loop + gateway tests |
+
+## Phase 4 - Storage
+
+| Task | Artifact | Tests |
+| --- | --- | --- |
+| T11 Split `kuzu_graph.py` by aggregate behind the engine facade | `storage/graph/*.py` | phase 1/4 + bitemporal + WAL tests |
+| T12 Vector index and procedural memory ownership | `storage/vector_index.py`, `storage/procedural_memory.py` | phase 1/3 tests |
+
+## Phase 5 - CLI and reasoning
+
+| Task | Artifact | Tests |
+| --- | --- | --- |
+| T13 Split `cli/main.py` by command group | `cli/commands/*.py` | CLI tests |
+| T14 Split `goal_orchestrator.py` (planning, dispatch, verification) | `reasoning/goal/*.py` | goal orchestrator tests |
+| T15 Split `workspace/indexer.py` (index, query, parsers) | `workspace/indexing/*.py` | workspace indexer tests |
+
+## Working agreement
+
+1. Before moving code, pin its behavior with a focused test if none exists.
+2. Move verbatim; only delete dead code with evidence.
+3. After the move: full suite, `mypy`, `ael check`, and a mutation run on the
+   extracted pure logic.
+4. Update this file and commit the slice with its evidence.
+
+## Progress log
+
+- 2026-12-17 - T4: `derive_universe` and `_tool_names` moved to
+  `gateway/routing.py`. Added `tests/test_gateway_helpers.py` (6 tests).
+  MutantQA: 7 mutants, 6 killed by the pinned tests, 1 found by annealing,
+  7/7 final, no survivors. Full suite 379 passed, mypy clean, AEL 0 findings.
+- 2026-12-17 - T5: `_reset_frame`, `_content_frame`, `_tool_call_frame`,
+  `_tool_frame` and `_openai_calls` moved to `gateway/frames.py`. Covered by
+  the same helper tests plus `test_react_loop`.

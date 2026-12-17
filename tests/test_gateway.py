@@ -185,7 +185,7 @@ def test_tool_execution_endpoint_does_not_block_the_event_loop() -> None:
 
 def test_derive_universe_isolates_external_clients() -> None:
     """An external session key must map to its own sanitized universe."""
-    from gateway.server import derive_universe
+    from gateway.routing import derive_universe
 
     assert derive_universe("hermes:chat:123") == "univ-hermes-hermes-chat-123"
     assert derive_universe("hermes-chat-9f2c1d") == "univ-hermes-hermes-chat-9f2c1d"
@@ -196,7 +196,7 @@ def test_derive_universe_isolates_external_clients() -> None:
 
 def test_derive_universe_honours_explicit_universes() -> None:
     """An identifier that already names a universe is honoured verbatim."""
-    from gateway.server import derive_universe
+    from gateway.routing import derive_universe
 
     assert derive_universe("univ-default") == "univ-default"
     assert derive_universe("univ-hermes-explicit") == "univ-hermes-explicit"
@@ -207,7 +207,7 @@ def test_derive_universe_honours_explicit_universes() -> None:
 
 def test_derive_universe_bounds_the_slug_length() -> None:
     """A very long session key is hashed into a bounded, stable slug."""
-    from gateway.server import derive_universe
+    from gateway.routing import derive_universe
 
     long_key = "x" * 500
     first = derive_universe(long_key)
