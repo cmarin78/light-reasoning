@@ -378,13 +378,13 @@ def test_cli_start_stop_restart() -> None:
     check("unknown target: 'bogus'" in bad_res.output, "error message must report unknown target")
 
     # 3. Invocation with mocks
-    with patch("cli.main._server_start") as mock_srv_start, \
-         patch("cli.main._worker_start") as mock_wrk_start, \
-         patch("cli.main._gateway_start", return_value=True) as mock_gw_start, \
-         patch("cli.main._render_status") as mock_status, \
-         patch("cli.main._server_stop") as mock_srv_stop, \
-         patch("cli.main._worker_stop") as mock_wrk_stop, \
-         patch("cli.main._gateway_stop") as mock_gw_stop:
+    with patch("cli.commands.service._server_start") as mock_srv_start, \
+         patch("cli.commands.service._worker_start") as mock_wrk_start, \
+         patch("cli.commands.service._gateway_start", return_value=True) as mock_gw_start, \
+         patch("cli.commands.service._render_status") as mock_status, \
+         patch("cli.commands.service._server_stop") as mock_srv_stop, \
+         patch("cli.commands.service._worker_stop") as mock_wrk_stop, \
+         patch("cli.commands.service._gateway_stop") as mock_gw_stop:
 
         # start gateway
         res_gw = runner.invoke(app, ["start", "gateway", "--api-port", "8005"])

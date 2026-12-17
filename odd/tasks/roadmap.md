@@ -48,7 +48,7 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
 
 | Task | Artifact | Tests |
 | --- | --- | --- |
-| T13 Split `cli/main.py` by command group (in progress: shared runtime helpers, graph, session, status/tui, server, chat and goal groups moved) | `cli/commands/*.py` | CLI tests |
+| T13 Split `cli/main.py` by command group (done) | `cli/commands/*.py` | CLI tests |
 | T14 Split `goal_orchestrator.py` (planning, dispatch, verification) (in progress: dispatch primitives moved) | `reasoning/goal/*.py` | goal orchestrator tests |
 | T15 Split `workspace/indexer.py` (index, query, parsers) (in progress: parsing helpers and modality constants moved) | `workspace/indexing/*.py` | workspace indexer tests |
 
@@ -172,3 +172,11 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   goal tests 44 passed; full suite 392 passed + the known latency flake that
   passed on rerun; `mypy --strict src/cli` clean; `ael check --strict`
   0 findings; no OOM.
+- 2026-12-17 - T13 final slice: the `omp`/`api` launchers, the worker pool and
+  the `start`/`stop`/`restart` lifecycle commands moved verbatim to
+  `cli/commands/service.py` behind `register_service_commands(app)`.
+  `main.py` is now only the Typer app, the callback and the historical
+  re-export surface (120 lines); the lifecycle test patches moved to
+  `cli.commands.service`. CLI and goal tests 44 passed; full suite 393
+  passed, 17 skipped; `mypy --strict src/cli` clean; `ael check --strict`
+  0 findings; no OOM. T13 complete.

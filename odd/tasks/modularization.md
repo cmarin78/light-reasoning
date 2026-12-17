@@ -94,3 +94,10 @@ without changing behavior. Branch `feature/ael-mutantqa-adoption`. Test runner:
   `cli.commands.chat`. `393 passed, 17 skipped` after the known latency
   flake passed on rerun, `mypy --strict src/cli` clean, `ael check --strict`
   at 0 findings.
+- **L12** T8 final slice: `omp`, `api`, `_worker_start`, `_worker_stop`,
+  `start`, `stop` and `restart` moved verbatim to `cli/commands/service.py`
+  behind `register_service_commands(app)`. `main.py` keeps only the app,
+  the callback and the historical re-export surface (120 lines); the
+  `cli.main.*` lifecycle patch targets in `tests/test_cli.py` now point at
+  `cli.commands.service`. `393 passed, 17 skipped`, `mypy --strict src/cli`
+  clean, `ael check --strict` at 0 findings. T8 done.

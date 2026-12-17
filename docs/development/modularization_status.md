@@ -60,10 +60,11 @@ routes and the ReAct helpers the chat group reads at registration time.
 - `agents.py`: Hermes/OMP launchers.
 - `commands/graph.py`, `commands/session.py`, `commands/status.py`
   (status + tui), `commands/server.py` (llama-server and gateway
-  supervision), `commands/chat.py` (interactive `chat` and `goal`).
+  supervision), `commands/chat.py` (interactive `chat` and `goal`),
+  `commands/service.py` (`omp`/`api`, worker pool, `start`/`stop`/`restart`).
 
-`main.py` now only wires the app and keeps the legacy `omp`/`api` and
-`start`/`stop`/`restart` commands. **T13 in progress.**
+`main.py` is now only the Typer app, the callback and the historical
+re-export surface (120 lines). **T13 done.**
 
 ### Reasoning goal (`src/reasoning/goal/`)
 
