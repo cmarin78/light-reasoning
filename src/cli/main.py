@@ -57,13 +57,34 @@ from cli.prompt import (
     read_user_input,
 )
 from cli.runtime import (
+    DEFAULT_CPU_SERVER_URL,
     DEFAULT_DB_PATH,
     DEFAULT_GATEWAY_URL,
+    DEFAULT_SEARXNG_URL,
+    DEFAULT_SERVER_URL,
     DEFAULT_WAL_PATH,
+    GATEWAY_STATE_PATH,
+    SERVER_STATE_PATH,
+    WORKER_STATE_PATH,
+    _check_gateway_alive,
+    _clear_gateway_state,
+    _clear_server_state,
+    _clear_worker_state,
     _gateway_json,
     _gateway_online,
+    _gateway_state_path,
     _open_graph,
+    _process_alive,
+    _probe_llama_server,
+    _read_gateway_state,
+    _read_server_state,
+    _read_worker_state,
+    _server_state_path,
     _use_gateway,
+    _worker_state_path,
+    _write_gateway_state,
+    _write_server_state,
+    _write_worker_state,
 )
 from inference.llama_server_manager import LlamaServerError, LlamaServerManager
 from reasoning.goal_orchestrator import (
@@ -80,9 +101,6 @@ from storage.kuzu_graph import KuzuGraphEngine
 
 __all__ = ["app", "main"]
 
-DEFAULT_SERVER_URL: Final[str] = "http://127.0.0.1:8081"
-DEFAULT_CPU_SERVER_URL: Final[str] = "http://127.0.0.1:8082"
-DEFAULT_SEARXNG_URL: Final[str] = "http://127.0.0.1:8088"
 DEFAULT_MODEL: Final[str] = (
     "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf"
     if os.path.exists("models/Qwen2.5-14B-Instruct-Q4_K_M.gguf")
@@ -91,9 +109,6 @@ DEFAULT_MODEL: Final[str] = (
 DEFAULT_WORKER_MODEL: Final[str] = "models/qwen2.5-3b-instruct-q8_0.gguf"
 DEFAULT_DRAFT_MODEL: Final[str] = "models/Qwen2.5-0.5B-Instruct-Q8_0.gguf"
 DEFAULT_CTX_SIZE: Final[int] = 32768
-SERVER_STATE_PATH: Final[str] = "./data/synap_server.json"
-WORKER_STATE_PATH: Final[str] = "./data/synap_worker.json"
-GATEWAY_STATE_PATH: Final[str] = "./data/synap_gateway.json"
 
 #: Default endpoint of the local Synap gateway (``synap api``).
 
@@ -136,337 +151,38 @@ def main_callback(
 # ----------------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------------
-def _check_gateway_alive(gateway_url: str) -> bool:
-    """Return True if the Synap Gateway is responding to health checks."""
-    try:
-        req = urllib.request.Request(f"{gateway_url.rstrip('/')}/health")
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            return bool(resp.status == 200)
-    except Exception:
-        return False
 
 
-def ensure_hermes_synap_profile(
-    gateway_url: str = DEFAULT_GATEWAY_URL,
-    profile: str = "synap",
-) -> Path:
-    """Ensure the Hermes profile for Synap is configured and aligned."""
-    profile_dir = Path.home() / ".hermes" / "profiles" / profile
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    config_file = profile_dir / "config.yaml"
-
-    api_base = f"{gateway_url.rstrip('/')}/v1"
-    yaml_content = (
-        f"model:\n"
-        f"  default: synap-reasoning-engine\n"
-        f"  provider: custom\n"
-        f"  base_url: {api_base}\n"
-        f"  api_key: synap-local\n"
-        f"  streaming: true\n"
-        f"  context_length: 32768\n"
-        f"  max_tokens: 4096\n"
-        f"_config_version: 52\n"
-    )
-
-    if not config_file.exists():
-        if shutil.which("hermes") and not (profile_dir / "skills").exists():
-            try:
-                subprocess.run(
-                    [
-                        "hermes",
-                        "profile",
-                        "create",
-                        profile,
-                        "--no-alias",
-                        "--description",
-                        "Synap Cognitive Reasoning Engine",
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
-            except Exception:
-                pass
-        config_file.write_text(yaml_content, encoding="utf-8")
-    else:
-        content = config_file.read_text(encoding="utf-8", errors="replace")
-        if "synap-reasoning-engine" not in content or api_base not in content:
-            config_file.write_text(yaml_content, encoding="utf-8")
-
-    return config_file
 
 
-def launch_hermes_tui(
-    gateway_url: str = DEFAULT_GATEWAY_URL,
-    profile: str = "synap",
-    yolo: bool = False,
-) -> None:
-    """Launch the Hermes interactive TUI integrated with Synap Gateway."""
-    console = get_console()
-
-    hermes_bin = shutil.which("hermes")
-    if not hermes_bin:
-        console.print(
-            Panel(
-                Text(
-                    "Hermes Agent is not installed on this system.\n\n"
-                    "Install it via:\n"
-                    "  curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
-                    style="bold red",
-                ),
-                title="Hermes Not Found",
-                border_style="red",
-            )
-        )
-        raise typer.Exit(1)
-
-    alive = _check_gateway_alive(gateway_url)
-    if not alive:
-        console.print(
-            Text(
-                f"⚠ Warning: Synap Gateway is not responding at {gateway_url}.\n"
-                f"Make sure to start it in another terminal: synap api\n",
-                style="bold yellow",
-            )
-        )
-
-    ensure_hermes_synap_profile(gateway_url, profile)
-    console.print(
-        Text(
-            f"Launching Hermes TUI (Profile: '{profile}', Gateway: {gateway_url}/v1)...",
-            style="bold cyan",
-        )
-    )
-
-    cmd = [hermes_bin, "-p", profile, "--tui"]
-    if yolo:
-        cmd.append("--yolo")
-
-    try:
-        subprocess.run(cmd)
-    except KeyboardInterrupt:
-        pass
 
 
-def ensure_omp_synap_profile(
-    gateway_url: str = DEFAULT_GATEWAY_URL,
-    profile: str = "synap",
-) -> Path:
-    """Ensure the Oh My Pi (omp) profile and models catalog are configured for Synap."""
-    omp_home = Path.home() / ".omp"
-    profile_agent_dir = omp_home / "profiles" / profile / "agent"
-    profile_agent_dir.mkdir(parents=True, exist_ok=True)
-
-    api_base = f"{gateway_url.rstrip('/')}/v1"
-    models_payload = {
-        "providers": {
-            "synap": {
-                "baseUrl": api_base,
-                "apiKey": "synap-local",
-                "api": "openai-completions",
-                "models": [
-                    {
-                        "id": "synap-reasoning-engine",
-                        "name": "Synap Cognitive Reasoning Engine",
-                        "contextWindow": 131072,
-                        "maxTokens": 8192,
-                    }
-                ],
-            }
-        }
-    }
-    models_json_str = json.dumps(models_payload, indent=2)
-
-    # 1. Profile models.json
-    profile_models_file = profile_agent_dir / "models.json"
-    profile_models_file.write_text(models_json_str, encoding="utf-8")
-
-    # 2. Global agent models.json (so omp models find synap works everywhere)
-    global_agent_dir = omp_home / "agent"
-    global_agent_dir.mkdir(parents=True, exist_ok=True)
-    global_models_file = global_agent_dir / "models.json"
-    if not global_models_file.exists():
-        global_models_file.write_text(models_json_str, encoding="utf-8")
-    else:
-        try:
-            current_raw = global_models_file.read_text(encoding="utf-8")
-            current_data = json.loads(current_raw)
-            if isinstance(current_data, dict) and "providers" in current_data:
-                current_data["providers"]["synap"] = models_payload["providers"]["synap"]
-                global_models_file.write_text(json.dumps(current_data, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-
-    # 3. Profile config.yml setting default modelRole and disabling client-side compaction
-    profile_config_file = profile_agent_dir / "config.yml"
-    config_yaml_content = (
-        "modelRoles:\n"
-        "  default: synap/synap-reasoning-engine\n"
-        "symbolPreset: unicode\n"
-        "composer:\n"
-        "  shape: band\n"
-        "theme:\n"
-        "  dark: titanium\n"
-        "compaction:\n"
-        "  enabled: false\n"
-    )
-    profile_config_file.write_text(config_yaml_content, encoding="utf-8")
-
-    return profile_models_file
 
 
-def launch_omp(
-    gateway_url: str = DEFAULT_GATEWAY_URL,
-    profile: str = "synap",
-    extra_args: list[str] | None = None,
-) -> None:
-    """Launch the Oh My Pi (omp) interactive CLI integrated with Synap Gateway."""
-    console = get_console()
-
-    omp_bin = shutil.which("omp")
-    if not omp_bin:
-        console.print(
-            Panel(
-                Text(
-                    "Oh My Pi (omp) is not installed on this system.\n\n"
-                    "Make sure omp is installed and available in PATH.",
-                    style="bold red",
-                ),
-                title="omp Not Found",
-                border_style="red",
-            )
-        )
-        raise typer.Exit(1)
-
-    alive = _check_gateway_alive(gateway_url)
-    if not alive:
-        console.print(
-            Text(
-                f"⚠ Warning: Synap Gateway is not responding at {gateway_url}.\n"
-                f"Make sure to start it in another terminal: synap api\n",
-                style="bold yellow",
-            )
-        )
-
-    ensure_omp_synap_profile(gateway_url, profile)
-    console.print(
-        Text(
-            f"Launching Oh My Pi (Profile: '{profile}', Model: synap/synap-reasoning-engine, Gateway: {gateway_url}/v1)...",
-            style="bold cyan",
-        )
-    )
-
-    cmd = [omp_bin, "--profile", profile, *(extra_args or [])]
-    try:
-        subprocess.run(cmd)
-    except KeyboardInterrupt:
-        pass
-def _server_state_path() -> Path:
-    return Path(SERVER_STATE_PATH)
 
 
-def _read_server_state() -> dict[str, Any]:
-    path = _server_state_path()
-    if not path.exists():
-        return {}
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
 
 
-def _write_server_state(state: dict[str, Any]) -> None:
-    path = _server_state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
 
 
-def _clear_server_state() -> None:
-    path = _server_state_path()
-    if path.exists():
-        try:
-            path.unlink()
-        except OSError:
-            pass
 
 
-def _gateway_state_path() -> Path:
-    return Path(GATEWAY_STATE_PATH)
 
 
-def _read_gateway_state() -> dict[str, Any]:
-    path = _gateway_state_path()
-    if not path.exists():
-        return {}
-    try:
-        raw = path.read_text(encoding="utf-8")
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
 
 
-def _write_gateway_state(state: dict[str, Any]) -> None:
-    path = _gateway_state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
 
 
-def _clear_gateway_state() -> None:
-    path = _gateway_state_path()
-    if path.exists():
-        try:
-            path.unlink()
-        except OSError:
-            pass
 
 
-def _worker_state_path() -> Path:
-    return Path(WORKER_STATE_PATH)
 
 
-def _read_worker_state() -> dict[str, Any]:
-    path = _worker_state_path()
-    if not path.exists():
-        return {}
-    try:
-        raw = path.read_text(encoding="utf-8")
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
 
 
-def _write_worker_state(state: dict[str, Any]) -> None:
-    path = _worker_state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
 
 
-def _clear_worker_state() -> None:
-    path = _worker_state_path()
-    if path.exists():
-        try:
-            path.unlink()
-        except OSError:
-            pass
 
 
-def _process_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
 
 
 
@@ -488,26 +204,6 @@ def _process_alive(pid: int) -> bool:
 
 
 
-def _probe_llama_server(url: str, timeout: float = 0.5) -> dict[str, Any] | None:
-    """Probe a llama-server endpoint (/props and /health) and return its metadata."""
-    try:
-        req = urllib.request.Request(f"{url.rstrip('/')}/props")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if int(resp.status) == 200:
-                raw = resp.read().decode("utf-8")
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    return parsed
-    except Exception:
-        pass
-    try:
-        req = urllib.request.Request(f"{url.rstrip('/')}/health")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if int(resp.status) == 200:
-                return {"status": "ok"}
-    except Exception:
-        pass
-    return None
 
 
 def _stream_gateway_turn(
@@ -1912,147 +1608,10 @@ def _server_status(console: Console) -> None:
     console.print(table)
 
 
-def _render_status(
-    gateway_url: str = DEFAULT_GATEWAY_URL,
-    gpu_server_url: str = DEFAULT_SERVER_URL,
-    cpu_server_url: str = DEFAULT_CPU_SERVER_URL,
-    searxng_url: str = DEFAULT_SEARXNG_URL,
-    db_path: str = DEFAULT_DB_PATH,
-    console: Console | None = None,
-) -> None:
-    """Render the cluster status table."""
-    if console is None:
-        console = get_console()
-    table = Table(title="Synap Cognitive Cluster Status", header_style="bold cyan", expand=False)
-    table.add_column("Component", style="bold")
-    table.add_column("Endpoint")
-    table.add_column("Status")
-    table.add_column("Loaded Model / Details", style="yellow")
-
-    # 1. GPU Master Server
-    gpu_props = _probe_llama_server(gpu_server_url)
-    if gpu_props is not None:
-        model_name = str(gpu_props.get("model_alias") or gpu_props.get("model_path") or "Qwen 2.5 14B")
-        ftype = str(gpu_props.get("model_ftype") or "")
-        slots = str(gpu_props.get("total_slots") or 2)
-        table.add_row(
-            "GPU Master Server",
-            gpu_server_url,
-            "[bold green]ONLINE[/bold green]",
-            f"{model_name} ({ftype}, {slots} slots, RTX 4060 Ti)",
-        )
-    else:
-        table.add_row("GPU Master Server", gpu_server_url, "[bold red]OFFLINE[/bold red]", "—")
-
-    # 2. CPU Worker Pool
-    cpu_props = _probe_llama_server(cpu_server_url)
-    if cpu_props is not None:
-        model_name = str(cpu_props.get("model_alias") or cpu_props.get("model_path") or "Qwen 2.5 3B")
-        ftype = str(cpu_props.get("model_ftype") or "Q8_0")
-        slots = str(cpu_props.get("total_slots") or 4)
-        table.add_row(
-            "CPU Worker Pool",
-            cpu_server_url,
-            "[bold green]ONLINE[/bold green]",
-            f"{model_name} ({ftype}, {slots} slots, DDR5 RAM)",
-        )
-    else:
-        table.add_row("CPU Worker Pool", cpu_server_url, "[dim]OFFLINE[/dim]", "—")
-
-    # 3. Synap Cognitive Gateway
-    gw_info = _gateway_json("/health", url=gateway_url)
-    gw_state = _read_gateway_state()
-    gw_pid = gw_state.get("pid") if isinstance(gw_state, dict) else None
-    if isinstance(gw_info, dict) and gw_info.get("status") == "ok":
-        univs = gw_info.get("active_universes", 0)
-        pid_str = f" · PID {gw_pid}" if gw_pid and _process_alive(gw_pid) else ""
-        table.add_row(
-            "Synap API Gateway",
-            gateway_url,
-            "[bold green]ONLINE[/bold green]",
-            f"Dual-Memory + ReAct Loop ({univs} active universes{pid_str})",
-        )
-    else:
-        table.add_row("Synap API Gateway", gateway_url, "[bold red]OFFLINE[/bold red]", "—")
-
-    # 4. SearXNG Search Engine
-    searxng_online = False
-    try:
-        with urllib.request.urlopen(f"{searxng_url.rstrip('/')}/healthz", timeout=0.5) as resp:
-            searxng_online = int(resp.status) in {200, 302}
-    except Exception:
-        try:
-            with urllib.request.urlopen(searxng_url, timeout=0.5) as resp:
-                searxng_online = int(resp.status) in {200, 302}
-        except Exception:
-            searxng_online = False
-
-    if searxng_online:
-        table.add_row(
-            "SearXNG Web Search",
-            searxng_url,
-            "[bold green]ONLINE[/bold green]",
-            "SearXNG + Cognitive Reranker (CPU Cross-Encoder)",
-        )
-    else:
-        table.add_row("SearXNG Web Search", searxng_url, "[dim]OFFLINE[/dim]", "SearXNG container not answering")
-
-    # 5. Local Docker Daemon
-    docker_status = "unavailable"
-    try:
-        proc = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=1.0)
-        if proc.returncode == 0:
-            docker_status = "online (python, alpine, node)"
-    except Exception:
-        pass
-    table.add_row(
-        "Docker Sandbox",
-        "unix:///var/run/docker.sock",
-        "[bold green]ONLINE[/bold green]" if "online" in docker_status else "[dim]OFFLINE[/dim]",
-        docker_status,
-    )
-
-    # 6. Cognitive Storage
-    # The KùzuDB database is a single file (or a directory in some versions),
-    # so the probe must accept both shapes instead of reporting "absent".
-    db_exists = os.path.exists(db_path)
-    wal_exists = os.path.isfile(DEFAULT_WAL_PATH)
-    storage_desc = f"KùzuDB: {'present' if db_exists else 'absent'} | DuckDB WAL: {'present' if wal_exists else 'absent'}"
-    table.add_row("Cognitive Storage", db_path, "[bold green]READY[/bold green]", storage_desc)
-
-    console.print(table)
 
 
-@app.command(name="status")
-def status(
-    gateway_url: str = typer.Option(DEFAULT_GATEWAY_URL, help="Synap Gateway URL."),
-    gpu_server_url: str = typer.Option(DEFAULT_SERVER_URL, help="GPU llama-server URL."),
-    cpu_server_url: str = typer.Option(DEFAULT_CPU_SERVER_URL, help="CPU llama-server URL."),
-    searxng_url: str = typer.Option(DEFAULT_SEARXNG_URL, help="SearXNG URL."),
-    db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
-) -> None:
-    """Report the comprehensive status of the Synap cognitive cluster."""
-    _render_status(
-        gateway_url=gateway_url,
-        gpu_server_url=gpu_server_url,
-        cpu_server_url=cpu_server_url,
-        searxng_url=searxng_url,
-        db_path=db_path,
-    )
 
 
-@app.command(name="tui")
-def tui(
-    gateway_url: str = typer.Option(
-        DEFAULT_GATEWAY_URL, help="Synap Gateway base URL."
-    ),
-    profile: str = typer.Option("synap", help="Hermes profile name."),
-    yolo: bool = typer.Option(
-        False, "--yolo", help="Run Hermes in auto-approval mode."
-    ),
-) -> None:
-    """Launch the Hermes interactive TUI integrated with Synap Gateway."""
-    launch_hermes_tui(gateway_url=gateway_url, profile=profile, yolo=yolo)
 
 
 @app.command(name="omp")
@@ -2327,11 +1886,19 @@ def restart(
     )
 
 
+from cli.agents import (
+    ensure_hermes_synap_profile as ensure_hermes_synap_profile,
+    ensure_omp_synap_profile as ensure_omp_synap_profile,
+    launch_hermes_tui,
+    launch_omp,
+)
 from cli.commands.graph import register_graph_commands
 from cli.commands.session import register_session_commands
+from cli.commands.status import _render_status, register_status_commands
 
 register_graph_commands(app)
 register_session_commands(app)
+register_status_commands(app)
 
 
 def main() -> None:

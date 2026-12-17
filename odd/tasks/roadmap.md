@@ -137,3 +137,9 @@ pure, a MutantQA adapter under `tests/mutation/adapters/`.
   `cli/commands/session.py` behind `register_session_commands(app)`;
   `DEFAULT_WAL_PATH` joined the shared runtime module. CLI tests 12 passed;
   full suite 393 passed, 17 skipped; mypy clean; no OOM.
+- 2026-12-17 - T13 third slice: process-state helpers, URL defaults, the
+  llama probe and the gateway liveness check moved to `cli/runtime.py`; the
+  Hermes/OMP launchers to `cli/agents.py`; `status`, `tui` and `_render_status`
+  to `cli/commands/status.py`. `_render_status` stays re-exported from `main`
+  for the existing patch target. CLI tests 12 passed; full suite 393 passed,
+  17 skipped; mypy clean; no OOM.
