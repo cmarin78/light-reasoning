@@ -7,6 +7,7 @@ Run from the repository root:
 """
 
 import string
+from typing import Any, Sequence
 
 SUBJECT = "../../../src/gateway/routing.py"
 FUNCTION = "derive_universe"
@@ -27,12 +28,12 @@ TESTS = {
 _ALPHABET = string.ascii_letters + string.digits + " -_./:¿?áéíóúñ"
 
 
-def generate(rng):
+def generate(rng: Any) -> list[str]:
     length = rng.choice([0, 1, 2, 5, 12, 30, 60, 120, 400])
     return ["".join(rng.choice(_ALPHABET) for _ in range(length))]
 
 
-def mutate(case, rng):
+def mutate(case: Sequence[str], rng: Any) -> list[str]:
     text = case[0]
     choice = rng.random()
     if choice < 0.4:
