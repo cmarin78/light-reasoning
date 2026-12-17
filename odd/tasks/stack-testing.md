@@ -43,11 +43,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
     (hallucination rate, retrieval precision) driven by the same gateway.
   - [x] T3.2 Blocked with the same evidence: no model endpoint is listening;
     they were not run rather than run against nothing.
-- [ ] **T4 Delivery**
-  - [ ] T4.1 Final full suite, mypy and ael on a clean tree.
-  - [ ] T4.2 Push the branch.
-  - [ ] T4.3 Open the pull request with the batch summary.
-  - [ ] T4.4 Report the PR URL.
+- [x] **T4 Delivery**
+  - [x] T4.1 Final gate: 393 passed, 17 skipped, 76.62% coverage; `mypy`
+    clean on 179 files; `ael check --strict` 0 findings.
+  - [x] T4.2 Pushed `feature/ael-mutantqa-adoption` (91f9bdc).
+  - [x] T4.3 Opened the pull request against `main`.
+  - [x] T4.4 https://github.com/cmarin78/light-reasoning/pull/1
 
 ## Log
 
