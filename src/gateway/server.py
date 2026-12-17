@@ -563,6 +563,9 @@ class SessionManager:
         self._session: ChatSession | None = None
         self._lock = threading.Lock()
         self._output_constraints: dict[str, OutputConstraints] = {}
+        # In-flight /api/goal workers and their cancellation flags. They must
+        # be joined before the shared session (and its KùzuDB handles) closes.
+        self._goal_workers: list[tuple[threading.Thread, threading.Event]] = []
 
     def session(self) -> ChatSession:
         """Return the shared session, creating it on first use."""
@@ -609,11 +612,32 @@ class SessionManager:
         with self._lock:
             session = self._session
             self._session = None
+            workers = self._goal_workers
+            self._goal_workers = []
+        # Goal workers share this session: stop them and wait before closing
+        # the database they are still reading and writing.
+        for _, cancel in workers:
+            cancel.set()
+        for thread, _ in workers:
+            thread.join(timeout=60.0)
+            if thread.is_alive():
+                logger.warning(
+                    "goal worker still running after 60s; keeping the session open "
+                    "instead of closing KùzuDB under it"
+                )
+                return
         if session is not None:
             try:
                 session.close()
             except Exception:
                 logger.exception("Error closing session")
+
+    def track_goal_worker(
+        self, thread: threading.Thread, cancel: threading.Event
+    ) -> None:
+        """Register a /api/goal worker so shutdown can stop and join it."""
+        with self._lock:
+            self._goal_workers.append((thread, cancel))
 
     @property
     def active_count(self) -> int:
@@ -708,7 +732,11 @@ _DEFLECTION_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"(?:buscar\s+en\s+sitios\s+web)|"
     r"(?:no\s+puedo\s+proporcionar\s+enlaces)|"
     r"(?:la\s+b[uú]squeda\s+no\s+arr(?:oj[oó]|ojo)\s+(?:fuentes|resultados))|"
-    r"(?:no\s+se\s+encontraron\s+(?:fuentes|resultados)\s+espec[íi]ficos?)"
+    r"(?:no\s+se\s+encontraron\s+(?:fuentes|resultados)\s+espec[íi]ficos?)|"
+    r"(?:you\s+can\s+(?:visit|check|consult|see)\s+(?:the\s+|these\s+|external\s+)*(?:websites?|sites?|forums?|pages?|links?|resources?))|"
+    r"(?:for\s+more\s+information,?\s+(?:please\s+)?(?:visit|see|check|consult))|"
+    r"(?:refer\s+to\s+(?:the\s+)?(?:official\s+)?(?:website|documentation|forums?|docs))|"
+    r"(?:no\s+results?\s+(?:were|was)\s+found[^.]{0,120}?(?:visit|consult|check)\b)"
     r")",
     re.IGNORECASE | re.DOTALL,
 )
@@ -1979,8 +2007,9 @@ def create_app(
         """Autonomously research a curiosity cue and distill concepts/heuristics."""
         session = session_manager.session()
         cue_id = str((payload or {}).get("cue_id", "")).strip() if payload else ""
-        from reasoning.curiosity_engine import CuriosityEngine
+        from reasoning.curiosity_engine import CuriosityEngine, CuriosityExplorationReport
         curiosity = CuriosityEngine(session.graph, session.procedural)
+        report: CuriosityExplorationReport | None
         if cue_id:
             report = curiosity.explore_cue(cue_id)
         else:
@@ -2531,7 +2560,9 @@ def create_app(
 
         def worker_runner() -> None:
             try:
-                res = orchestrator.execute(plan, progress_callback=on_progress)
+                res = orchestrator.execute(
+                    plan, progress_callback=on_progress, cancel_event=cancel_event
+                )
                 if res.success and plan.target_dir:
                     try:
                         from workspace.indexer import default_workspace_indexer
@@ -2587,7 +2618,10 @@ def create_app(
             finally:
                 safe_put(None)
 
-        threading.Thread(target=worker_runner, daemon=True).start()
+        cancel_event = threading.Event()
+        goal_thread = threading.Thread(target=worker_runner, daemon=True)
+        session_manager.track_goal_worker(goal_thread, cancel_event)
+        goal_thread.start()
 
         async def sse_generator() -> AsyncGenerator[str, None]:
             init_data = {

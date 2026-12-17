@@ -1291,8 +1291,16 @@ class GoalOrchestrator:
         self,
         plan: GoalPlan,
         progress_callback: Callable[..., None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> GoalExecutionResult:
-        """Execute the plan using the hybrid cooperative stack (GPU Master + CPU pool)."""
+        """Execute the plan using the hybrid cooperative stack (GPU Master + CPU pool).
+
+        ``cancel_event`` lets the owner stop the run between tasks. The
+        gateway sets it on shutdown so no goal thread can keep using the
+        session while its KùzuDB database is being closed.
+        """
+        def cancelled() -> bool:
+            return cancel_event is not None and cancel_event.is_set()
         # Semantic gate: never burn the cluster on a plan that does not name a
         # verifiable subject.
         self._assert_plan_semantics(plan, plan.objective)
@@ -1336,6 +1344,20 @@ class GoalOrchestrator:
             for slot in dispatch_slots
         }
 
+        # The prefix-cache probe is a blocking HTTP read of both servers'
+        # metrics: probe it once per run, never on every progress snapshot.
+        prefix_cache_hit: float | None = None
+        prefix_probe_lock = threading.Lock()
+
+        def _probe_once() -> float:
+            nonlocal prefix_cache_hit
+            with prefix_probe_lock:
+                if prefix_cache_hit is None:
+                    prefix_cache_hit = probe_prefix_cache(
+                        (self.master_url, self.worker_url)
+                    )
+                return prefix_cache_hit
+
         def emit_snapshot(event: str) -> None:
             if not progress_callback:
                 return
@@ -1362,9 +1384,7 @@ class GoalOrchestrator:
                 gpu_tasks_absorbed=dispatcher.gpu_tasks_absorbed,
                 cpu_tasks_absorbed=dispatcher.cpu_tasks_absorbed,
                 effective_speedup_ratio=dispatcher.effective_speedup(),
-                prefix_cache_hit_rate=probe_prefix_cache(
-                    (self.master_url, self.worker_url)
-                ),
+                prefix_cache_hit_rate=_probe_once(),
             )
             try:
                 progress_callback(snapshot)
@@ -1400,11 +1420,14 @@ class GoalOrchestrator:
 
         def run_runner() -> None:
             """Runner loop: take the next (task, slot) pair until the plan drains."""
-            while True:
+            while not cancelled():
                 assignment = dispatcher.acquire()
                 if assignment is None:
                     return
                 task, slot = assignment
+                if cancelled():
+                    dispatcher.release(slot.slot_id)
+                    return
                 try:
                     run_slot_task(task, slot)
                 except Exception as exc:  # noqa: BLE001 - a failed task is data
@@ -1443,7 +1466,7 @@ class GoalOrchestrator:
         failed_tasks = [
             t for t in plan.tasks if t.status == "failed" or t.words_written == 0
         ]
-        if failed_tasks:
+        if failed_tasks and not cancelled():
             emit_snapshot(f"Retrying {len(failed_tasks)} incomplete tasks via GPU Master")
             for task in failed_tasks:
                 slots_state[0].state = "working"
@@ -1461,7 +1484,7 @@ class GoalOrchestrator:
             for t in plan.tasks
             if t.status == "completed" and t.words_written < t.min_words
         ]
-        if tasks_needing_improvement:
+        if tasks_needing_improvement and not cancelled():
             emit_snapshot(
                 f"Auditing and refining directives for {len(tasks_needing_improvement)} chapters via GPU Master"
             )

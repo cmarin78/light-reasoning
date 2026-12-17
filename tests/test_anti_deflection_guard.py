@@ -58,7 +58,8 @@ def test_format_observation_injects_guidance_on_empty_search() -> None:
     obs = format_observation("web_search", empty_result)
     assert "[OBSERVATION]" in obs
     assert "_guidance" in obs
-    assert "NO te rindas ni sugieras al usuario visitar sitios web" in obs
+    assert "PROHIBIDO rendirse" in obs
+    assert "sugerir al usuario visitar" in obs
 
 
 def test_system_manifest_contains_anti_deflection_and_distillation() -> None:
