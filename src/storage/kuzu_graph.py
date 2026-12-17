@@ -292,9 +292,9 @@ class KuzuGraphEngine:
 
     Threading model: KùzuDB allows a single write transaction at a time, so
     writes are funnelled through one connection guarded by a re-entrant lock,
-    while reads run on per-thread connections. That keeps the synchronous
-    spreading-activation path (Phase 1) unblocked while the background
-    ingestion workers (Phase 2) commit concurrently.
+    while each reading thread gets its own connection. Reads still take the
+    same lock, so they never observe a half-applied transaction; the price is
+    that read and write phases are serialized instead of overlapped.
     """
 
     def __init__(
