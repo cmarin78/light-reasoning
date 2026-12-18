@@ -1081,6 +1081,18 @@ def create_app(
             target_universe,
             session,
         )
+        # Close the learning loop: a verified success is arbitrated against the
+        # dead ends other universes recorded for the same tool family, so a
+        # contradictory universe is reconciled at runtime instead of at rest.
+        if str(result.get("status", "")) == "success":
+            try:
+                await asyncio.to_thread(
+                    session.multiverse.reconcile_tool_success,
+                    target_universe,
+                    request.name,
+                )
+            except Exception as exc:  # noqa: BLE001 - reconciliation never fails a tool call
+                logger.warning("cross-universe reconciliation failed: %s", exc)
         return result
 
     @app.post("/api/reflect")

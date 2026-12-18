@@ -44,6 +44,8 @@ __all__ = [
     "DEFAULT_CONSOLIDATOR_URL",
     "DEFAULT_CONSOLIDATOR_MODEL",
     "DEFAULT_PERIODIC_EVICTIONS",
+    "MAX_WAL_TURNS",
+    "MAX_EPOCH_SUMMARIES",
     "EXPERIENCE_DIRECTIVE_PREFIX",
     "PeriodicConsolidation",
 ]
@@ -68,6 +70,16 @@ EXPERIENCE_DIRECTIVE_PREFIX: Final[str] = "[EXPERIENCIA PREVIA CONSOLIDADA:"
 
 #: Evictions between two mid-session consolidations of a long conversation.
 DEFAULT_PERIODIC_EVICTIONS: Final[int] = 16
+
+#: Upper bound on the verbatim turns read back from the episodic WAL. The
+#: rolling buffer is the recent context, so this window reaches every evicted
+#: turn of an ordinary session without an unbounded scan of a very long log:
+#: a session longer than this mines its most recent window from the WAL plus
+#: the whole resident buffer.
+MAX_WAL_TURNS: Final[int] = 400
+
+#: Upper bound on the hierarchical epoch summaries read back from the WAL.
+MAX_EPOCH_SUMMARIES: Final[int] = 12
 
 
 @dataclass(frozen=True)
@@ -237,14 +249,98 @@ class PostMortemConsolidator:
     # Trajectory
     # ------------------------------------------------------------------
     def collect_turns(self, universe_id: str | None = None) -> list[dict[str, Any]]:
-        """Return the turns of the trajectory to analyse."""
+        """Return the turns of the trajectory to analyse.
+
+        The rolling buffer only holds the recent context, so the trajectory is
+        completed from the episodic WAL: the verbatim turns already evicted
+        from the buffer and the hierarchical epoch summaries. Both sources are
+        merged in chronological order and deduplicated by turn identity, so an
+        evicted turn is still mined and a resident turn is not mined twice.
+
+        The WAL read is bounded (``MAX_WAL_TURNS`` verbatim turns and
+        ``MAX_EPOCH_SUMMARIES`` summaries): a session longer than that mines
+        its most recent window rather than growing without limit. A session
+        without a WAL (or an unreadable one) degrades to the buffer alone.
+        """
         target = universe_id or self.session.universe_id
+        turns = self._wal_turns(target)
+        turns.extend(self._buffer_turns(target))
+        return self._dedupe_turns(turns, target)
+
+    def _buffer_turns(self, target: str) -> list[dict[str, Any]]:
+        """Return the turns still resident in the rolling buffer."""
         try:
             monitor = self.session.monitor_for(target)
-            return list(monitor.get_active_buffer())
+            return [dict(turn) for turn in monitor.get_active_buffer()]
         except Exception as exc:  # noqa: BLE001 - an unreadable buffer is empty
             logger.warning("the trajectory of %s could not be read: %s", target, exc)
             return []
+
+    def _wal_turns(self, target: str) -> list[dict[str, Any]]:
+        """Return the bounded verbatim turns and epoch summaries of the WAL."""
+        wal = getattr(self.session, "wal", None)
+        if wal is None:
+            return []
+        turns: list[dict[str, Any]] = []
+        try:
+            turns.extend(
+                dict(turn) for turn in wal.fetch_turns(target, limit=MAX_WAL_TURNS)
+            )
+        except Exception as exc:  # noqa: BLE001 - an unreadable log is empty
+            logger.warning("the episodic log of %s could not be read: %s", target, exc)
+        try:
+            summaries = wal.fetch_epoch_summaries(target, limit=MAX_EPOCH_SUMMARIES)
+        except Exception as exc:  # noqa: BLE001 - an unreadable log is empty
+            logger.warning(
+                "the epoch summaries of %s could not be read: %s", target, exc
+            )
+            summaries = []
+        for summary in summaries:
+            turns.append(
+                {
+                    "id": f"epoch:{summary.get('id', '')}",
+                    "role": "EPOCH_SUMMARY",
+                    "content": str(summary.get("summary", "")),
+                    "turn_index": int(summary.get("end_turn", 0) or 0),
+                    "timestamp": int(summary.get("created_at", 0) or 0),
+                }
+            )
+        return turns
+
+    @staticmethod
+    def _turn_identity(turn: Mapping[str, Any], universe_id: str) -> str:
+        """Return the identity of a turn, from the buffer or from the WAL.
+
+        The buffer names a turn ``<universe>:turn-0004`` while the ingestion
+        pipeline stores it in the WAL as ``<universe>:<buffer id>``, so the
+        repeated universe prefix is stripped before comparing. A turn without
+        an id falls back to its role and content hash.
+        """
+        raw = str(turn.get("id") or "").strip()
+        prefix = f"{universe_id}:"
+        while raw.startswith(prefix):
+            raw = raw[len(prefix) :]
+        if raw:
+            return raw
+        role = str(turn.get("role", "")).upper()
+        digest = hashlib.sha256(
+            str(turn.get("content", "")).encode("utf-8")
+        ).hexdigest()[:16]
+        return f"{role}:{digest}"
+
+    def _dedupe_turns(
+        self, turns: Sequence[Mapping[str, Any]], universe_id: str
+    ) -> list[dict[str, Any]]:
+        """Keep the first occurrence of every turn identity."""
+        merged: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for turn in turns:
+            identity = self._turn_identity(turn, universe_id)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            merged.append(dict(turn))
+        return merged
 
     # ------------------------------------------------------------------
     # Deterministic extraction

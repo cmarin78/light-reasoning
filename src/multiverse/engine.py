@@ -17,6 +17,7 @@ returns exactly the warning structures the Zone 2 context compiler injects.
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Final, Mapping, Sequence
 
@@ -27,15 +28,20 @@ from storage.vector_index import VectorIndex
 
 from .conflict_arbitration import ConflictArbitrator, EvidenceTier
 from .cross_universe_bridge import CrossUniverseBridge
-from .dead_end_propagation import DeadEndPropagator
+from .dead_end_propagation import DEAD_END_STATE, DeadEndPropagator
 from .universe_branch import UniverseBranch
 from reasoning.engine import DeterministicRuleEngine
 from reasoning.rules import InferenceResult
+
+logger = logging.getLogger("synap.multiverse.engine")
 
 __all__ = ["MultiverseEngine", "TransferQuery"]
 
 #: Maximum number of candidates a transfer query resolves at once.
 MAX_TRANSFER_CANDIDATES: Final[int] = 250
+
+#: Maximum number of cross-universe contradictions reconciled per call.
+MAX_RECONCILE_PAIRS: Final[int] = 32
 
 
 class TransferQuery:
@@ -235,6 +241,162 @@ class MultiverseEngine:
     ) -> dict[str, Any]:
         """Arbitrate two conflicting assertions about a concept."""
         return self.arbitrator.arbitrate(concept_id, assertion_a, assertion_b)
+
+    def reconcile_tool_success(
+        self,
+        universe_id: str,
+        tool_name: str,
+        *,
+        summary: str = "",
+        rationale: str = "",
+        limit: int = MAX_RECONCILE_PAIRS,
+    ) -> list[dict[str, Any]]:
+        """Reconcile a verified tool success against cross-universe dead ends.
+
+        A successful execution of ``tool_name`` in ``universe_id`` is positive
+        evidence about every dead-end concept of the same tool family
+        (``tool_<tool_name>_*``) that another universe recorded. Each
+        contradiction is handed to the empirical evidence hierarchy of
+        :class:`~multiverse.conflict_arbitration.ConflictArbitrator`: the
+        winning state is written back to the concept, the losing decision is
+        flagged ``SUPERSEDED`` and a ``SUPERSEDES`` edge is drawn. The verified
+        success is also propagated through the canonical bridge
+        (``link_cross_universe_success``).
+
+        Bounded to ``limit`` concepts and fail-open: an unreadable graph or an
+        invalid assertion is logged and skipped, never raised.
+        """
+        if not universe_id or not tool_name or limit <= 0:
+            return []
+        prefix = f"tool_{tool_name}_"
+        try:
+            dead_ends = self.kuzu_engine.fetch_all_dead_ends()
+        except Exception as exc:  # noqa: BLE001 - reconciliation never fails the caller
+            logger.warning("could not read the dead ends: %s", exc)
+            return []
+        concept_ids: list[str] = []
+        for entry in dead_ends:
+            concept_id = str(entry.get("concept_id", ""))
+            if concept_id.startswith(prefix) and concept_id not in concept_ids:
+                concept_ids.append(concept_id)
+            if len(concept_ids) >= limit:
+                break
+        resolutions: list[dict[str, Any]] = []
+        for concept_id in concept_ids:
+            try:
+                resolution = self.record_success(
+                    universe_id, concept_id, summary=summary, rationale=rationale
+                )
+            except Exception as exc:  # noqa: BLE001 - one bad concept is skipped
+                logger.warning("could not reconcile %s: %s", concept_id, exc)
+                continue
+            if resolution is not None:
+                resolutions.append(resolution)
+        return resolutions
+
+    def record_success(
+        self,
+        universe_id: str,
+        concept_id: str,
+        *,
+        summary: str = "",
+        rationale: str = "",
+        impact_score: float = 1.0,
+    ) -> dict[str, Any] | None:
+        """Record a verified success and arbitrate it against a stale dead end.
+
+        The positive decision is persisted in the universe, linked to the
+        concept and propagated through the canonical bridge. When the concept
+        is a dead end of another universe, the contradictory assertions are
+        arbitrated and the resolution document is returned; otherwise the
+        method returns ``None`` after the transfer.
+        """
+        if not universe_id:
+            raise ValueError("universe_id must be a non-empty string")
+        if not concept_id:
+            raise ValueError("concept_id must be a non-empty string")
+        decision_id = f"{universe_id}:success:{concept_id}"
+        clean_summary = summary or f"Verified success on {concept_id}"
+        clean_rationale = rationale or (
+            f"A verified execution in universe {universe_id} contradicted the "
+            "recorded dead end."
+        )
+        self.kuzu_engine.upsert_decision(
+            decision_id,
+            universe_id,
+            clean_summary,
+            clean_rationale,
+            "ACTIVE",
+            0.95,
+        )
+        self.kuzu_engine.link_activates(
+            "Decision", decision_id, concept_id, weight=impact_score
+        )
+        resolution = self._arbitrate_dead_end(
+            concept_id,
+            decision_id,
+            universe_id,
+            clean_summary,
+            clean_rationale,
+        )
+        # The existing success-transfer API binds the universe and the decision
+        # to the canonical concept (and promotes it to VALIDATED when it can).
+        self.link_cross_universe_success(
+            universe_id, decision_id, concept_id, impact_score=impact_score
+        )
+        return resolution
+
+    def _arbitrate_dead_end(
+        self,
+        concept_id: str,
+        success_decision_id: str,
+        success_universe_id: str,
+        summary: str,
+        rationale: str,
+    ) -> dict[str, Any] | None:
+        """Arbitrate a verified success against the newest cross-universe rejection."""
+        concept = self.kuzu_engine.get_concept(concept_id)
+        if concept is None or concept["state"] != DEAD_END_STATE:
+            return None
+        rows = self.kuzu_engine.fetch_query(
+            """
+            MATCH (d:Decision)-[a:ACTIVATES]->(c:Concept {id: $concept_id})
+            WHERE d.state = $state AND d.universe_id <> $universe_id
+            RETURN d.id, d.universe_id, d.summary, d.rationale,
+                   coalesce(d.confidence, 0.0), coalesce(d.timestamp, 0)
+            ORDER BY d.timestamp DESC
+            LIMIT 1
+            """,
+            {
+                "concept_id": concept_id,
+                "state": "REJECTED",
+                "universe_id": success_universe_id,
+            },
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        winner: dict[str, Any] = {
+            "universe_id": success_universe_id,
+            "decision_id": success_decision_id,
+            "evidence_tier": EvidenceTier.TIER_1_EXECUTION,
+            "assertion": summary,
+            "rationale": rationale,
+            "confidence": 0.95,
+            "timestamp": int(time.time() * 1000),
+            "concept_state": "VALIDATED",
+        }
+        loser: dict[str, Any] = {
+            "universe_id": str(row[1]),
+            "decision_id": str(row[0]),
+            "evidence_tier": EvidenceTier.TIER_1_EXECUTION,
+            "assertion": str(row[2]),
+            "rationale": str(row[3]),
+            "confidence": float(row[4]),
+            "timestamp": int(row[5]),
+            "concept_state": DEAD_END_STATE,
+        }
+        return self.arbitrate(concept_id, winner, loser)
 
     # ------------------------------------------------------------------
     # Isolation

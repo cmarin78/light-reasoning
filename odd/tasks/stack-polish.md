@@ -66,9 +66,9 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
       reuse (`storage/procedural_memory.py`, `storage/graph/procedural.py`).
 - [x] **P3.3** Ground curiosity: no `VALIDATED` concept nor resolved cue when
       web search and worker synthesis fail (`reasoning/curiosity_engine.py`).
-- [ ] **P3.4** Delete invalidated vectors and prune ephemeral universes
+- [x] **P3.4** Delete invalidated vectors and prune ephemeral universes
       (`core/session.py`, `reasoning/inner_dialogue.py`).
-- [ ] **P3.5** Post-mortem from the full WAL trajectory and wire conflict
+- [x] **P3.5** Post-mortem from the full WAL trajectory and wire conflict
       arbitration + success transfer (`reasoning/post_mortem_consolidator.py`,
       `multiverse/`).
 
@@ -183,3 +183,17 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
   --strict` 0 findings, full suite 495 passed with only the documented
   reranker latency flake (machine load average ~14; the file passes in batch
   and the test passes when the machine is idle).
+- **L21** P3.4 evidence: `sync_vector_index` now prunes terminal, expired and
+  orphaned concepts from HNSW (re-persisting the key mapping) and replaces both
+  old sync sites; the dialectic deletes its own fork after consolidation while
+  keeping the parent and decision-referenced universes. Tests for pruning,
+  on-disk consistency and bounded universe growth.
+- **L22** P3.5 evidence: `collect_turns` merges the buffer with a bounded WAL
+  read (verbatim turns + epoch summaries, deduped by normalized identity), and
+  `/api/tools/execute` reconciles a verified success against cross-universe
+  dead ends through `ConflictArbitrator`/`CrossUniverseBridge` (bounded and
+  fail-open), writing the `SUPERSEDES` edge. Three RED-first tests.
+- **L23** Combined verification: `mypy` clean on 193 files, `ael check
+  --strict` 0 findings, full suite 501 passed with only the documented
+  reranker latency flake (load average 25-44 from concurrent work).
+- **L24** Phase 3 done.
