@@ -193,3 +193,13 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   Coverage 78.51%, `mypy` clean, `ael` 0 findings. The full ES-module split of
   app.js/voice.js is still pending: it changes script semantics and cannot be
   safely verified without the interactive UI.
+- **L21** T14 (module split, first increments): `static/modules/speech.js`
+  (speech text utilities) and `static/modules/markdown.js` (markdown rendering
+  with math masking) now carry explicit ES exports; `voice.js` and `app.js`
+  import them and both pages load them with `type="module"`. Verified without a
+  browser: `scripts/frontend_dom_smoke.mjs` installs a DOM stub and imports each
+  entry as a module, asserting no ReferenceError/TypeError (`OK app.js`,
+  `OK voice.js`), plus `node --check` on every file. 467 tests: 465 passed; the
+  two failures are the load-sensitive live latency checks (gateway health and
+  the reranker budget), which pass when the machine is idle. `mypy` clean,
+  `ael` 0 findings. Remaining: more modules out of the two entry scripts.

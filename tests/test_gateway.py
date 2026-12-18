@@ -423,7 +423,7 @@ def test_static_assets_are_served() -> None:
     assert "text/html" in headers.get("content-type", "")
     assert b"Synap" in body
 
-    for asset in ("app.js", "voice.js"):
+    for asset in ("app.js", "voice.js", "modules/markdown.js", "modules/speech.js"):
         status, _headers, payload = _request("GET", f"/static/{asset}")
         assert status == 200, f"GET /static/{asset} returned {status}"
         assert payload, f"/static/{asset} must not be empty"
