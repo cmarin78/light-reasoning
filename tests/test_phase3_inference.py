@@ -21,7 +21,9 @@ from cli.chat_session import ChatSession  # noqa: E402
 from inference.client import (  # noqa: E402
     InferenceClient,
     SimulatedTransport,
+    _inject_tool_catalog,
     _last_turn_is_tool_observation,
+    format_chatml_prompt,
 )
 from inference.context_assembler import (  # noqa: E402
     DEAD_END_MARKER,
@@ -128,6 +130,58 @@ def test_prefix_invariance() -> None:
         extract_zone(short, 2) == extract_zone(long, 2),
         "Zone 2 must stay byte-identical regardless of the prompt size",
     )
+
+
+def _common_prefix(first: str, second: str) -> str:
+    limit = min(len(first), len(second))
+    index = 0
+    while index < limit and first[index] == second[index]:
+        index += 1
+    return first[:index]
+
+
+def test_tool_catalog_does_not_shift_the_prefix() -> None:
+    """A change of tool set must not invalidate the Zone 1 KV prefix."""
+    assembler = ContextAssembler()
+    prompt = assembler.assemble_context(MANIFEST, _subgraph(), _turns(), "query one")
+    chatml = format_chatml_prompt(prompt)
+
+    def catalog(name: str, description: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+
+    search_only = _inject_tool_catalog(chatml, catalog("web_search", "Search the web."))
+    writer = _inject_tool_catalog(chatml, catalog("workspace_write", "Write a file."))
+
+    check("web_search" in search_only, "the first tool set must be advertised")
+    check("workspace_write" in writer, "the second tool set must be advertised")
+
+    # Zone 1 is unchanged...
+    check(
+        extract_zone(search_only, 1) == extract_zone(prompt, 1),
+        "the tool catalogue must not change Zone 1 bytes",
+    )
+    check(
+        prefix_digest(search_only) == prefix_digest(writer) == prefix_digest(prompt),
+        "the prefix digest must not depend on the tool set",
+    )
+    # ...and, because the KV cache is sequential, it must also live inside the
+    # longest common prefix of the two prompts: a catalogue at the head would
+    # invalidate everything after it even though Zone 1 itself is unchanged.
+    common = _common_prefix(search_only, writer)
+    for zone in (1, 2, 3):
+        check(
+            extract_zone(prompt, zone) in common,
+            f"Zone {zone} must survive inside the shared KV prefix",
+        )
 
 
 # ----------------------------------------------------------------------
@@ -620,6 +674,7 @@ def main() -> int:
     _run_checks(
         [
             test_prefix_invariance,
+            test_tool_catalog_does_not_shift_the_prefix,
             test_subgraph_ordering_and_markers,
             test_budget_compliance,
             test_server_command,

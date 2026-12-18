@@ -301,7 +301,14 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
     )
     system_marker = "<|im_start|>system\n"
     if system_marker in prompt:
-        injected = prompt.replace(system_marker, system_marker + block, 1)
+        # The catalogue closes the system section instead of opening it: Zone 1
+        # stays the byte-identical head of the prompt, so a change of tool set
+        # only invalidates the tail of the KV prefix instead of all of it.
+        start = prompt.index(system_marker) + len(system_marker)
+        end = prompt.find("<|im_end|>", start)
+        if end < 0:
+            end = len(prompt)
+        injected = prompt[:end] + block + prompt[end:]
     else:
         injected = block + prompt
 

@@ -143,3 +143,14 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   disabling the gate (the calculus query then warns). 450 passed, 78.33%
   coverage, `mypy` clean, `ael` 0 findings; the live cognitive battery passes
   against a restarted gateway.
+- **L16** T10: prefix-cache audit. The tool catalogue was injected immediately
+  after `<|im_start|>system`, ahead of Zone 1: a change of tool set invalidated
+  the whole KV prefix even though Zone 1 itself was byte-identical. It now
+  closes the system section, so the longest common prefix keeps Zones 1-3.
+  `test_tool_catalog_does_not_shift_the_prefix` hashes Zone 1 and asserts that
+  the common prefix of two different tool sets contains Zones 1, 2 and 3; RED
+  was verified by restoring the old injection ("Zone 1 must survive inside the
+  shared KV prefix"). 451 tests: 449 passed; the two live latency checks are
+  load-sensitive (the health one is auto-skipped when the gateway misses the
+  probe timeout) and the reranker check passes alone in 0.11 s. `mypy` clean,
+  `ael` 0 findings.
