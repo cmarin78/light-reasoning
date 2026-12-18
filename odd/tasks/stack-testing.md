@@ -243,3 +243,8 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   with `node --check` and the DOM-stub harness on both entries. 467 tests:
   466 passed (the reranker latency check is load-sensitive). `mypy` clean,
   `ael` 0 findings.
+- **L28** T14 (next increment): `modules/emerging.js` owns
+  `extractEmergingData` (the links and code blocks of a reply); voice.js
+  imports it. Verified with `node --check`, inline Node assertions (markdown
+  link, bare-URL dedupe, code-block language/content, full text) and the
+  DOM-stub harness on both entries. 467 passed, `mypy` clean, `ael` 0 findings.
