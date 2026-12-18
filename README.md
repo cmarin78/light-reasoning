@@ -12,7 +12,7 @@
   [![Hardware: Asymmetric Hybrid](https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-orange.svg)](PROJECT_CHARTER.md)
 </div>
 
-**Synap** is a locally hosted, high-throughput cognitive engine and infinite-context orchestrator. Rather than relying on brute-force context expansion (lossy, high-latency token stuffing), Synap implements a biological, dual-memory model: a high-speed prefrontal working buffer (60k tokens) decoupled from a persistent, structured, cross-universe knowledge graph executed entirely in embedded, in-process databases.
+**Synap** is a locally hosted, high-throughput cognitive engine and infinite-context orchestrator. Rather than relying on brute-force context expansion (lossy, high-latency token stuffing), Synap implements a biological, dual-memory model: a high-speed prefrontal working buffer (32k tokens) decoupled from a persistent, structured, cross-universe knowledge graph executed entirely in embedded, in-process databases.
 
 ---
 
@@ -288,7 +288,7 @@ Explore the complete foundational architecture and development guides:
 
 - [Project Charter](PROJECT_CHARTER.md) - Vision, mathematical constraints, and non-negotiables.
 - [01. Memory & Graph Topology](docs/architecture/01_memory_and_graph_topology.md) - KùzuDB Cypher schema, node lifecycles, and Hebbian spreading activation algorithms.
-- [02. Context Engine & UX Pipeline](docs/architecture/02_context_engine_and_ux_pipeline.md) - 60k token window budgeting, prefix cache alignment, and speculative decoding.
+- [02. Context Engine & UX Pipeline](docs/architecture/02_context_engine_and_ux_pipeline.md) - 32k token window budgeting, prefix cache alignment, and speculative decoding.
 - [03. Cross-Session Multiverse](docs/architecture/03_cross_session_multiverse.md) - Multi-universe branch isolation, canonical cross-linking, and dead-end propagation.
 - [04. Agent Protocol: Synap + MiniMax](docs/architecture/04_agent_protocol_synap_minimax.md) - Formal JSON schemas, contract lifecycles, and validation rollbacks.
 - [05. Phase 1 Storage Substrate](docs/architecture/05_phase1_storage_implementation.md) - KùzuDB embedded graph, USearch HNSW, DuckDB WAL implementation.
