@@ -528,6 +528,14 @@ class ChatSession:
         self._last_consolidated_evictions = 0
         self._consolidation_lock = threading.Lock()
         self._consolidation_run_lock = threading.Lock()
+        # The gateway runs the fast path on a worker thread while tools and
+        # other requests keep using this shared session. ``_prepare_lock``
+        # serialises the fast path itself (it shares the reranker and the
+        # lazy embedder); ``_state_lock`` only covers the short mutations of
+        # the per-universe registry and the turn counters, so the event loop
+        # never waits for a whole retrieval.
+        self._prepare_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         self._closed = False
 
     # ------------------------------------------------------------------
@@ -535,28 +543,32 @@ class ChatSession:
     # ------------------------------------------------------------------
     def monitor_for(self, universe_id: str) -> EvictionMonitor:
         """Return (and create on demand) the rolling buffer of a universe."""
-        monitor = self._monitors.get(universe_id)
-        if monitor is None:
-            monitor = EvictionMonitor(token_limit=DEFAULT_ZONE3_TOKEN_LIMIT)
-            self._monitors[universe_id] = monitor
-            self._turn_counts.setdefault(universe_id, 0)
-        return monitor
+        with self._state_lock:
+            monitor = self._monitors.get(universe_id)
+            if monitor is None:
+                monitor = EvictionMonitor(token_limit=DEFAULT_ZONE3_TOKEN_LIMIT)
+                self._monitors[universe_id] = monitor
+                self._turn_counts.setdefault(universe_id, 0)
+            return monitor
 
     def use_universe(self, universe_id: str) -> str:
         """Make a universe active, creating it when it is unknown."""
         if not universe_id:
             raise ValueError("universe_id must be a non-empty string")
-        if universe_id not in self._monitors:
-            self.monitor_for(universe_id)
-            self.multiverse.start_session(universe_id, f"Session {universe_id}")
-        self.universe_id = universe_id
-        self.eviction = self._monitors[universe_id]
-        self.turn_count = self._turn_counts.get(universe_id, 0)
+        with self._state_lock:
+            if universe_id not in self._monitors:
+                self.monitor_for(universe_id)
+                self.multiverse.start_session(universe_id, f"Session {universe_id}")
+            self.universe_id = universe_id
+            self.eviction = self._monitors[universe_id]
+            self.turn_count = self._turn_counts.get(universe_id, 0)
         return universe_id
 
     def known_universes(self) -> list[str]:
         """Return the universes this session can serve."""
-        return sorted(set(self._monitors) | set(self.multiverse.list_universes()))
+        with self._state_lock:
+            local = set(self._monitors)
+        return sorted(local | set(self.multiverse.list_universes()))
 
     def reset_universe(self, universe_id: str) -> str:
         """Clear the rolling buffer and the turn counter of a universe.
@@ -566,29 +578,31 @@ class ChatSession:
         """
         if not universe_id:
             raise ValueError("universe_id must be a non-empty string")
-        monitor = self.monitor_for(universe_id)
-        monitor.clear()
-        self._turn_counts[universe_id] = 0
-        # A new conversation restarts the question ordinals at one.
-        self._question_counts[universe_id] = 0
-        if universe_id == self.universe_id:
-            self.turn_count = 0
-            self.eviction = monitor
+        with self._state_lock:
+            monitor = self.monitor_for(universe_id)
+            monitor.clear()
+            self._turn_counts[universe_id] = 0
+            # A new conversation restarts the question ordinals at one.
+            self._question_counts[universe_id] = 0
+            if universe_id == self.universe_id:
+                self.turn_count = 0
+                self.eviction = monitor
         return universe_id
 
     def rollback_last_exchange(self, universe_id: str | None = None) -> list[dict[str, Any]]:
         """Pop the last exchange from the rolling buffer of a universe."""
-        target = universe_id or self.universe_id
-        monitor = self.monitor_for(target)
-        removed = monitor.pop_last_exchange()
-        user_removed = sum(1 for t in removed if str(t.get("role", "")).upper() == "USER")
-        if target in self._question_counts:
-            self._question_counts[target] = max(0, self._question_counts[target] - user_removed)
-        if target in self._turn_counts:
-            self._turn_counts[target] = max(0, self._turn_counts[target] - len(removed))
-            if target == self.universe_id:
-                self.turn_count = self._turn_counts[target]
-        return removed
+        with self._state_lock:
+            target = universe_id or self.universe_id
+            monitor = self.monitor_for(target)
+            removed = monitor.pop_last_exchange()
+            user_removed = sum(1 for t in removed if str(t.get("role", "")).upper() == "USER")
+            if target in self._question_counts:
+                self._question_counts[target] = max(0, self._question_counts[target] - user_removed)
+            if target in self._turn_counts:
+                self._turn_counts[target] = max(0, self._turn_counts[target] - len(removed))
+                if target == self.universe_id:
+                    self.turn_count = self._turn_counts[target]
+            return removed
 
     def record_dead_end(
         self,
@@ -825,6 +839,14 @@ class ChatSession:
         universe_id: str | None = None,
     ) -> PreparedTurn:
         """Run the synchronous fast path of a turn (< 50 ms budget)."""
+        with self._prepare_lock:
+            return self._prepare_turn_locked(user_text, universe_id)
+
+    def _prepare_turn_locked(
+        self,
+        user_text: str,
+        universe_id: str | None = None,
+    ) -> PreparedTurn:
         if self._closed:
             raise RuntimeError("the session is closed")
         self.ensure_live_inference()
@@ -1013,22 +1035,23 @@ class ChatSession:
 
     def _record_turn(self, role: str, content: str, universe_id: str) -> None:
         """Record a turn in the rolling buffer and dispatch evicted turns."""
-        monitor = self.monitor_for(universe_id)
-        count = self._turn_counts.get(universe_id, 0)
-        turn_id = f"{universe_id}:turn-{count:04d}"
-        self._turn_counts[universe_id] = count + 1
-        if universe_id == self.universe_id:
-            self.turn_count = count + 1
-        # Only the questions of the user carry an ordinal: the tool
-        # observations and the intermediate assistant turns of the ReAct
-        # loop are not questions and must not shift the numbering.
-        question_index: int | None = None
-        if role.upper() == "USER":
-            question_index = self._question_counts.get(universe_id, 0) + 1
-            self._question_counts[universe_id] = question_index
-        evicted = monitor.add_turn(
-            turn_id, role, content, int(time.time() * 1000), question_index
-        )
+        with self._state_lock:
+            monitor = self.monitor_for(universe_id)
+            count = self._turn_counts.get(universe_id, 0)
+            turn_id = f"{universe_id}:turn-{count:04d}"
+            self._turn_counts[universe_id] = count + 1
+            if universe_id == self.universe_id:
+                self.turn_count = count + 1
+            # Only the questions of the user carry an ordinal: the tool
+            # observations and the intermediate assistant turns of the ReAct
+            # loop are not questions and must not shift the numbering.
+            question_index: int | None = None
+            if role.upper() == "USER":
+                question_index = self._question_counts.get(universe_id, 0) + 1
+                self._question_counts[universe_id] = question_index
+            evicted = monitor.add_turn(
+                turn_id, role, content, int(time.time() * 1000), question_index
+            )
         if evicted:
             # Non-blocking hand-off: the pipeline digests the turns in the
             # background while the user keeps typing.

@@ -490,7 +490,9 @@ async def _react_stream(
         session.record_turn("USER", grounding_directive, universe_id)
         # The prompt is rebuilt so the first generation already carries the
         # directive (the question itself is not recorded twice).
-        prepared = session.prepare_turn(user_text, universe_id)
+        prepared = await asyncio.to_thread(
+            session.prepare_turn, user_text, universe_id
+        )
     # Deep exploration: the branches are explored on the CPU pool, so the
     # planner is built lazily (only when the turn really needs it).
     planner = _build_mcts_planner(session) if deep_exploration else None
@@ -521,7 +523,9 @@ async def _react_stream(
                 model_name,
                 _mcts_banner(outcome),
             )
-            prepared = session.prepare_turn(user_text, universe_id)
+            prepared = await asyncio.to_thread(
+                session.prepare_turn, user_text, universe_id
+            )
     for iteration in range(max_iterations + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -593,7 +597,9 @@ async def _react_stream(
                             model_name,
                             "\n\n*[Ajustando la respuesta a las restricciones de salida...]*\n\n",
                         )
-                        prepared = session.prepare_turn(user_text, universe_id)
+                        prepared = await asyncio.to_thread(
+                            session.prepare_turn, user_text, universe_id
+                        )
                         continue
                     else:
                         # The budget is exhausted: deliver the redacted answer
@@ -646,7 +652,9 @@ async def _react_stream(
                         "\n\n*[Avanzando automáticamente a la siguiente etapa...]*\n\n",
                     )
                 session.record_turn("USER", directive, universe_id)
-                prepared = session.prepare_turn(user_text, universe_id)
+                prepared = await asyncio.to_thread(
+                    session.prepare_turn, user_text, universe_id
+                )
                 continue
 
             # Grounding guard: a cited URL needs a search or verification
@@ -666,7 +674,9 @@ async def _react_stream(
                     "\n\n*[Verificando fuentes antes de citar enlaces...]*\n\n",
                 )
                 session.record_turn("USER", UNGROUNDED_URL_DIRECTIVE, universe_id)
-                prepared = session.prepare_turn(user_text, universe_id)
+                prepared = await asyncio.to_thread(
+                    session.prepare_turn, user_text, universe_id
+                )
                 continue
 
             if is_deflection:
@@ -702,7 +712,9 @@ async def _react_stream(
                     "\n\n*[El critico ha objetado la accion; revisando antes de "
                     "continuar...]*\n\n",
                 )
-                prepared = session.prepare_turn(user_text, universe_id)
+                prepared = await asyncio.to_thread(
+                    session.prepare_turn, user_text, universe_id
+                )
                 continue
 
         if external_orchestration:
@@ -853,12 +865,16 @@ async def _react_stream(
                     model_name,
                     _mcts_banner(outcome),
                 )
-                prepared = session.prepare_turn(user_text, universe_id)
+                prepared = await asyncio.to_thread(
+                    session.prepare_turn, user_text, universe_id
+                )
                 consecutive_tool_failures = 0
                 continue
 
         # Rebuild the prompt so the resumed generation sees the observation.
-        prepared = session.prepare_turn(user_text, universe_id)
+        prepared = await asyncio.to_thread(
+            session.prepare_turn, user_text, universe_id
+        )
 
 
 from gateway.frames import (

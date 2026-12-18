@@ -15,8 +15,10 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -1009,6 +1011,167 @@ def test_sensory_presence_briefing_endpoint() -> None:
     # The lifespan never ran in this harness: no dream cycles are reported.
     assert data["cycles_completed"] == 0
     assert data["directives_count"] >= 0
+
+
+class _BlockingPrepareSession(_ExternalToolSession):
+    """A session whose second ``prepare_turn`` blocks until released.
+
+    The first call is the one made by the route before streaming; the second
+    one happens inside the ReAct loop after a tool observation.
+    """
+
+    def __init__(self, calls: list[dict[str, Any]]) -> None:
+        super().__init__(calls)
+        self.prepare_calls = 0
+        self.prepare_threads: list[int] = []
+        self.prepare_blocked = threading.Event()
+        self.release_prepare = threading.Event()
+
+    def prepare_turn(self, user_text: str, universe_id: str | None = None) -> Any:
+        """Block the first in-loop preparation so the loop can be observed."""
+        from types import SimpleNamespace
+
+        self.prepare_calls += 1
+        self.prepare_threads.append(threading.get_ident())
+        if self.prepare_calls == 2:
+            self.prepare_blocked.set()
+            self.release_prepare.wait(timeout=5.0)
+        return SimpleNamespace(
+            prompt="PROMPT",
+            user_text=user_text,
+            universe_id=universe_id or "univ-default",
+            warnings=[],
+            zone_counts={"total_tokens": 100},
+            fast_path_ms=1.0,
+            procedural_heuristics=[],
+        )
+
+
+def test_prepare_turn_in_the_react_loop_does_not_block_the_event_loop() -> None:
+    """The ReAct loop must prepare the next prompt on a worker thread."""
+    from mcp.registry import default_registry
+
+    def fake_search(**kwargs: Any) -> dict[str, Any]:
+        return {"status": "success", "output": "ok"}
+
+    original = default_registry.get_tool("web_search")
+    default_registry.register("web_search", fake_search, {"type": "function"})
+    session = _BlockingPrepareSession(
+        calls=[{"id": "call_1", "name": "web_search", "arguments": {"query": "kuzu"}}]
+    )
+    previous = _APP.state.session_manager._session
+    _APP.state.session_manager._session = session
+
+    async def _run() -> tuple[float, list[int]]:
+        payload = json.dumps(
+            {
+                "messages": [{"role": "user", "content": "search"}],
+                "stream": True,
+                "max_tokens": 64,
+                "max_tool_iterations": 1,
+            }
+        ).encode("utf-8")
+        headers = {"content-type": "application/json"}
+        task = asyncio.create_task(
+            _call("POST", "/v1/chat/completions", headers=headers, body=payload)
+        )
+        await asyncio.to_thread(session.prepare_blocked.wait, 5.0)
+        started = time.perf_counter()
+        status, _headers, _body = await _call("GET", "/health")
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        assert status == 200, "the health endpoint must answer"
+        session.release_prepare.set()
+        await task
+        return latency_ms, list(session.prepare_threads)
+
+    try:
+        latency_ms, prepare_threads = asyncio.run(_run())
+    finally:
+        session.release_prepare.set()
+        _APP.state.session_manager._session = previous
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
+
+    assert len(prepare_threads) >= 2, "the loop must prepare again after the tool"
+    assert prepare_threads[1] != threading.get_ident(), (
+        "the in-loop prepare_turn must not run on the event loop thread"
+    )
+    assert latency_ms < 50.0, (
+        f"/health waited {latency_ms:.1f} ms for a blocked prepare_turn"
+    )
+
+
+def test_prepare_turn_serializes_and_coexists_with_tool_execution(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """The fast path is serialized and never deadlocks with a tool worker."""
+    from core.session import ChatSession
+    from mcp.registry import default_registry
+
+    session = ChatSession(
+        universe_id="univ-concurrency",
+        db_path=str(tmp_path / "graph"),
+        wal_path=str(tmp_path / "wal.duckdb"),
+        offline_simulation=True,
+    )
+    original_retrieve = session.retrieval.retrieve
+    guard = threading.Lock()
+    inside = 0
+    max_inside = 0
+
+    def tracking_retrieve(
+        query: str, *, top_k: int, subqueries: Sequence[str] = ()
+    ) -> list[tuple[str, float]]:
+        nonlocal inside, max_inside
+        with guard:
+            inside += 1
+            max_inside = max(max_inside, inside)
+        try:
+            time.sleep(0.05)
+            return original_retrieve(query, top_k=top_k, subqueries=subqueries)
+        finally:
+            with guard:
+                inside -= 1
+
+    monkeypatch.setattr(session.retrieval, "retrieve", tracking_retrieve)
+    start = threading.Barrier(3)
+
+    def prepare_repeatedly() -> None:
+        start.wait(timeout=10.0)
+        for _ in range(3):
+            session.prepare_turn("hello graph", "univ-concurrency")
+
+    def run_tool_repeatedly() -> None:
+        start.wait(timeout=10.0)
+        for index in range(3):
+            default_registry.execute(
+                "record_dead_end",
+                {
+                    "concept_name": f"concurrent dead end {index}",
+                    "rationale": "written while the fast path runs",
+                },
+                "univ-concurrency",
+                session,
+            )
+
+    threads = [
+        threading.Thread(target=prepare_repeatedly),
+        threading.Thread(target=prepare_repeatedly),
+        threading.Thread(target=run_tool_repeatedly),
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60.0)
+        assert not any(thread.is_alive() for thread in threads), (
+            "prepare_turn deadlocked with the tool-execution path"
+        )
+        assert max_inside == 1, (
+            f"prepare_turn overlapped {max_inside} times on one session"
+        )
+    finally:
+        session.close()
 
 
 def main() -> int:
