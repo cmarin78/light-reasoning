@@ -415,3 +415,13 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   Note: the first factory missed `state`/`el` used inside the moved bodies;
   the smoke harness cannot see free variables in uncalled functions, so it was
   caught by reviewing the module before writing the assertion.
+- **L48** T14 (next increment): `modules/presence-briefing.js` owns the
+  proactive briefing (`createPresenceBriefing({button, caption, setState,
+  getUser, audio, isContinuous, startListening})`, wiring its own button);
+  voice.js passes its audio accessors and keeps nothing of the briefing body.
+  The gateway asset test covers it. Verified with `node --check`, inline Node
+  assertions under Audio/fetch/URL stubs (button wired, thinking -> speaking,
+  audio played and attached, release on end -> idle, failure path shows the
+  message and returns to idle) and the DOM-stub harness on both entries.
+  467 tests: 466 passed; the reranker latency check is load-sensitive.
+  `mypy` clean, `ael` 0 findings.

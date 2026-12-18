@@ -3,6 +3,7 @@ import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emer
 import { escapeHtml } from "./modules/markdown.js";
 import { loadSelectedVoice, loadVoices, saveSelectedVoice, speechLanguage } from "./modules/voice-settings.js";
 import { createAudioSession } from "./modules/audio-session.js";
+import { createPresenceBriefing } from "./modules/presence-briefing.js";
 import { createVisionScanner } from "./modules/vision-scanner.js";
 import { createOrbRenderer } from "./modules/orb-renderer.js";
 
@@ -372,51 +373,17 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
     button: camToggleBtn,
   });
 
-  async function triggerProactiveBriefing() {
-    setState("thinking");
-    captionSynap.textContent = "Preparando briefing proactivo...";
-    try {
-      const targetUser = vision.getActiveUser() || "Cesar";
-      const resp = await fetch(`/api/presence/briefing?audio=true&user=${encodeURIComponent(targetUser)}`);
-      if (!resp.ok) throw new Error("Briefing request failed");
-
-      const b64Text = resp.headers.get("X-Synap-Briefing-Text");
-      if (b64Text) {
-        try {
-          captionSynap.textContent = decodeURIComponent(escape(atob(b64Text)));
-        } catch (_) {
-          captionSynap.textContent = atob(b64Text);
-        }
-      }
-
-      const wavBlob = await resp.blob();
-      const audioUrl = URL.createObjectURL(wavBlob);
-
-      if (currentAudio) {
-        currentAudio.pause();
-        currentAudio = null;
-      }
-
-      currentAudio = new Audio(audioUrl);
-      audioSession.attachPlayback(currentAudio);
-      setState("speaking");
-      currentAudio.onended = () => {
-        currentAudio = null;
-        setState("idle");
-        if (continuousMode) {
-          setTimeout(startListening, 450);
-        }
-      };
-      await currentAudio.play();
-    } catch (err) {
-      console.error("Briefing error:", err);
-      captionSynap.textContent = "No se pudo generar el briefing.";
-      setState("idle");
-    }
-  }
-
-  if (briefingBtn) {
-    briefingBtn.addEventListener("click", triggerProactiveBriefing);
-  }
-
+  createPresenceBriefing({
+    button: briefingBtn,
+    caption: captionSynap,
+    setState,
+    getUser: vision.getActiveUser,
+    audio: {
+      get: () => currentAudio,
+      set: (element) => { currentAudio = element; },
+      attach: audioSession.attachPlayback,
+    },
+    isContinuous: () => continuousMode,
+    startListening,
+  });
 })();
