@@ -9,6 +9,7 @@ import { createComposer } from "./modules/composer.js";
 import { createConversationRenderer } from "./modules/conversation.js";
 import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
 import { createStatusRefresher } from "./modules/status.js";
+import { createShellController } from "./modules/shell.js";
 import { renderToolCall, updateToolCall } from "./modules/tool-render.js";
 import { createFrameHandler } from "./modules/sse-frames.js";
 import { createMessageActions } from "./modules/message-actions.js";
@@ -229,12 +230,12 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     state.activeThreadId = thread.id;
     state.messages = thread.messages;
     if (thread.universe_id && thread.universe_id !== state.universe) {
-      setUniverse(thread.universe_id, { silent: true });
+      shell.setUniverse(thread.universe_id, { silent: true });
     }
     el.lengthPreset.value = thread.max_tokens !== undefined ? String(thread.max_tokens) : "-1";
     threadList.renderThreads();
     conversationRenderer.renderConversation();
-    if (window.innerWidth <= 860) toggleSidebar(false);
+    if (window.innerWidth <= 860) shell.toggleSidebar(false);
   }
 
   function searchThreads(query) {
@@ -349,42 +350,22 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   }
 
   /* ---------------------------------------------------------------- sidebar */
-  function setUniverse(universe, options) {
-    const opts = options || {};
-    state.universe = universe;
-    el.activeUniverse.innerHTML = '<i class="dot"></i>' + escapeHtml(universe);
-    Array.prototype.forEach.call(el.universeList.children, function (node) {
-      node.classList.toggle("active", node.dataset.universe === universe);
-    });
-    // The active conversation continues under the new universe.
-    const thread = activeThread();
-    if (thread && !opts.silentTag) {
-      thread.universe_id = universe;
-      thread.updated_at = Date.now();
-      saveThreads();
-      syncThreadToServer(thread);
-      if (state.ttsEnabled && assistant.content) {
-        speakText(assistant.content);
-      }
-      threadList.renderThreads();
-    }
-  }
+  const shell = createShellController({
+    el,
+    state,
+    activeThread,
+    saveThreads,
+    syncThreadToServer,
+    speakText,
+    renderThreads: threadList.renderThreads,
+  });
 
   const universeList = createUniverseList({
     el,
     state,
-    setUniverse,
-    toggleSidebar,
+    setUniverse: shell.setUniverse,
+    toggleSidebar: shell.toggleSidebar,
   });
-
-  function toggleSidebar(open) {
-    const isOpen = open === undefined ? !el.sidebar.classList.contains("open") : open;
-    el.sidebar.classList.toggle("open", isOpen);
-    el.scrim.classList.toggle("open", isOpen);
-  }
-
-  el.menuBtn.addEventListener("click", function () { toggleSidebar(); });
-  el.scrim.addEventListener("click", function () { toggleSidebar(false); });
 
   el.universesToggle.addEventListener("click", function () {
     const collapsed = el.universesBody.classList.toggle("collapsed");
@@ -425,7 +406,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   window.addEventListener("keydown", function (event) {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
-      if (window.innerWidth <= 860) toggleSidebar(true);
+      if (window.innerWidth <= 860) shell.toggleSidebar(true);
       if (el.threadSearchInput) {
         el.threadSearchInput.focus();
         el.threadSearchInput.select();
@@ -467,9 +448,9 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       if (!response.ok) throw new Error("creation failed");
       const payload = await response.json();
       universeList.renderUniverses(payload.universes || []);
-      setUniverse(universe);
+      shell.setUniverse(universe);
     } catch (error) {
-      setUniverse(universe);
+      shell.setUniverse(universe);
       statusRefresher.refreshUniverses();
     }
   });

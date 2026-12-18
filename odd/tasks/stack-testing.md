@@ -453,3 +453,14 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   (empty state shown, view cleared, one node per message, empty state hidden,
   one scroll) and the harness on both entries. 467 tests: 466 passed (the
   reranker latency check is load-sensitive). `mypy` clean, `ael` 0 findings.
+- **L52** T14 (next increment): `modules/shell.js` owns `setUniverse` and
+  `toggleSidebar` (plus the menu/scrim wiring) behind
+  `createShellController({el, state, activeThread, saveThreads,
+  syncThreadToServer, speakText, renderThreads})`; the universe list receives
+  its methods. While moving it, a latent ReferenceError was fixed: the TTS
+  branch read an undefined `assistant` and now speaks the last assistant
+  message of the thread. Verified with `node --check`, inline Node assertions
+  (re-tag and persist, silent mode, TTS only when enabled, sidebar open/close
+  via the API and via the menu/scrim) and the DOM-stub harness on both
+  entries. 467 tests: 466 passed; the reranker latency check is
+  load-sensitive. `mypy` clean, `ael` 0 findings.
