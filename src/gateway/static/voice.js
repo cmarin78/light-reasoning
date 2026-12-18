@@ -4,6 +4,11 @@ import { escapeHtml } from "./modules/markdown.js";
 import { loadSelectedVoice, loadVoices, saveSelectedVoice, speechLanguage } from "./modules/voice-settings.js";
 import { createAudioSession } from "./modules/audio-session.js";
 import { createPresenceBriefing } from "./modules/presence-briefing.js";
+import {
+  askForUserName,
+  clearStoredUserName,
+  loadStoredUserName,
+} from "./modules/shell.js";
 import { createVoiceState } from "./modules/voice-state.js";
 import { createVisionScanner } from "./modules/vision-scanner.js";
 import { createOrbRenderer } from "./modules/orb-renderer.js";
@@ -49,7 +54,27 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
   const emergingCloseBtn = document.getElementById("emerging-close-btn");
   const copyFullBtn = document.getElementById("copy-full-btn");
   let lastSynapFullText = "";
+  // The optional identity is asked at most once per page load: a skipped
+  // answer is respected instead of nagging on every turn.
+  let identityAsked = false;
 
+  function currentUserName() {
+    const recognized = (vision.getActiveUser() || "").trim();
+    if (recognized) return recognized;
+    const stored = loadStoredUserName();
+    if (stored || identityAsked) return stored;
+    identityAsked = true;
+    return askForUserName();
+  }
+
+  // The stored name is local and opt-in: clicking the caption forgets it.
+  captionUser.title = "Clic para olvidar tu nombre guardado";
+  captionUser.addEventListener("click", () => {
+    if (clearStoredUserName()) {
+      identityAsked = true;
+      captionUser.textContent = "(usuario anónimo)";
+    }
+  });
 
   // Load Voices from Gateway
   loadVoices(voiceSelect);
@@ -172,15 +197,18 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
         "Content-Type": "application/json",
         "X-Synap-Universe": "univ-default"
       };
-      const activeUserName = vision.getActiveUser();
+      const activeUserName = currentUserName();
       if (activeUserName) {
         chatHeaders["X-Synap-User-Name"] = activeUserName;
       }
 
+      // The identity is optional: with no name the assistant simply speaks as
+      // Synap, never as a person baked into the prompt.
+      const identityClause = activeUserName ? ` conversando con ${activeUserName}` : "";
       const messages = [
         {
           role: "system",
-          content: "Sos Synap en modo voz interactivo conversando con Cesar. Habla en español rioplatense cálido, fluido, conciso y 100% humano. NUNCA dictes URLs, ni 'hache te te pe', ni 'www', ni barras, ni viñetas, ni listas numeradas. Si mencionas una web o servicio, nombrala naturalmente (ej: 'en la web del Servicio Meteorológico' o 'en GitHub'). Responde en prosa hablada continua de 2 a 3 oraciones sin rodeos."
+          content: `Sos Synap en modo voz interactivo${identityClause}. Habla en español rioplatense cálido, fluido, conciso y 100% humano. NUNCA dictes URLs, ni 'hache te te pe', ni 'www', ni barras, ni viñetas, ni listas numeradas. Si mencionas una web o servicio, nombrala naturalmente (ej: 'en la web del Servicio Meteorológico' o 'en GitHub'). Responde en prosa hablada continua de 2 a 3 oraciones sin rodeos.`
         },
         { role: "user", content: userPrompt }
       ];
@@ -543,7 +571,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
     button: briefingBtn,
     caption: captionSynap,
     setState: voiceState.setState,
-    getUser: vision.getActiveUser,
+    getUser: currentUserName,
     audio: {
       get: () => currentAudio,
       set: (element) => { currentAudio = element; },

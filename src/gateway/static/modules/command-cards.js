@@ -9,11 +9,20 @@ export function createCommandCards({ marked, saveThreads, slashCommands }) {
       const data = await resp.json();
       const gpu = data.gpu_master || {};
       const cpu = data.cpu_pool || {};
+      // The gateway reports configured labels or measured values; a missing
+      // field is unknown, never a specific machine.
+      const gpuDevice = gpu.device || "dispositivo desconocido";
+      const cpuDevice = cpu.device || "dispositivo desconocido";
+      const gpuModel = gpu.model || "modelo desconocido";
+      const cpuModel = cpu.model || "modelo desconocido";
+      const gpuEndpoint = gpu.endpoint || "sin endpoint";
+      const cpuEndpoint = cpu.endpoint || "sin endpoint";
+      const cpuSlotCount = cpu.slots ? cpu.slots.length : "desconocido";
       let md = "### 🖥️ Synap Cognitive Cluster Status\n\n";
       md += "| Componente | Dispositivo | Estado | Detalles |\n";
       md += "| :--- | :--- | :--- | :--- |\n";
-      md += "| **GPU Master** | " + (gpu.device || "RTX 4060 Ti") + " | " + (gpu.online ? "🟢 ONLINE" : "🔴 OFFLINE") + " | " + gpu.model + " (" + gpu.endpoint + ") |\n";
-      md += "| **CPU Worker Pool** | " + (cpu.device || "Ryzen 9 9950X") + " | " + (cpu.online ? "🟢 ONLINE" : "🔴 OFFLINE") + " | " + cpu.model + " (" + (cpu.slots ? cpu.slots.length : 4) + " slots, " + cpu.endpoint + ") |\n\n";
+      md += "| **GPU Master** | " + gpuDevice + " | " + (gpu.online ? "🟢 ONLINE" : "🔴 OFFLINE") + " | " + gpuModel + " (" + gpuEndpoint + ") |\n";
+      md += "| **CPU Worker Pool** | " + cpuDevice + " | " + (cpu.online ? "🟢 ONLINE" : "🔴 OFFLINE") + " | " + cpuModel + " (" + cpuSlotCount + " slots, " + cpuEndpoint + ") |\n\n";
       if (cpu.slots && cpu.slots.length) {
         md += "#### Slots de CPU en Ejecución\n";
         cpu.slots.forEach(function(s) {

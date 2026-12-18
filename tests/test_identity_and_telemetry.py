@@ -10,15 +10,21 @@ Every test here pins a deployment-independent behavior:
 
 from __future__ import annotations
 
+import io
 import json
+import subprocess
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from rich.console import Console
 
 from cli import display as cli_display
+from cli import prompt as cli_prompt
+from cli.commands import status as status_commands
 from gateway import server as gateway_server
 from gateway.routes import chat as chat_routes
 from gateway.server import create_app
@@ -284,3 +290,177 @@ def test_cluster_status_marks_offline_models_as_configured(
 
     assert data["gpu_master"]["model_source"] == "configured"
     assert data["cpu_pool"]["model_source"] == "configured"
+
+
+# ---------------------------------------------------------------------------
+# T2 - the served web assets bake no person and no machine.
+# ---------------------------------------------------------------------------
+
+
+def _static_asset(tmp_path: Path, asset: str) -> str:
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        resp = client.get(f"/static/{asset}")
+    assert resp.status_code == 200, f"GET /static/{asset} returned {resp.status_code}"
+    return resp.text
+
+
+@pytest.mark.parametrize(
+    "asset",
+    [
+        "voice.js",
+        "modules/presence-briefing.js",
+        "modules/command-cards.js",
+        "modules/shell.js",
+    ],
+)
+def test_served_assets_do_not_bake_a_person_or_a_machine(
+    tmp_path: Path, asset: str
+) -> None:
+    """No default person name or specific GPU/CPU may ship in the assets."""
+    body = _static_asset(tmp_path, asset)
+
+    for forbidden in ("Cesar", "RTX", "Ryzen", "4060", "9950X", "DDR5"):
+        assert forbidden not in body, f"{asset} must not bake {forbidden!r}"
+
+
+def test_presence_briefing_omits_an_unknown_user(tmp_path: Path) -> None:
+    """The briefing request only carries a user when one is actually known."""
+    body = _static_asset(tmp_path, "modules/presence-briefing.js")
+
+    assert '"Cesar"' not in body
+    assert "userParam" in body
+    assert "encodeURIComponent(targetUser)" in body
+
+
+def test_command_cards_use_neutral_device_labels(tmp_path: Path) -> None:
+    body = _static_asset(tmp_path, "modules/command-cards.js")
+
+    assert "dispositivo desconocido" in body
+    assert "modelo desconocido" in body
+
+
+def test_web_identity_is_local_opt_in_and_clearable(tmp_path: Path) -> None:
+    """The web identity lives in localStorage and exposes an explicit clear."""
+    body = _static_asset(tmp_path, "modules/shell.js")
+
+    assert "synap.user.name" in body
+    assert "localStorage" in body
+    assert "askForUserName" in body
+    assert "clearStoredUserName" in body
+    # An empty/skipped answer must store nothing.
+    assert "if (!clean) return" in body
+
+
+# ---------------------------------------------------------------------------
+# T3 - the CLI identity is opt-in, local and clearable.
+# ---------------------------------------------------------------------------
+
+
+def test_cli_identity_ask_is_skippable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skipping the question keeps the CLI anonymous and writes nothing."""
+    monkeypatch.setattr(inference_config, "DEFAULT_USER_NAME", "")
+    identity_path = tmp_path / "synap_cli_identity.json"
+
+    assert cli_prompt.ask_for_user_name(lambda _prompt: "   ", identity_path) == ""
+    assert not identity_path.exists()
+    assert cli_prompt.load_stored_user_name(identity_path) == ""
+
+
+def test_cli_identity_stored_name_is_used_and_clearable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inference_config, "DEFAULT_USER_NAME", "")
+    identity_path = tmp_path / "synap_cli_identity.json"
+
+    assert (
+        cli_prompt.save_stored_user_name("Ada Lovelace", identity_path)
+        == "Ada Lovelace"
+    )
+    assert json.loads(identity_path.read_text(encoding="utf-8"))["name"] == (
+        "Ada Lovelace"
+    )
+    assert cli_prompt.resolve_user_name(identity_path) == "Ada Lovelace"
+    # A stored name is reused instead of asking again.
+    assert cli_prompt.ask_for_user_name(lambda _prompt: "ignored", identity_path) == (
+        "Ada Lovelace"
+    )
+
+    assert cli_prompt.clear_stored_user_name(identity_path) is True
+    assert cli_prompt.load_stored_user_name(identity_path) == ""
+    assert cli_prompt.clear_stored_user_name(identity_path) is False
+
+
+def test_cli_identity_uses_configured_default_without_asking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inference_config, "DEFAULT_USER_NAME", "Grace Hopper")
+    asked: list[str] = []
+
+    def record_question(question: str) -> str:
+        asked.append(question)
+        return "Ada"
+
+    result = cli_prompt.ask_for_user_name(
+        record_question, tmp_path / "identity.json"
+    )
+
+    assert result == "Grace Hopper"
+    assert asked == []
+
+
+def test_identity_command_sets_and_clears_the_local_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity_path = tmp_path / "synap_cli_identity.json"
+    monkeypatch.setattr(cli_prompt, "DEFAULT_IDENTITY_PATH", str(identity_path))
+
+    status_commands.identity(name="Ada", clear=False)
+    assert cli_prompt.load_stored_user_name() == "Ada"
+
+    status_commands.identity(name="", clear=True)
+    assert cli_prompt.load_stored_user_name() == ""
+
+
+# ---------------------------------------------------------------------------
+# T4 - the CLI status table reports configured labels, not a machine.
+# ---------------------------------------------------------------------------
+
+
+def test_status_table_uses_configured_hardware_labels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(inference_config, "HARDWARE_GPU_LABEL", "Custom GPU")
+    monkeypatch.setattr(inference_config, "HARDWARE_RAM_LABEL", "Custom RAM")
+    monkeypatch.setattr(
+        status_commands,
+        "_probe_llama_server",
+        lambda url, timeout=0.5: {
+            "model_alias": "probed-model",
+            "model_ftype": "Q4",
+            "total_slots": 2,
+        },
+    )
+    monkeypatch.setattr(status_commands, "_gateway_json", lambda *a, **k: {})
+    monkeypatch.setattr(status_commands, "_read_gateway_state", lambda: {})
+
+    def offline(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("offline")
+
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=1),
+    )
+
+    output = io.StringIO()
+    status_commands._render_status(console=Console(file=output))
+    text = output.getvalue()
+
+    assert "Custom GPU" in text
+    assert "Custom RAM" in text
+    for forbidden in ("RTX", "Ryzen", "4060", "DDR5"):
+        assert forbidden not in text, f"the status table must not bake {forbidden!r}"

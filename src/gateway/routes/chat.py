@@ -27,8 +27,6 @@ from inference import config as inference_config
 from mcp.guardrails import OutputConstraints
 from mcp.registry import default_registry
 from reasoning.goal_orchestrator import (
-    DEFAULT_MASTER_URL,
-    DEFAULT_WORKER_URL,
     GoalOrchestrator,
     GoalProgressSnapshot,
     SemanticSanityError,
@@ -77,8 +75,8 @@ def register_chat_routes(app: FastAPI, session_manager: SessionManager) -> None:
     async def run_goal_stream(request: GoalRequest) -> StreamingResponse:
         """Stream autonomous goal execution progress via Server-Sent Events (SSE)."""
         orchestrator = GoalOrchestrator(
-            master_url=request.master_url or DEFAULT_MASTER_URL,
-            worker_url=request.worker_url or DEFAULT_WORKER_URL,
+            master_url=request.master_url or inference_config.GPU_MASTER_URL,
+            worker_url=request.worker_url or inference_config.CPU_WORKER_URL,
             # A chapter that fails on every endpoint is explored in parallel
             # branches instead of being given up.
             mcts_planner=_build_mcts_planner(session_manager.session()),
@@ -259,7 +257,7 @@ def register_chat_routes(app: FastAPI, session_manager: SessionManager) -> None:
     async def list_models() -> dict[str, Any]:
         created = int(time.time())
         active_model = os.getenv(
-            "SYNAP_MODEL", "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+            "SYNAP_MODEL", inference_config.MAIN_MODEL_PATH
         )
         return {
             "object": "list",

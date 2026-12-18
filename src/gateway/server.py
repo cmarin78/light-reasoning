@@ -49,8 +49,6 @@ from reasoning.adversarial_critic import (
     CriticVerdict,
 )
 from reasoning.goal_orchestrator import (
-    DEFAULT_MASTER_URL,
-    DEFAULT_WORKER_URL,
     GoalExecutionResult,
     GoalOrchestrator,
     GoalPlan,
@@ -114,7 +112,9 @@ def _build_dream_awareness_block(app_state: Any) -> str:
         f"propia identidad como Synap y de esta actividad real, sin usar frases de bot como 'como IA no duermo']."
     )
 
-DEFAULT_MODEL_NAME: Final[str] = "synap-reasoning-engine"
+#: Public OpenAI-compatible model id. The alias lives in ``inference.config``
+#: so the CLI, the gateway and the serving name stay one identity.
+DEFAULT_MODEL_NAME: Final[str] = inference_config.MAIN_MODEL_ALIAS
 
 
 def _probe_llama_health(url: str, timeout: float = 1.5) -> bool:
@@ -191,7 +191,8 @@ SAFETY_VALVE_FALLBACK: Final[str] = (
 
 #: Wall-clock budget of a single ReAct turn (model streaming + tool calls).
 #: A turn that exceeds it is closed with a notice instead of hanging a worker.
-MAX_REACT_TURN_SECONDS: Final[float] = 300.0
+#: Shared with the CLI stream through ``inference.config``.
+MAX_REACT_TURN_SECONDS: Final[float] = inference_config.DEFAULT_TURN_TIMEOUT_SEC
 
 #: Consecutive anti-stall corrections allowed inside one turn. The guard must
 #: unblock a stalling model, but it must never become a spin that burns the

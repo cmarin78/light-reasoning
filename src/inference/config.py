@@ -1,4 +1,4 @@
-"""Runtime configuration: model endpoints and identifiers.
+"""Runtime configuration: model endpoints, identifiers and state locations.
 
 Every value can be overridden from the environment, so one process can point
 at a different llama-server or model without touching the code. This module is
@@ -9,6 +9,7 @@ use from any layer (inference, gateway, reasoning, mcp, pipeline, core).
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Final
 
 
@@ -28,6 +29,24 @@ GATEWAY_URL: Final[str] = _env("SYNAP_GATEWAY_URL", "http://127.0.0.1:8000")
 MAIN_MODEL: Final[str] = _env("SYNAP_MAIN_MODEL", "Qwen2.5-14B-Instruct-Q4_K_M")
 WORKER_MODEL: Final[str] = _env("SYNAP_WORKER_MODEL", "qwen2.5-3b-instruct-q8_0")
 
+#: GGUF file of the main model, for callers that need a path rather than the
+#: served name. Derived from ``MAIN_MODEL`` so the identity lives in one place.
+MAIN_MODEL_PATH: Final[str] = _env("SYNAP_MAIN_MODEL_PATH", f"models/{MAIN_MODEL}.gguf")
+
+#: OpenAI-compatible alias the gateway advertises for the main model. It is a
+#: public API name, kept stable even when the served model changes.
+MAIN_MODEL_ALIAS: Final[str] = _env("SYNAP_MODEL_ALIAS", "synap-reasoning-engine")
+
+#: Short request id the CLI sends in its OpenAI payload. The default strips the
+#: quantization suffix from ``MAIN_MODEL`` so both remain one identity.
+MAIN_MODEL_REQUEST_ID: Final[str] = _env(
+    "SYNAP_MODEL_REQUEST_ID", MAIN_MODEL.removesuffix("-Q4_K_M").lower()
+)
+
+#: Budget of one interactive gateway turn (streaming plus tool calls). The CLI
+#: stream and the gateway share it so neither side cuts a slow turn short.
+DEFAULT_TURN_TIMEOUT_SEC: Final[float] = 300.0
+
 #: Fallback identity for a request that does not name its user. Empty means
 #: anonymous: no recognition, no user directives and no user-state writes.
 DEFAULT_USER_NAME: Final[str] = _env("SYNAP_DEFAULT_USER_NAME", "")
@@ -38,3 +57,25 @@ DEFAULT_USER_NAME: Final[str] = _env("SYNAP_DEFAULT_USER_NAME", "")
 HARDWARE_GPU_LABEL: Final[str] = _env("SYNAP_HARDWARE_GPU_LABEL", "GPU Master")
 HARDWARE_CPU_LABEL: Final[str] = _env("SYNAP_HARDWARE_CPU_LABEL", "CPU Worker Pool")
 HARDWARE_RAM_LABEL: Final[str] = _env("SYNAP_HARDWARE_RAM_LABEL", "System RAM")
+
+
+def resolve_state_dir() -> Path:
+    """Return the writable directory for CLI history and process state.
+
+    ``SYNAP_STATE_DIR`` is authoritative when set, which keeps the
+    repository-local ``./data`` convention available as an explicit choice.
+    Otherwise state lives under the XDG state home (``~/.local/state/synap``),
+    so an installed CLI never writes into its own checkout. The reasoning data
+    (the KùzuDB graph and its WAL) stays in ``./data`` because the gateway and
+    storage serve it from there.
+    """
+    explicit = os.environ.get("SYNAP_STATE_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+    return base / "synap"
+
+
+#: Resolved once at import. Tests call :func:`resolve_state_dir` for variants.
+STATE_DIR: Final[Path] = resolve_state_dir()

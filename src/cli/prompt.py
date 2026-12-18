@@ -7,10 +7,12 @@ for slash commands in Synap chat REPL.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any, Callable, Final, Iterable
 
+from inference import config as inference_config
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
@@ -26,6 +28,12 @@ from rich.table import Table
 
 __all__ = [
     "DEFAULT_HISTORY_PATH",
+    "DEFAULT_IDENTITY_PATH",
+    "ask_for_user_name",
+    "clear_stored_user_name",
+    "load_stored_user_name",
+    "resolve_user_name",
+    "save_stored_user_name",
     "SLASH_COMMANDS",
     "SLASH_COMMAND_EXAMPLES",
     "SlashCommandCompleter",
@@ -37,10 +45,18 @@ __all__ = [
     "print_command_help",
 ]
 
-#: Persistent REPL history file. ``data/`` is git-ignored and already holds the
-#: other CLI state files (server/worker/gateway state, the episodic WAL), so the
-#: history follows the same convention and never enters the repository.
-DEFAULT_HISTORY_PATH: Final[str] = "./data/synap_cli_history"
+#: Persistent REPL history file. It lives in the CLI state directory
+#: (``SYNAP_STATE_DIR`` or the XDG default) so an installed CLI never writes
+#: into the checkout; ``SYNAP_STATE_DIR=./data`` restores the old local file.
+DEFAULT_HISTORY_PATH: Final[str] = str(inference_config.STATE_DIR / "synap_cli_history")
+
+#: Optional local identity of the CLI, kept next to the prompt history in the
+#: CLI state directory (``SYNAP_STATE_DIR`` or the XDG default). The file is
+#: only written after the person answers the name prompt; ``synap identity
+#: --clear`` (or deleting it) forgets it and returns the CLI to anonymity.
+DEFAULT_IDENTITY_PATH: Final[str] = str(
+    inference_config.STATE_DIR / "synap_cli_identity.json"
+)
 
 #: Available slash commands and descriptions for predictive suggestions.
 SLASH_COMMANDS: Final[dict[str, str]] = {
@@ -202,6 +218,87 @@ def _build_history(history_path: str | Path | None = None) -> FileHistory:
     return FileHistory(str(path))
 
 
+def _identity_path(path: str | Path | None = None) -> Path:
+    return Path(DEFAULT_IDENTITY_PATH if path is None else path)
+
+
+def load_stored_user_name(path: str | Path | None = None) -> str:
+    """Return the locally stored name, or ``""`` when none was stored."""
+    try:
+        data = json.loads(_identity_path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("name", "")).strip()
+
+
+def save_stored_user_name(name: str, path: str | Path | None = None) -> str:
+    """Store a non-empty name locally and return it; an empty answer stores nothing."""
+    clean = str(name or "").strip()
+    if not clean:
+        return ""
+    file = _identity_path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps({"name": clean}, ensure_ascii=False), encoding="utf-8")
+    return clean
+
+
+def clear_stored_user_name(path: str | Path | None = None) -> bool:
+    """Forget the stored name. Returns whether a file was actually removed."""
+    try:
+        _identity_path(path).unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def resolve_user_name(path: str | Path | None = None) -> str:
+    """Resolve the CLI identity: stored name, configured default, else anonymous."""
+    return load_stored_user_name(path) or inference_config.DEFAULT_USER_NAME
+
+
+def ask_for_user_name(
+    input_fn: Callable[[str], str], path: str | Path | None = None
+) -> str:
+    """Ask for an optional name when nothing identifies the user.
+
+    The question is skippable: an empty answer keeps the CLI anonymous and
+    writes nothing. A non-empty answer is stored locally and returned.
+    """
+    current = resolve_user_name(path)
+    if current:
+        return current
+    answer = input_fn(
+        "¿Cómo te llamás? (opcional, dejá vacío para seguir como usuario anónimo): "
+    )
+    return save_stored_user_name(answer, path)
+
+
+#: Within one process the optional identity is asked at most once, so a
+#: skipped answer is respected instead of nagging on every prompt.
+_IDENTITY_ASKED = False
+
+
+def _maybe_ask_identity(
+    session: PromptSession[str], path: str | Path | None = None
+) -> str:
+    global _IDENTITY_ASKED
+    current = resolve_user_name(path)
+    if current or _IDENTITY_ASKED:
+        return current
+    _IDENTITY_ASKED = True
+    try:
+        answer = session.prompt(
+            "¿Cómo te llamás? (opcional, Enter para seguir como usuario anónimo) › "
+        )
+    except (KeyboardInterrupt, EOFError):
+        return ""
+    return save_stored_user_name(answer, path)
+
+
 def create_interactive_prompt_session(
     history_path: str | Path | None = None,
 ) -> PromptSession[str] | None:
@@ -237,6 +334,7 @@ def read_user_input(
     """Read a line of user input, using prompt_toolkit if interactive, or fallback to standard input."""
     if session is not None and sys.stdin.isatty():
         try:
+            _maybe_ask_identity(session)
             if universe_id:
                 console.print(
                     f"\n[bold #6272a4]╭─[/] [bold #50fa7b] [/][bold #f8f8f2]you[/] [dim #6272a4]· {universe_id} ─╮[/]"

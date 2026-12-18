@@ -13,10 +13,13 @@ export function createPresenceBriefing({
     setState("thinking");
     caption.textContent = "Preparando briefing proactivo...";
     try {
-      const targetUser = getUser() || "Cesar";
-      const resp = await fetch(
-        `/api/presence/briefing?audio=true&user=${encodeURIComponent(targetUser)}`
-      );
+      // No identity is invented here: without a user the request stays
+      // anonymous and the gateway addresses nobody by name.
+      const targetUser = (getUser ? getUser() : "") || "";
+      const userParam = targetUser
+        ? `&user=${encodeURIComponent(targetUser)}`
+        : "";
+      const resp = await fetch(`/api/presence/briefing?audio=true${userParam}`);
       if (!resp.ok) throw new Error("Briefing request failed");
 
       const b64Text = resp.headers.get("X-Synap-Briefing-Text");

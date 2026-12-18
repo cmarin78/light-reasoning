@@ -7,6 +7,10 @@ import time
 from dataclasses import dataclass
 from typing import Final
 
+#: A queued task waits for a physical slot; a chapter can take minutes, so the
+#: wait is long enough that the pool never shrinks below its real concurrency.
+DISPATCH_ACQUIRE_TIMEOUT_SEC: Final[float] = 900.0
+
 
 @dataclass
 class DispatchSlot:
@@ -127,7 +131,9 @@ class ThroughputDispatcher:
             self._pending.append(task)
             self._cv.notify_all()
 
-    def acquire(self, timeout: float = 900.0) -> tuple[GoalTask, DispatchSlot] | None:
+    def acquire(
+        self, timeout: float = DISPATCH_ACQUIRE_TIMEOUT_SEC
+    ) -> tuple[GoalTask, DispatchSlot] | None:
         """Take the next task and the slot that should run it.
 
         Blocks until a slot frees up, or returns ``None`` when the queue is

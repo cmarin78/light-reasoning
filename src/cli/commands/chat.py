@@ -10,7 +10,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Protocol, TypeAlias
+from typing import Any, Final, Protocol, TypeAlias
 
 import rich.box
 import typer
@@ -46,6 +46,7 @@ from cli.runtime import (
     _use_gateway,
 )
 from core.session import ChatSession
+from inference import config as inference_config
 from reasoning.goal_orchestrator import (
     GoalExecutionResult,
     GoalOrchestrator,
@@ -116,6 +117,11 @@ _INTERRUPT_NOTICE = (
     "\n  ⚠ Generación interrumpida. Volviendo al prompt; la sesión sigue activa.\n"
 )
 
+#: The gateway owns the turn deadline, so the CLI stream waits exactly that
+#: long: a shorter client timeout would cut a slow turn before the server
+#: closes it and report a spurious error.
+GATEWAY_STREAM_TIMEOUT_SEC: Final[float] = inference_config.DEFAULT_TURN_TIMEOUT_SEC
+
 
 def _announce_interrupt(console: Console) -> None:
     """Report Ctrl+C as a stopped stream, not a closed session."""
@@ -131,7 +137,7 @@ def _stream_gateway_turn(
 ) -> None:
     """Stream a completion from the Synap Gateway, handling ReAct tool events."""
     payload = {
-        "model": "qwen2.5-14b-instruct",
+        "model": inference_config.MAIN_MODEL_REQUEST_ID,
         "messages": [{"role": "user", "content": message}],
         "stream": True,
         "deep_exploration": deep_exploration,
@@ -145,7 +151,7 @@ def _stream_gateway_turn(
         },
     )
     try:
-        response = urllib.request.urlopen(req, timeout=180)
+        response = urllib.request.urlopen(req, timeout=GATEWAY_STREAM_TIMEOUT_SEC)
         last_synap_meta: dict[str, Any] = {}
         with render_markdown_stream(console) as streamer:
             for raw_line in response:

@@ -37,13 +37,13 @@ so it works the same wherever it is installed and whoever uses it. Branch
 
 ### P1 - portability
 
-- [ ] **T6** `shutil.which` + `TESSERACT_BIN` instead of the brew path
+- [x] **T6** `shutil.which` + `TESSERACT_BIN` instead of the brew path
       (`mcp/tools/ocr.py`).
-- [ ] **T7** Invariant test: no absolute user path in `src/`.
-- [ ] **T8** Remaining literal endpoints to `inference/config.py`.
-- [ ] **T9** One model identity in config.
-- [ ] **T10** Incident timeouts as named constants with rationale.
-- [ ] **T11** State/history directory configurable (`SYNAP_STATE_DIR`, XDG
+- [x] **T7** Invariant test: no absolute user path in `src/`.
+- [x] **T8** Remaining literal endpoints to `inference/config.py`.
+- [x] **T9** One model identity in config.
+- [x] **T10** Incident timeouts as named constants with rationale.
+- [x] **T11** State/history directory configurable (`SYNAP_STATE_DIR`, XDG
       default) instead of cwd-relative `data/`.
 
 ### P2 - prompt architecture
@@ -92,3 +92,27 @@ so it works the same wherever it is installed and whoever uses it. Branch
   offset and never a city; the manifest no longer carries a year or specific
   hardware. Three tests in `tests/test_temporal_anchor.py`; the self-model test
   now asserts portability instead of the removed strings.
+- **L6** T6-T11 evidence (`tests/test_portability.py`, 11 tests):
+  - T6: `_find_tesseract` returns `TESSERACT_BIN` when set, else
+    `shutil.which("tesseract")`; the language is a parameter over
+    `DEFAULT_OCR_LANGUAGE` (`eng+spa`), also used by the tool schema.
+  - T7: the invariant test scans every non-cache file under `src/` and fails on
+    `/home/<name>`, `/Users/<name>`, `/root` or `C:\Users\<name>`.
+  - T8: `gateway/server.py` had no literal endpoint left after P0; its unused
+    `DEFAULT_MASTER_URL`/`DEFAULT_WORKER_URL` re-import from
+    `goal_orchestrator` is gone, and `routes/chat.py` takes the goal endpoint
+    defaults straight from `inference.config`.
+  - T9: `MAIN_MODEL` is the one identity; `MAIN_MODEL_PATH`,
+    `MAIN_MODEL_ALIAS` and `MAIN_MODEL_REQUEST_ID` derive from it, and
+    `DEFAULT_MODEL_NAME` (gateway), `/v1/models` (routes) and the CLI payload
+    import them instead of repeating the name.
+  - T10: `DEFAULT_TURN_TIMEOUT_SEC` is shared by the gateway
+    (`MAX_REACT_TURN_SECONDS`) and the CLI stream (300 s instead of 180 s);
+    `GOAL_GENERATION_TIMEOUT_SEC` (600 s), `GOAL_AUDIT_TIMEOUT_SEC` (60 s) and
+    `DISPATCH_ACQUIRE_TIMEOUT_SEC` (900 s) carry one-line rationales where they
+    are owned.
+  - T11: `resolve_state_dir()` reads `SYNAP_STATE_DIR`, else
+    `$XDG_STATE_HOME/synap`, else `~/.local/state/synap`; the CLI history and
+    the server/worker/gateway state files use it. The graph and its WAL stay in
+    `./data` because the gateway and storage defaults open that exact path;
+    `SYNAP_STATE_DIR=./data` restores the old repository-local layout.

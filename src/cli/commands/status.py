@@ -12,6 +12,7 @@ from rich.table import Table
 
 from cli.agents import launch_hermes_tui
 from cli.display import get_console
+from inference import config as inference_config
 from cli.runtime import (
     DEFAULT_CPU_SERVER_URL,
     DEFAULT_DB_PATH,
@@ -27,9 +28,10 @@ from cli.runtime import (
 
 
 def register_status_commands(app: typer.Typer) -> None:
-    """Register the ``status`` and ``tui`` commands on ``app``."""
+    """Register the ``status``, ``tui`` and ``identity`` commands on ``app``."""
     app.command()(status)
     app.command()(tui)
+    app.command()(identity)
 
 
 def _render_status(
@@ -59,7 +61,7 @@ def _render_status(
             "GPU Master Server",
             gpu_server_url,
             "[bold green]ONLINE[/bold green]",
-            f"{model_name} ({ftype}, {slots} slots, RTX 4060 Ti)",
+            f"{model_name} ({ftype}, {slots} slots, {inference_config.HARDWARE_GPU_LABEL})",
         )
     else:
         table.add_row("GPU Master Server", gpu_server_url, "[bold red]OFFLINE[/bold red]", "—")
@@ -74,7 +76,7 @@ def _render_status(
             "CPU Worker Pool",
             cpu_server_url,
             "[bold green]ONLINE[/bold green]",
-            f"{model_name} ({ftype}, {slots} slots, DDR5 RAM)",
+            f"{model_name} ({ftype}, {slots} slots, {inference_config.HARDWARE_RAM_LABEL})",
         )
     else:
         table.add_row("CPU Worker Pool", cpu_server_url, "[dim]OFFLINE[/dim]", "—")
@@ -169,3 +171,49 @@ def tui(
 ) -> None:
     """Launch the Hermes interactive TUI integrated with Synap Gateway."""
     launch_hermes_tui(gateway_url=gateway_url, profile=profile, yolo=yolo)
+
+
+def identity(
+    name: str = typer.Option(
+        "", "--set", help="Store this name as your local CLI identity."
+    ),
+    clear: bool = typer.Option(
+        False, "--clear", help="Forget the stored local CLI identity."
+    ),
+) -> None:
+    """Show, set or clear the optional local CLI identity.
+
+    The name is never required: without one the CLI stays anonymous. When you
+    provide one it is stored in the CLI state directory (see
+    ``DEFAULT_IDENTITY_PATH``) and ``--clear`` forgets it.
+    """
+    from cli.prompt import (
+        DEFAULT_IDENTITY_PATH,
+        clear_stored_user_name,
+        load_stored_user_name,
+        save_stored_user_name,
+    )
+
+    console = get_console()
+    if clear:
+        removed = clear_stored_user_name()
+        if removed:
+            console.print("[green]Identidad local olvidada.[/green]")
+        else:
+            console.print("[dim]No había una identidad local guardada.[/dim]")
+        return
+    if name.strip():
+        saved = save_stored_user_name(name)
+        console.print(f"[green]Identidad local guardada:[/green] {saved}")
+        return
+    stored = load_stored_user_name()
+    if stored:
+        console.print(
+            f"Identidad local: [bold]{stored}[/bold] ({DEFAULT_IDENTITY_PATH})"
+        )
+        console.print("Para olvidarla: [bold]synap identity --clear[/bold]")
+    else:
+        console.print(
+            "[dim]Sin identidad local: las sesiones siguen como usuario anónimo.[/dim]"
+        )
+        console.print('Para guardar una: [bold]synap identity --set "Tu Nombre"[/bold]')

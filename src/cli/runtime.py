@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Final, Mapping
 
+from inference.config import STATE_DIR
 from storage.kuzu_graph import KuzuGraphEngine
 
 def _server_state_path() -> Path:
@@ -111,9 +112,14 @@ DEFAULT_GATEWAY_URL: Final[str] = "http://127.0.0.1:8000"
 DEFAULT_SERVER_URL: Final[str] = "http://127.0.0.1:8081"
 DEFAULT_CPU_SERVER_URL: Final[str] = "http://127.0.0.1:8082"
 DEFAULT_SEARXNG_URL: Final[str] = "http://127.0.0.1:8088"
-SERVER_STATE_PATH: Final[str] = "./data/synap_server.json"
-WORKER_STATE_PATH: Final[str] = "./data/synap_worker.json"
-GATEWAY_STATE_PATH: Final[str] = "./data/synap_gateway.json"
+#: Process state (pids/ports) is CLI bookkeeping, not reasoning data, so it
+#: lives in the configurable state directory instead of the checkout.
+SERVER_STATE_PATH: Final[str] = str(STATE_DIR / "synap_server.json")
+WORKER_STATE_PATH: Final[str] = str(STATE_DIR / "synap_worker.json")
+GATEWAY_STATE_PATH: Final[str] = str(STATE_DIR / "synap_gateway.json")
+#: The graph and its WAL stay in ``./data``: the gateway, the session manager
+#: and the storage defaults all open this exact path, so moving them would
+#: split the CLI from the running service.
 DEFAULT_WAL_PATH: Final[str] = "./data/episodic_wal.duckdb"
 DEFAULT_MODEL: Final[str] = (
     "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf"

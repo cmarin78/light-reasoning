@@ -14,6 +14,13 @@ logger = logging.getLogger("synap.mcp.ocr")
 DEFAULT_TIMEOUT_SEC: Final[float] = 20.0
 MAX_OUTPUT_CHARS: Final[int] = 65_536
 
+#: Default Tesseract language packs: English plus Spanish.
+DEFAULT_OCR_LANGUAGE: Final[str] = "eng+spa"
+
+#: Environment override for the OCR binary. When unset the binary is whatever
+#: ``PATH`` resolves, so a brew/local install works without a baked path.
+TESSERACT_BIN_ENV: Final[str] = "TESSERACT_BIN"
+
 SUPPORTED_EXTENSIONS: Final[frozenset[str]] = frozenset({
     ".png",
     ".jpg",
@@ -26,16 +33,16 @@ SUPPORTED_EXTENSIONS: Final[frozenset[str]] = frozenset({
 
 
 def _find_tesseract() -> str | None:
-    """Locate the tesseract executable on the system."""
-    brew_path = "/home/linuxbrew/.linuxbrew/bin/tesseract"
-    if os.path.isfile(brew_path) and os.access(brew_path, os.X_OK):
-        return brew_path
+    """Locate the tesseract executable: ``TESSERACT_BIN`` first, then ``PATH``."""
+    configured = os.environ.get(TESSERACT_BIN_ENV, "").strip()
+    if configured:
+        return configured
     return shutil.which("tesseract")
 
 
 def ocr(
     image_path: str,
-    language: str = "eng+spa",
+    language: str = DEFAULT_OCR_LANGUAGE,
     timeout: float = DEFAULT_TIMEOUT_SEC,
 ) -> dict[str, Any]:
     """Extract text from an image using local Tesseract OCR engine."""
@@ -123,7 +130,7 @@ OCR_SCHEMA: Final[dict[str, Any]] = {
                 "language": {
                     "type": "string",
                     "description": "Tesseract language code(s) joined with '+' (default: 'eng+spa').",
-                    "default": "eng+spa",
+                    "default": DEFAULT_OCR_LANGUAGE,
                 },
             },
             "required": ["image_path"],
