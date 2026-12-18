@@ -323,3 +323,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   with its count and empty message, clear-button visibility) and the DOM-stub
   harness on both entries. 467 tests: 466 passed (the reranker latency check
   is load-sensitive). `mypy` clean, `ael` 0 findings.
+- **L38** T14 (next increment): `modules/voice-settings.js` owns the persisted
+  voice/language preferences (`VOICE_KEY`, `LANGUAGE_KEY`, `speechLanguage`,
+  `loadSelectedVoice`, `saveSelectedVoice`); voice.js imports them and reuses
+  the markdown module's `escapeHtml` instead of its own copy. The gateway asset
+  test covers the module. Verified with `node --check`, inline Node assertions
+  (stored language wins, browser fallback, voice round-trip) and the DOM-stub
+  harness - which caught a real ReferenceError (`escapeHtml` was still passed
+  to the emerging cards renderer) that `node --check` could not see.
+  467 passed, `mypy` clean, `ael` 0 findings.

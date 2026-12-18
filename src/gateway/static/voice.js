@@ -1,5 +1,7 @@
 import { normalizeForSpeech, splitSpeechChunks } from "./modules/speech.js";
 import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emerging.js";
+import { escapeHtml } from "./modules/markdown.js";
+import { loadSelectedVoice, saveSelectedVoice, speechLanguage } from "./modules/voice-settings.js";
 
 (function() {
   "use strict";
@@ -43,15 +45,6 @@ import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emer
   const copyFullBtn = document.getElementById("copy-full-btn");
   let lastSynapFullText = "";
 
-  const VOICE_KEY = "synap.voice.selected";
-  const LANGUAGE_KEY = "synap.voice.language";
-
-  function speechLanguage() {
-    const stored = localStorage.getItem(LANGUAGE_KEY);
-    if (stored !== null) return stored;
-    const nav = (navigator.language || "").slice(0, 2).toLowerCase();
-    return /^[a-z]{2,3}$/.test(nav) ? nav : "";
-  }
 
   // Load Voices from Gateway
   async function loadVoices() {
@@ -59,7 +52,7 @@ import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emer
       const resp = await fetch("/api/audio/voices");
       const data = await resp.json();
       if (data && data.voices && data.voices.length) {
-        const preferred = localStorage.getItem(VOICE_KEY) || data.default || "af_heart";
+        const preferred = loadSelectedVoice() || data.default || "af_heart";
         voiceSelect.innerHTML = "";
         data.voices.forEach(v => {
           const opt = document.createElement("option");
@@ -74,7 +67,7 @@ import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emer
     }
   }
   loadVoices();
-  voiceSelect.addEventListener("change", () => localStorage.setItem(VOICE_KEY, voiceSelect.value));
+  voiceSelect.addEventListener("change", () => saveSelectedVoice(voiceSelect.value));
 
   // State Transition Manager
   function setState(newState, text = "") {
@@ -346,15 +339,6 @@ import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emer
       captionSynap.textContent = "Error al procesar: " + err.message;
       setState("idle");
     }
-  }
-
-  function escapeHtml(str) {
-    return str
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#039;");
   }
 
   const emergingCardsRenderer = createEmergingCardsRenderer({
