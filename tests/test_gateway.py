@@ -445,6 +445,7 @@ def test_static_assets_are_served() -> None:
         "modules/shell.js",
         "modules/slash-menu.js",
         "modules/speech.js",
+        "modules/speech-output.js",
         "modules/sse-frames.js",
         "modules/status.js",
         "modules/stream-view.js",

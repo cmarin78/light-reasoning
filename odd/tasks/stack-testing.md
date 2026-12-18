@@ -480,3 +480,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   no streaming touched) and the DOM-stub harness on both entries. 467 tests:
   466 passed; the reranker latency check is load-sensitive. `mypy` clean,
   `ael` 0 findings.
+- **L55** T14 (next increment): `modules/speech-output.js` owns the browser TTS
+  (`createSpeechOutput()` returning `speak(text, voice)` and `stop()`),
+  including the markdown cleanup and the single-player reuse; app.js
+  instantiates it at the top because the message and shell factories receive
+  `speakText: speechOutput.speak`. The gateway asset test covers it. Verified
+  with `node --check`, inline Node assertions under Audio/fetch/URL stubs
+  (code fences stripped, text sent with lang es, one playback, blank text
+  ignored) and the DOM-stub harness on both entries. 467 passed, `mypy` clean,
+  `ael` 0 findings.

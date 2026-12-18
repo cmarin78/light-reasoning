@@ -8,6 +8,7 @@ import { createCommandCards } from "./modules/command-cards.js";
 import { createComposer } from "./modules/composer.js";
 import { createConversationRenderer } from "./modules/conversation.js";
 import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
+import { createSpeechOutput } from "./modules/speech-output.js";
 import { createStatusRefresher } from "./modules/status.js";
 import { createShellController } from "./modules/shell.js";
 import { renderToolCall, updateToolCall } from "./modules/tool-render.js";
@@ -293,6 +294,8 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     return matches;
   }
 
+  const speechOutput = createSpeechOutput();
+
   const threadList = createThreadList({
     el,
     state,
@@ -321,7 +324,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     messageActions,
     renderConversation: () => conversationRenderer.renderConversation(),
     renderFinishNote,
-    speakText,
+    speakText: speechOutput.speak,
     state,
   });
 
@@ -340,7 +343,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     activeThread,
     saveThreads,
     syncThreadToServer,
-    speakText,
+    speakText: speechOutput.speak,
     renderThreads: threadList.renderThreads,
   });
 
@@ -608,7 +611,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       saveThreads();
       syncThreadToServer(thread);
       if (state.ttsEnabled && assistant.content) {
-        speakText(assistant.content);
+        speechOutput.speak(assistant.content);
       }
       if (assistant.telemetry) {
         const bar = bubble.querySelector(".telemetry");
@@ -823,40 +826,10 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   });
 
   /* ---------------------------------------------------------------- sensory audio (STT / TTS) */
-  let audioPlayer = null;
   let mediaRecorder = null;
   let audioChunks = [];
   let isRecording = false;
 
-  async function speakText(text, voice = "af_heart") {
-    if (!text || !text.trim()) return;
-    const cleanText = text
-      .replace(/```[\s\S]*?```/g, "")
-      .replace(/`([^`]+)`/g, "$1")
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-      .replace(/[#*_~>│─╭╰]/g, "")
-      .trim();
-    if (!cleanText) return;
-
-    try {
-      if (audioPlayer) {
-        audioPlayer.pause();
-        audioPlayer = null;
-      }
-      const resp = await fetch("/api/audio/synthesize", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: cleanText.slice(0, 600), voice: voice, lang: "es" })
-      });
-      if (!resp.ok) return;
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      audioPlayer = new Audio(url);
-      audioPlayer.play();
-    } catch (err) {
-      console.warn("Speech synthesis error:", err);
-    }
-  }
 
   async function toggleRecording() {
     if (isRecording) {
