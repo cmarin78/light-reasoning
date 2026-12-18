@@ -14,7 +14,12 @@ from typing import Any, Mapping, Sequence
 
 from .base import GraphPrimitives
 from .bulk import BulkGraphMixin
-from .constants import BASE_ACTIVATION_SCORE, STATE_FAILED_DEAD_END, STATE_HYPOTHESIS
+from .constants import (
+    BASE_ACTIVATION_SCORE,
+    STATE_FAILED_DEAD_END,
+    STATE_HYPOTHESIS,
+    TERMINAL_CONCEPT_STATES,
+)
 
 
 class ConceptGraphMixin(BulkGraphMixin):
@@ -30,49 +35,68 @@ class ConceptGraphMixin(BulkGraphMixin):
         valid_from: int | None = None,
         valid_until: int = 0,
         recorded_at: int | None = None,
+        allow_state_override: bool = False,
     ) -> None:
-        """Create or update an atomic semantic concept node with bi-temporal validity."""
+        """Create or update an atomic semantic concept node with bi-temporal validity.
+
+        A terminal state (dead end or superseded) is kept, together with its
+        penalty, unless ``allow_state_override`` is set.
+        """
         now = self._now_ms()
         vf = now if valid_from is None else int(valid_from)
         rec = now if recorded_at is None else int(recorded_at)
         vu = int(valid_until)
-        self._execute(
-            """
-            MERGE (c:Concept {id: $concept_id})
-            ON CREATE SET
-                c.name = $name,
-                c.domain = $domain,
-                c.state = $state,
-                c.created_at = $timestamp,
-                c.last_activated = $timestamp,
-                c.activation_score = $activation_score,
-                c.penalty_weight = $penalty_weight,
-                c.valid_from = $valid_from,
-                c.valid_until = $valid_until,
-                c.recorded_at = $recorded_at
-            ON MATCH SET
-                c.name = $name,
-                c.domain = $domain,
-                c.state = $state,
-                c.penalty_weight = $penalty_weight,
-                c.last_activated = $timestamp,
-                c.valid_from = CASE WHEN $valid_from <> 0 THEN $valid_from ELSE c.valid_from END,
-                c.valid_until = CASE WHEN $valid_until <> 0 THEN $valid_until ELSE c.valid_until END,
-                c.recorded_at = $recorded_at
-            """,
-            {
-                "concept_id": concept_id,
-                "name": name,
-                "domain": domain,
-                "state": state,
-                "penalty_weight": float(penalty_weight),
-                "activation_score": BASE_ACTIVATION_SCORE,
-                "valid_from": vf,
-                "valid_until": vu,
-                "recorded_at": rec,
-                "timestamp": now,
-            },
-        )
+        with self._transaction():
+            self._execute(
+                """
+                MERGE (c:Concept {id: $concept_id})
+                ON CREATE SET
+                    c.name = $name,
+                    c.domain = $domain,
+                    c.state = $state,
+                    c.created_at = $timestamp,
+                    c.last_activated = $timestamp,
+                    c.activation_score = $activation_score,
+                    c.penalty_weight = $penalty_weight,
+                    c.valid_from = $valid_from,
+                    c.valid_until = $valid_until,
+                    c.recorded_at = $recorded_at
+                ON MATCH SET
+                    c.name = $name,
+                    c.domain = $domain,
+                    c.last_activated = $timestamp,
+                    c.valid_from = CASE WHEN $valid_from <> 0 THEN $valid_from ELSE c.valid_from END,
+                    c.valid_until = CASE WHEN $valid_until <> 0 THEN $valid_until ELSE c.valid_until END,
+                    c.recorded_at = $recorded_at
+                """,
+                {
+                    "concept_id": concept_id,
+                    "name": name,
+                    "domain": domain,
+                    "state": state,
+                    "penalty_weight": float(penalty_weight),
+                    "activation_score": BASE_ACTIVATION_SCORE,
+                    "valid_from": vf,
+                    "valid_until": vu,
+                    "recorded_at": rec,
+                    "timestamp": now,
+                },
+            )
+            self._execute(
+                """
+                MATCH (c:Concept {id: $concept_id})
+                WHERE $allow_state_override OR NOT c.state IN $terminal_states
+                SET c.state = $state,
+                    c.penalty_weight = $penalty_weight
+                """,
+                {
+                    "concept_id": concept_id,
+                    "state": state,
+                    "penalty_weight": float(penalty_weight),
+                    "allow_state_override": bool(allow_state_override),
+                    "terminal_states": list(TERMINAL_CONCEPT_STATES),
+                },
+            )
 
     def invalidate_concept(
         self,
@@ -139,13 +163,15 @@ class ConceptGraphMixin(BulkGraphMixin):
     def upsert_concepts_bulk(
         self,
         rows: Sequence[Mapping[str, Any] | Sequence[Any]],
+        allow_state_override: bool = False,
     ) -> int:
         """Upsert many concepts in a single transaction (``UNWIND`` + ``MERGE``).
 
         Rows are either mappings with the keys ``id``/``concept_id``, ``name``,
         ``domain``, ``state`` and ``penalty_weight``, or positional tuples
-        ``(id, name, domain, state, penalty_weight)``. Returns the number of
-        rows processed.
+        ``(id, name, domain, state, penalty_weight)``. A terminal state is kept
+        unless ``allow_state_override`` is set. Returns the number of rows
+        processed.
         """
         if not rows:
             return 0
@@ -170,8 +196,6 @@ class ConceptGraphMixin(BulkGraphMixin):
                 ON MATCH SET
                     c.name = row.name,
                     c.domain = row.domain,
-                    c.state = row.state,
-                    c.penalty_weight = row.penalty_weight,
                     c.last_activated = $timestamp,
                     c.valid_until = CASE WHEN cast(row.valid_until, 'INT64') <> 0 THEN cast(row.valid_until, 'INT64') ELSE c.valid_until END,
                     c.recorded_at = cast(row.recorded_at, 'INT64')
@@ -180,6 +204,20 @@ class ConceptGraphMixin(BulkGraphMixin):
                     "rows": payload,
                     "timestamp": timestamp,
                     "activation_score": BASE_ACTIVATION_SCORE,
+                },
+            )
+            self._execute(
+                """
+                UNWIND $rows AS row
+                MATCH (c:Concept {id: row.id})
+                WHERE $allow_state_override OR NOT c.state IN $terminal_states
+                SET c.state = row.state,
+                    c.penalty_weight = row.penalty_weight
+                """,
+                {
+                    "rows": payload,
+                    "allow_state_override": bool(allow_state_override),
+                    "terminal_states": list(TERMINAL_CONCEPT_STATES),
                 },
             )
         return len(payload)

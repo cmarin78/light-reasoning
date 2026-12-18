@@ -9,6 +9,9 @@ STATE_ACTIVE: Final[str] = "ACTIVE"
 STATE_VALIDATED: Final[str] = "VALIDATED"
 STATE_FAILED_DEAD_END: Final[str] = "FAILED_DEAD_END"
 STATE_SUPERSEDED: Final[str] = "SUPERSEDED"
+
+#: Concept states that are terminal: an implicit upsert never overwrites them.
+TERMINAL_CONCEPT_STATES: Final[tuple[str, ...]] = (STATE_FAILED_DEAD_END, STATE_SUPERSEDED)
 STATE_CURIOUS_PENDING: Final[str] = "PENDING"
 STATE_CURIOUS_EXPLORING: Final[str] = "EXPLORING"
 STATE_CURIOUS_RESOLVED: Final[str] = "RESOLVED"
