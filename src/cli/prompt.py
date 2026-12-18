@@ -8,13 +8,15 @@ for slash commands in Synap chat REPL.
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from typing import Any, Callable, Final, Iterable
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
-from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.history import FileHistory
+from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.mouse_events import MouseEvent
 from prompt_toolkit.styles import Style
@@ -23,15 +25,22 @@ from rich.console import Console
 from rich.table import Table
 
 __all__ = [
+    "DEFAULT_HISTORY_PATH",
     "SLASH_COMMANDS",
     "SLASH_COMMAND_EXAMPLES",
     "SlashCommandCompleter",
     "SlashCommandLexer",
     "SYNAP_PROMPT_STYLE",
     "create_interactive_prompt_session",
+    "create_prompt_key_bindings",
     "read_user_input",
     "print_command_help",
 ]
+
+#: Persistent REPL history file. ``data/`` is git-ignored and already holds the
+#: other CLI state files (server/worker/gateway state, the episodic WAL), so the
+#: history follows the same convention and never enters the repository.
+DEFAULT_HISTORY_PATH: Final[str] = "./data/synap_cli_history"
 
 #: Available slash commands and descriptions for predictive suggestions.
 SLASH_COMMANDS: Final[dict[str, str]] = {
@@ -153,10 +162,54 @@ SYNAP_PROMPT_STYLE: Final[Style] = Style.from_dict({
 })
 
 
-def create_interactive_prompt_session() -> PromptSession[str] | None:
-    """Create a prompt_toolkit PromptSession configured with autocomplete and syntax coloring.
+def create_prompt_key_bindings() -> KeyBindings:
+    """Return the small, documented editing shortcuts of the Synap prompt.
 
-    Returns None if running non-interactively (e.g. piped stdin or automated testing).
+    - ``Ctrl+L`` clears the screen and redraws the prompt.
+    - ``Ctrl+U`` clears the current line.
+    - ``Alt+Enter`` (``Escape`` then ``Enter``) inserts a newline.
+
+    ``Ctrl+C`` keeps its native meaning (cancel the prompt or interrupt the
+    running stream), so it is deliberately not rebound. ``Shift+Enter`` cannot
+    be bound because most terminals report it as a plain ``Enter``.
+    """
+    bindings = KeyBindings()
+
+    @bindings.add("c-l")
+    def _clear_screen(event: KeyPressEvent) -> None:
+        event.app.renderer.clear()
+        event.app.invalidate()
+
+    @bindings.add("c-u")
+    def _clear_line(event: KeyPressEvent) -> None:
+        event.current_buffer.reset()
+
+    @bindings.add("escape", "enter")
+    def _insert_newline(event: KeyPressEvent) -> None:
+        event.current_buffer.insert_text("\n")
+
+    return bindings
+
+
+def _build_history(history_path: str | Path | None = None) -> FileHistory:
+    """Return the file-backed prompt history, creating its directory first.
+
+    ``FileHistory`` loads the previous lines lazily the first time the prompt
+    asks for them, so a restart continues where the last session stopped.
+    """
+    path = Path(DEFAULT_HISTORY_PATH if history_path is None else history_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return FileHistory(str(path))
+
+
+def create_interactive_prompt_session(
+    history_path: str | Path | None = None,
+) -> PromptSession[str] | None:
+    """Create a prompt_toolkit PromptSession with autocomplete and syntax coloring.
+
+    ``history_path`` overrides the persistent history file (defaults to
+    :data:`DEFAULT_HISTORY_PATH`). Returns None if running non-interactively
+    (e.g. piped stdin or automated testing).
     """
     if not sys.stdin.isatty():
         return None
@@ -166,7 +219,8 @@ def create_interactive_prompt_session() -> PromptSession[str] | None:
             lexer=SlashCommandLexer(),
             style=SYNAP_PROMPT_STYLE,
             auto_suggest=AutoSuggestFromHistory(),
-            history=InMemoryHistory(),
+            history=_build_history(history_path),
+            key_bindings=create_prompt_key_bindings(),
             complete_while_typing=True,
             reserve_space_for_menu=0,
         )

@@ -112,6 +112,16 @@ from reasoning.goal_orchestrator import (
 
 
 
+_INTERRUPT_NOTICE = (
+    "\n  ⚠ Generación interrumpida. Volviendo al prompt; la sesión sigue activa.\n"
+)
+
+
+def _announce_interrupt(console: Console) -> None:
+    """Report Ctrl+C as a stopped stream, not a closed session."""
+    console.print(Text(_INTERRUPT_NOTICE, style="bold yellow"))
+
+
 def _stream_gateway_turn(
     message: str,
     universe_id: str,
@@ -174,6 +184,11 @@ def _stream_gateway_turn(
                     content = delta.get("content")
                     if content:
                         streamer.write(content)
+    except KeyboardInterrupt:
+        # Ctrl+C stops the stream; the live region is closed by the
+        # render_markdown_stream context manager before we get here.
+        _announce_interrupt(console)
+        return
     except (TimeoutError, urllib.error.URLError, OSError) as exc:
         console.print(Text(f"\n[Error en el stream del Gateway: {exc}]", style="bold red"))
         return
@@ -1425,7 +1440,11 @@ def _run_single_turn(
 ) -> None:
     """Send one message and print the streamed reply with its telemetry."""
     if deep_exploration:
-        _run_deep_exploration(session, message, console)
+        try:
+            _run_deep_exploration(session, message, console)
+        except KeyboardInterrupt:
+            _announce_interrupt(console)
+            return
     prepared = session.prepare_turn(message)
     if prepared.warnings:
         render_warning_banner(prepared.warnings, console)
@@ -1435,7 +1454,12 @@ def _run_single_turn(
             async for chunk in session.stream_prepared(prepared):
                 streamer.write(chunk)
 
-    asyncio.run(_stream())
+    try:
+        asyncio.run(_stream())
+    except KeyboardInterrupt:
+        # The stream's context manager already closed the live region.
+        _announce_interrupt(console)
+        return
     metrics = session.client.last_metrics
     if metrics is not None:
         print_metrics(metrics, prepared.zone_counts, session.universe_id, console)

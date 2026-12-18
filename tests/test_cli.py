@@ -664,6 +664,64 @@ def test_mode_specific_commands_are_the_only_divergence() -> None:
         check(local[probe] is local_outcome, f"local {probe}: {local[probe]}")
 
 
+def test_stream_interrupt_stops_the_stream_without_raising() -> None:
+    """Ctrl+C during a streamed reply must stop it and return to the prompt."""
+    import urllib.request
+    from unittest.mock import patch
+
+    from cli.commands import chat
+
+    buf = io.StringIO()
+    console = Console(file=buf)
+
+    class _InterruptingResponse:
+        def __iter__(self) -> Any:
+            yield b'data: {"choices": [{"delta": {"content": "hola"}}]}\n'
+            raise KeyboardInterrupt
+
+    with patch.object(urllib.request, "urlopen", return_value=_InterruptingResponse()):
+        chat._stream_gateway_turn("hola", "univ-test", console)
+
+    out = buf.getvalue()
+    check("interrumpida" in out.lower(), f"the interrupt must be announced: {out!r}")
+    check("hola" in out, "the partial reply must be flushed before returning")
+
+
+def test_history_persists_across_prompt_constructions() -> None:
+    """The file-backed history must survive two prompt constructions."""
+    from unittest.mock import patch
+
+    from cli import prompt as prompt_module
+
+    base = Path(tempfile.mkdtemp(prefix="synap_history_"))
+    try:
+        history_path = base / "synap_history"
+        histories: list[Any] = []
+
+        class _Tty(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        class _CapturingPromptSession:
+            def __init__(self, **kwargs: Any) -> None:
+                histories.append(kwargs["history"])
+
+        with patch("sys.stdin", _Tty()), patch(
+            "cli.prompt.PromptSession", _CapturingPromptSession
+        ):
+            prompt_module.create_interactive_prompt_session(history_path=history_path)
+            histories[0].append_string("first question")
+            prompt_module.create_interactive_prompt_session(history_path=history_path)
+
+        check(history_path.is_file(), "the history must be written to disk")
+        check(
+            list(histories[1].load_history_strings()) == ["first question"],
+            "the second prompt must load the first prompt's history",
+        )
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def _run_checks(checks: "list[Callable[[], None]]") -> None:
     """Run the checks, collecting the failures for the script-mode summary."""
     for check_call in checks:
@@ -691,6 +749,8 @@ def main() -> int:
                 test_both_repls_dispatch_the_same_common_command_set,
                 test_think_deep_runs_deep_exploration_in_both_repls,
                 test_mode_specific_commands_are_the_only_divergence,
+                test_stream_interrupt_stops_the_stream_without_raising,
+                test_history_persists_across_prompt_constructions,
             ]
         )
     finally:
