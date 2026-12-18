@@ -12,10 +12,25 @@ import re
 from typing import Final
 
 __all__ = [
+    "_has_ungrounded_url_claims",
     "_is_deflective_surrender",
     "_is_premature_conversational_stall",
     "_synthesize_deflection_resolution",
+    "UNGROUNDED_URL_DIRECTIVE",
 ]
+
+#: Markdown/plain URLs a final answer may cite.
+_URL_CLAIM_PATTERN: Final[re.Pattern[str]] = re.compile(r"https?://[^\s)\]>\"'`]+")
+
+#: Tools whose observation grounds a URL claim.
+_GROUNDING_TOOLS: Final[frozenset[str]] = frozenset({"web_search", "verify_source"})
+
+#: Directive reinjected when the answer cites unverified URLs.
+UNGROUNDED_URL_DIRECTIVE: Final[str] = (
+    "[DIRECTIVA DE GROUNDING: La respuesta anterior citó enlaces sin verificarlos en este turno. "
+    "Usa web_search (o verify_source) para contrastar cada URL antes de citarla, o elimina los "
+    "enlaces no verificados y responde solo con lo que está sustentado.]"
+)
 
 _STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"(?:"
@@ -155,3 +170,10 @@ def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
             f"anuncios oficiales vigentes."
         )
     return cleaned
+
+
+def _has_ungrounded_url_claims(answer: str, tools_used: set[str]) -> bool:
+    """Return True when the answer cites URLs but no grounding tool ran."""
+    if not _URL_CLAIM_PATTERN.search(answer or ""):
+        return False
+    return not (tools_used & _GROUNDING_TOOLS)

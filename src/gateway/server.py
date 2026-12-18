@@ -14,6 +14,7 @@ resolved universe).
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL, GPU_MASTER_URL
 import asyncio
 import builtins
 import json
@@ -122,6 +123,7 @@ MAX_REACT_TURN_SECONDS: Final[float] = 300.0
 #: unblock a stalling model, but it must never become a spin that burns the
 #: whole turn budget (the external orchestrator judges and continues instead).
 MAX_STALL_GUARDS: Final[int] = 2
+MAX_GROUNDING_GUARDS: Final[int] = 2
 
 #: Ceiling of the per-request turn timeout override (header or config).
 MAX_TURN_TIMEOUT_SECONDS: Final[float] = 900.0
@@ -340,6 +342,8 @@ from gateway.session_manager import SessionManager
 
 
 from gateway.guards import (
+    UNGROUNDED_URL_DIRECTIVE,
+    _has_ungrounded_url_claims,
     _is_deflective_surrender,
     _is_premature_conversational_stall,
     _synthesize_deflection_resolution,
@@ -494,6 +498,8 @@ async def _react_stream(
     # call share it, so a slow tool can never hang the worker forever.
     deadline = time.monotonic() + max(MIN_TURN_TIMEOUT_SECONDS, turn_timeout)
     stall_guards = 0
+    grounding_guards = 0
+    tools_used: set[str] = set()
     last_stall_text: str | None = None
     consecutive_tool_failures = 0
     deep_exploration_done = False
@@ -643,6 +649,26 @@ async def _react_stream(
                 prepared = session.prepare_turn(user_text, universe_id)
                 continue
 
+            # Grounding guard: a cited URL needs a search or verification
+            # observation in this turn, otherwise it is unverified.
+            if (
+                iteration < max_iterations
+                and grounding_guards < MAX_GROUNDING_GUARDS
+                and _has_ungrounded_url_claims(clean_final, tools_used)
+            ):
+                grounding_guards += 1
+                session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
+                yield _reset_frame(completion_id, created_time, model_name)
+                yield _content_frame(
+                    completion_id,
+                    created_time,
+                    model_name,
+                    "\n\n*[Verificando fuentes antes de citar enlaces...]*\n\n",
+                )
+                session.record_turn("USER", UNGROUNDED_URL_DIRECTIVE, universe_id)
+                prepared = session.prepare_turn(user_text, universe_id)
+                continue
+
             if is_deflection:
                 yield _reset_frame(completion_id, created_time, model_name)
                 clean_final = _synthesize_deflection_resolution(clean_final, user_text)
@@ -663,8 +689,9 @@ async def _react_stream(
             call for call in calls if call.name not in CRITIC_EXEMPT_TOOLS
         ]
         if reviewed:
-            critic_verdict = await _review_with_critic(reviewed[0], user_text)
-            if critic_verdict.vetoed:
+            verdicts = [await _review_with_critic(call, user_text) for call in reviewed]
+            critic_verdict = next((v for v in verdicts if v.vetoed), None)
+            if critic_verdict is not None:
                 session.record_turn(
                     "ASSISTANT", critic_verdict.directive(), universe_id
                 )
@@ -737,6 +764,7 @@ async def _react_stream(
         failed_this_round = 0
         failure_details: list[str] = []
         for call in calls:
+            tools_used.add(call.name)
             yield _tool_frame(
                 completion_id, created_time, model_name, tool_event_start(call)
             )
@@ -758,8 +786,8 @@ async def _react_stream(
                 result = {
                     "status": "error",
                     "error": (
-                        f"tool '{call.name}' exceeded the turn budget of "
-                        f"{MAX_REACT_TURN_SECONDS:.0f}s"
+                        f"tool '{call.name}' exceeded the remaining turn budget of "
+                        f"{tool_budget:.0f}s; the worker thread may still be running"
                     ),
                 }
             except Exception as exc:  # noqa: BLE001 - the tool must never kill the turn
@@ -853,7 +881,7 @@ def create_app(
     """Create and configure the FastAPI Gateway application."""
     resolved_db_path: str = db_path if db_path is not None else os.getenv("SYNAP_DB_PATH", "./data/kuzu_reasoning_graph")
     resolved_wal_path: str = wal_path if wal_path is not None else os.getenv("SYNAP_WAL_PATH", "./data/episodic_wal.duckdb")
-    resolved_server_url: str = server_url if server_url is not None else os.getenv("SYNAP_SERVER_URL", "http://127.0.0.1:8081")
+    resolved_server_url: str = server_url if server_url is not None else os.getenv("SYNAP_SERVER_URL", GPU_MASTER_URL)
 
     session_manager = SessionManager(
         db_path=resolved_db_path,
@@ -1088,7 +1116,7 @@ def create_app(
         import urllib.request
         gpu_ok = False
         try:
-            req = urllib.request.Request("http://127.0.0.1:8081/health", headers={"Accept": "application/json"})
+            req = urllib.request.Request(f"{GPU_MASTER_URL}/health", headers={"Accept": "application/json"})
             with urllib.request.urlopen(req, timeout=1.5) as r:
                 gpu_ok = (r.status == 200)
         except Exception:
@@ -1097,7 +1125,7 @@ def create_app(
         cpu_ok = False
         cpu_slots: list[dict[str, Any]] = []
         try:
-            req = urllib.request.Request("http://127.0.0.1:8082/slots", headers={"Accept": "application/json"})
+            req = urllib.request.Request(f"{CPU_WORKER_URL}/slots", headers={"Accept": "application/json"})
             with urllib.request.urlopen(req, timeout=1.5) as r:
                 if r.status == 200:
                     cpu_ok = True
@@ -1127,7 +1155,7 @@ def create_app(
             gpu_speed=DEFAULT_GPU_SPEED,
             cpu_speed=DEFAULT_CPU_SPEED,
             prefix_cache_probe=lambda: probe_prefix_cache(
-                ("http://127.0.0.1:8081", "http://127.0.0.1:8082"), timeout=1.0
+                (GPU_MASTER_URL, CPU_WORKER_URL), timeout=1.0
             ),
         )
 

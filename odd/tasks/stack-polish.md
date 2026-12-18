@@ -40,11 +40,11 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
 
 ### Phase 1 - tools/models complementarity
 
-- [ ] **P1.1** Derive `DEFAULT_KNOWN_TOOLS` from the registry and remove the
+- [x] **P1.1** Derive `DEFAULT_KNOWN_TOOLS` from the registry and remove the
       duplicated `_openai_calls` coercion.
-- [ ] **P1.2** Require grounding for URL claims in the final answer.
-- [ ] **P1.3** Centralize endpoint/model configuration with env overrides.
-- [ ] **P1.4** Review every proposed call; correct tool-timeout semantics.
+- [x] **P1.2** Require grounding for URL claims in the final answer.
+- [x] **P1.3** Centralize endpoint/model configuration with env overrides.
+- [x] **P1.4** Review every proposed call; correct tool-timeout semantics.
 
 ## Log
 
@@ -80,3 +80,22 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
   only flakes (`test_reranker.py::test_latency_budget`, documented, and
   `test_health_endpoint`, which passes in isolation and on rerun); `mypy`
   clean on 192 files; `ael check --strict` 0 findings.
+- **L8** P1.1 evidence: `BUILTIN_TOOL_NAMES` is now the registry's single
+  source and `DEFAULT_KNOWN_TOOLS` derives from it; `frames._openai_calls`
+  reuses `react._loads_arguments` instead of its own coercion (unparsable
+  JSON keeps the raw input). A registry-consistency test was added and the
+  `openai_calls` mutation adapter still passes (2/2 killed).
+- **L9** P1.2 evidence: `_has_ungrounded_url_claims` (unit-tested) detects
+  URL claims without a `web_search`/`verify_source` observation, and the
+  ReAct loop reinjects `UNGROUNDED_URL_DIRECTIVE` up to twice before accepting.
+- **L10** P1.3 evidence: `inference/config.py` exposes `GPU_MASTER_URL`,
+  `CPU_WORKER_URL`, `DEEP_REASONING_URL`, `GATEWAY_URL`, `MAIN_MODEL` and
+  `WORKER_MODEL` with `SYNAP_*` env overrides; every server-side default in
+  inference, core, gateway, reasoning and mcp now imports them (the CLI
+  flags and the llama-server bind port keep their own defaults). The
+  `_env` override behavior is unit-tested.
+- **L11** P1.4 evidence: the critic now reviews every proposed call and
+  vetoes on the first rejection; a tool timeout reports the real remaining
+  budget and that the worker thread may still be running. Full suite with
+  the live stack: 473 passed; `mypy` clean on 193 files; `ael check --strict`
+  0 findings.

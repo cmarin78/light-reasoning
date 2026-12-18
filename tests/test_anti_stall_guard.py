@@ -85,3 +85,15 @@ def relu(x):
 He completado el desarrollo teórico de este primer módulo. ¿Deseas que comience con el siguiente capítulo?
 """
     assert _is_premature_conversational_stall(substantive_pipeline_stall), "Failed to detect pipeline stall"
+
+
+def test_ungrounded_url_claims_need_a_grounding_tool() -> None:
+    """A cited URL without a search or verification observation is ungrounded."""
+    from gateway.guards import _has_ungrounded_url_claims
+
+    answer = "Podés verlo en https://example.com/docs."
+    assert _has_ungrounded_url_claims(answer, set())
+    assert _has_ungrounded_url_claims(answer, {"workspace_query"})
+    assert not _has_ungrounded_url_claims(answer, {"web_search"})
+    assert not _has_ungrounded_url_claims(answer, {"verify_source"})
+    assert not _has_ungrounded_url_claims("sin enlaces", set())
