@@ -64,3 +64,9 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   needle recall 6/6, anti-hallucination trap and dead-end precision all PASS.
 - **L5** `test_live_repo_audit.py` launched against the live stack; its result
   is reported when it finishes.
+- **L6** Post-PR local re-verification (GitHub CI could not provision runners:
+  `runner_id` 0, no steps, so it is an infrastructure failure, not a code one):
+  `pytest` 411 passed at 76.67% coverage, `mypy` clean on 179 files,
+  `ael check --strict` 0 findings. The live battery exposed one false dead-end
+  warning on an unrelated query; fixed in `4e9a993` (zero-penalty dead ends stay
+  informational unless explicitly named) with its unit check.
