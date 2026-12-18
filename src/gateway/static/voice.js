@@ -2,6 +2,7 @@ import { normalizeForSpeech, splitSpeechChunks } from "./modules/speech.js";
 import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emerging.js";
 import { escapeHtml } from "./modules/markdown.js";
 import { loadSelectedVoice, saveSelectedVoice, speechLanguage } from "./modules/voice-settings.js";
+import { createAudioSession } from "./modules/audio-session.js";
 import { createOrbRenderer } from "./modules/orb-renderer.js";
 
 (function() {
@@ -24,13 +25,16 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
 
   // State: 'idle' | 'listening' | 'thinking' | 'speaking'
   let currentState = "idle";
-  let audioContext = null;
-  let micStream = null;
-  let analyser = null;
-  let mediaRecorder = null;
-  let audioChunks = [];
   let currentAudio = null;
   let camStream = null;
+
+  const audioSession = createAudioSession({
+    onRecordingReady: (blob) => processSpeechInput(blob),
+    onError: (err) => {
+      alert("No se pudo acceder al micrófono: " + err.message);
+      setState("idle");
+    },
+  });
 
   // Continuous Hands-Free Dialogue State
   let continuousMode = false;
@@ -119,7 +123,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
   const orb = createOrbRenderer({
     canvas,
     getState: () => currentState,
-    getAnalyser: () => analyser,
+    getAnalyser: () => audioSession.getAnalyser(),
     isContinuous: () => continuousMode,
     onVolume: handleVoiceActivity,
   });
@@ -131,47 +135,20 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
       currentAudio.pause();
       currentAudio = null;
     }
-
-    try {
-      if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
-      if (audioContext.state === "suspended") await audioContext.resume();
-
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const source = audioContext.createMediaStreamSource(micStream);
-      analyser = audioContext.createAnalyser();
-      analyser.fftSize = 128;
-      source.connect(analyser);
-
-      audioChunks = [];
-      mediaRecorder = new MediaRecorder(micStream);
-      mediaRecorder.ondataavailable = e => { if (e.data.size > 0) audioChunks.push(e.data); };
-      mediaRecorder.onstop = processSpeechInput;
-
-      mediaRecorder.start();
-      setState("listening");
-    } catch (err) {
-      alert("No se pudo acceder al micrófono: " + err.message);
-      setState("idle");
-    }
+    if (await audioSession.startRecording()) setState("listening");
   }
 
   function stopListening() {
-    if (mediaRecorder && mediaRecorder.state !== "inactive") {
-      mediaRecorder.stop();
-    }
-    if (micStream) {
-      micStream.getTracks().forEach(t => t.stop());
-    }
+    audioSession.stopRecording();
   }
 
-  async function processSpeechInput() {
-    if (!audioChunks.length) {
+  async function processSpeechInput(audioBlob) {
+    if (!audioBlob || !audioBlob.size) {
       setState("idle");
       return;
     }
 
     setState("thinking");
-    const audioBlob = new Blob(audioChunks, { type: "audio/webm" });
 
     try {
       // 1. Transcribe via Faster-Whisper; an empty hint lets it auto-detect
@@ -304,14 +281,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
         const audio = new Audio(audioUrl);
         currentAudio = audio;
 
-        // Connect the audio to the analyser for the reactive speaking waves
-        if (audioContext) {
-          const audioSrc = audioContext.createMediaElementSource(audio);
-          analyser = audioContext.createAnalyser();
-          analyser.fftSize = 128;
-          audioSrc.connect(analyser);
-          analyser.connect(audioContext.destination);
-        }
+        audioSession.attachPlayback(audio);
 
         await new Promise(resolve => {
           audio.onended = resolve;
@@ -543,13 +513,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
       }
 
       currentAudio = new Audio(audioUrl);
-      if (audioContext) {
-        const audioSrc = audioContext.createMediaElementSource(currentAudio);
-        analyser = audioContext.createAnalyser();
-        analyser.fftSize = 128;
-        audioSrc.connect(analyser);
-        analyser.connect(audioContext.destination);
-      }
+      audioSession.attachPlayback(currentAudio);
       setState("speaking");
       currentAudio.onended = () => {
         currentAudio = null;

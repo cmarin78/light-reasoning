@@ -374,3 +374,15 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   harness on both entries. 467 passed, `mypy` clean, `ael` 0 findings. Note:
   the first move left a `streamView.scheduleRender` reference inside the
   module that `node --check` accepted; the behavioral assertion caught it.
+- **L44** T14 (next increment): `modules/audio-session.js` owns the voice audio
+  wiring (`createAudioSession({onRecordingReady, onError})` with
+  `startRecording`, `stopRecording`, `attachPlayback`, `getAnalyser`),
+  including the microphone stream, the recorder and the analyser; voice.js lost
+  its audio context/mic/recorder/buffer globals, and the two duplicated
+  analyser-wiring blocks for playback collapsed into `attachPlayback`.
+  `processSpeechInput` now receives the recorded blob. The gateway asset test
+  covers it (the tuple is sorted again). Verified with `node --check`, inline
+  Node assertions under AudioContext/MediaRecorder/navigator stubs (record,
+  blob delivery, track stop, playback rewire, denied mic reported) and the
+  DOM-stub harness on both entries. 467 tests: 466 passed; the live gateway
+  health latency check is load-sensitive. `mypy` clean, `ael` 0 findings.
