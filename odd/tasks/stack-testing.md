@@ -364,3 +364,13 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   Node assertions under an element stub (block class/dataset/container wiring;
   status, duration and output updates) and the DOM-stub harness on both
   entries. 467 passed, `mypy` clean, `ael` 0 findings.
+- **L43** T14 (next increment): `modules/sse-frames.js` owns the SSE frame
+  handling (`createFrameHandler({scheduleRender})` returning `handleFrame`),
+  importing the markdown, dead-end and tool renderers; app.js instantiates it
+  and keeps the call site. The gateway asset test covers it. Verified with
+  `node --check`, inline Node assertions under a window/document stub ([DONE]
+  and invalid JSON ignored, delta accumulation and reset, scheduled renders,
+  telemetry and finish callbacks, tool_call_start wiring) and the DOM-stub
+  harness on both entries. 467 passed, `mypy` clean, `ael` 0 findings. Note:
+  the first move left a `streamView.scheduleRender` reference inside the
+  module that `node --check` accepted; the behavioral assertion caught it.

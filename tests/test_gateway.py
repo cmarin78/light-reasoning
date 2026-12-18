@@ -442,6 +442,7 @@ def test_static_assets_are_served() -> None:
         "modules/universe-list.js",
         "modules/voice-settings.js",
         "modules/speech.js",
+        "modules/sse-frames.js",
         "modules/streaming.js",
         "modules/threads.js",
         "modules/thread-list.js",
