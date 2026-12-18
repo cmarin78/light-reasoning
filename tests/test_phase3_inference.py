@@ -699,3 +699,14 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_runtime_config_env_override(monkeypatch: Any) -> None:
+    """The runtime configuration reads env overrides and ignores blanks."""
+    from inference.config import _env
+
+    monkeypatch.setenv("SYNAP_TEST_ENDPOINT", "http://example:9999")
+    assert _env("SYNAP_TEST_ENDPOINT", "http://default") == "http://example:9999"
+    assert _env("SYNAP_TEST_ENDPOINT_MISSING", "http://default") == "http://default"
+    monkeypatch.setenv("SYNAP_TEST_ENDPOINT", "   ")
+    assert _env("SYNAP_TEST_ENDPOINT", "http://default") == "http://default"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from inference.config import DEEP_REASONING_URL
 import json
 import logging
 import os
@@ -11,7 +12,7 @@ from typing import Any, Final
 
 logger = logging.getLogger("synap.mcp.deep_reasoning")
 
-DEFAULT_DEEP_REASONING_URL: Final[str] = "http://127.0.0.1:8084"
+DEFAULT_DEEP_REASONING_URL: Final[str] = DEEP_REASONING_URL
 DEFAULT_TIMEOUT_SEC: Final[float] = 90.0
 
 DEEP_REASONING_SCHEMA: Final[dict[str, Any]] = {

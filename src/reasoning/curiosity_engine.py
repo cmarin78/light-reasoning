@@ -14,6 +14,7 @@ distillation. Instead of a passive RAG database, the curiosity engine:
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL
 import asyncio
 import hashlib
 import json
@@ -47,7 +48,7 @@ __all__ = [
     "DEFAULT_CURIOUS_MODEL",
 ]
 
-DEFAULT_CURIOUS_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_CURIOUS_WORKER_URL: Final[str] = CPU_WORKER_URL
 DEFAULT_CURIOUS_MODEL: Final[str] = "models/qwen2.5-3b-instruct-q8_0.gguf"
 
 CURIOUS_SYSTEM_PROMPT: Final[str] = (

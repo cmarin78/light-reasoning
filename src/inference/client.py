@@ -17,6 +17,7 @@ pipeline and the SLA gates can be validated without a GPU.
 
 from __future__ import annotations
 
+from inference.config import GPU_MASTER_URL
 import asyncio
 import json
 import re
@@ -525,7 +526,7 @@ class InferenceClient:
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:8081",
+        base_url: str = GPU_MASTER_URL,
         *,
         timeout_sec: float = 300.0,
         model: str | None = None,

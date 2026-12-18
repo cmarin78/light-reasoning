@@ -16,6 +16,7 @@ is never delayed.
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL, WORKER_MODEL
 import asyncio
 import json
 import logging
@@ -37,10 +38,10 @@ __all__ = [
 ]
 
 #: Base URL of the CPU worker pool that hosts the critic.
-DEFAULT_CRITIC_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_CRITIC_URL: Final[str] = CPU_WORKER_URL
 
 #: Model served by the CPU worker pool.
-DEFAULT_CRITIC_MODEL: Final[str] = "qwen2.5-3b-instruct-q8_0"
+DEFAULT_CRITIC_MODEL: Final[str] = WORKER_MODEL
 
 #: Default budget of a review: the main stream never waits longer than this.
 DEFAULT_CRITIC_TIMEOUT_SEC: Final[float] = 0.8

@@ -18,6 +18,7 @@ happens in the background.
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL, GPU_MASTER_URL
 import hashlib
 import logging
 import os
@@ -445,7 +446,7 @@ class ChatSession:
         universe_id: str = "univ-default",
         db_path: str = "./data/kuzu_reasoning_graph",
         wal_path: str = "./data/episodic_wal.duckdb",
-        server_url: str = "http://127.0.0.1:8081",
+        server_url: str = GPU_MASTER_URL,
         offline_simulation: bool = False,
         embedder: BaseEmbedder | None = None,
     ) -> None:
@@ -496,7 +497,7 @@ class ChatSession:
         worker_url = (
             None
             if offline_simulation
-            else os.getenv("SYNAP_WORKER_URL", "http://127.0.0.1:8082")
+            else os.getenv("SYNAP_WORKER_URL", CPU_WORKER_URL)
         )
         # Single dedicated background writer thread prevents KùzuDB checkpoint
         # transaction timeouts under heavy concurrent ingestion bursts.

@@ -23,6 +23,7 @@ HNSW index) and retrieved by semantic similarity in the following turns.
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL, WORKER_MODEL
 import asyncio
 import hashlib
 import json
@@ -48,10 +49,10 @@ __all__ = [
 ]
 
 #: CPU worker pool that performs the post-session synthesis.
-DEFAULT_CONSOLIDATOR_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_CONSOLIDATOR_URL: Final[str] = CPU_WORKER_URL
 
 #: Model served by the CPU worker pool.
-DEFAULT_CONSOLIDATOR_MODEL: Final[str] = "qwen2.5-3b-instruct-q8_0"
+DEFAULT_CONSOLIDATOR_MODEL: Final[str] = WORKER_MODEL
 
 #: Budget of the synthesis call.
 DEFAULT_CONSOLIDATOR_TIMEOUT_SEC: Final[float] = 20.0

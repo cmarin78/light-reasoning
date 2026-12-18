@@ -22,6 +22,7 @@ lineage up to the fork point and isolates every later mutation.
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL, WORKER_MODEL
 import asyncio
 import hashlib
 import json
@@ -52,10 +53,10 @@ __all__ = [
 ]
 
 #: CPU worker pool that serves the branches (0 MB of GPU VRAM).
-DEFAULT_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_WORKER_URL: Final[str] = CPU_WORKER_URL
 
 #: Model served by the CPU worker pool.
-DEFAULT_BRANCH_MODEL: Final[str] = "qwen2.5-3b-instruct-q8_0"
+DEFAULT_BRANCH_MODEL: Final[str] = WORKER_MODEL
 
 #: Default number of branches explored in parallel.
 DEFAULT_BRANCH_COUNT: Final[int] = 3

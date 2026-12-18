@@ -16,6 +16,7 @@ clean while valuable dead-ends and validated concepts are preserved in KùzuDB.
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL
 import asyncio
 import hashlib
 import json
@@ -49,7 +50,7 @@ ROLE_SKEPTIC: Final[str] = "SKEPTIC"
 ROLE_EMPIRICIST: Final[str] = "EMPIRICIST"
 ROLE_EXECUTIVE: Final[str] = "EXECUTIVE"
 
-DEFAULT_DIALECTIC_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_DIALECTIC_WORKER_URL: Final[str] = CPU_WORKER_URL
 DEFAULT_DIALECTIC_MODEL: Final[str] = "models/qwen2.5-3b-instruct-q8_0.gguf"
 
 PROPOSER_SYSTEM_PROMPT: Final[str] = (

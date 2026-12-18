@@ -7,6 +7,7 @@ twice.
 
 from __future__ import annotations
 
+from inference.config import GPU_MASTER_URL
 import logging
 import threading
 
@@ -28,7 +29,7 @@ class SessionManager:
         self,
         db_path: str = "./data/kuzu_reasoning_graph",
         wal_path: str = "./data/episodic_wal.duckdb",
-        server_url: str = "http://127.0.0.1:8081",
+        server_url: str = GPU_MASTER_URL,
         offline_simulation: bool = False,
     ) -> None:
         self.db_path = db_path

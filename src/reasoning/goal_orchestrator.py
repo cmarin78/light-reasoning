@@ -8,6 +8,7 @@ or GPU master (:8081), and enforces deterministic filesystem assertions
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL, GATEWAY_URL, GPU_MASTER_URL, MAIN_MODEL, WORKER_MODEL
 import concurrent.futures
 import json
 import logging
@@ -22,9 +23,9 @@ import urllib.request
 
 logger = logging.getLogger("synap.reasoning.goal_orchestrator")
 
-DEFAULT_MASTER_URL: Final[str] = "http://127.0.0.1:8081"
-DEFAULT_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
-DEFAULT_GATEWAY_URL: Final[str] = "http://127.0.0.1:8000"
+DEFAULT_MASTER_URL: Final[str] = GPU_MASTER_URL
+DEFAULT_WORKER_URL: Final[str] = CPU_WORKER_URL
+DEFAULT_GATEWAY_URL: Final[str] = GATEWAY_URL
 
 #: Observed throughput of the GPU master (14B) in tokens per second.
 DEFAULT_GPU_SPEED: Final[float] = 38.0
@@ -255,7 +256,7 @@ class GoalOrchestrator(PlanningMixin, VerificationMixin):
 
         is_gpu = (target_url == self.master_url)
         model_name = (
-            "Qwen2.5-14B-Instruct-Q4_K_M" if is_gpu else "qwen2.5-3b-instruct-q8_0"
+            MAIN_MODEL if is_gpu else WORKER_MODEL
         )
 
         max_tokens = 8192 if is_gpu else 7168
@@ -397,7 +398,7 @@ class GoalOrchestrator(PlanningMixin, VerificationMixin):
         deficit = max(0, task.min_words - words)
 
         audit_payload = {
-            "model": "Qwen2.5-14B-Instruct-Q4_K_M",
+            "model": MAIN_MODEL,
             "messages": [
                 {
                     "role": "system",
@@ -483,7 +484,7 @@ class GoalOrchestrator(PlanningMixin, VerificationMixin):
 
         is_gpu = (target_url == self.master_url)
         model_name = (
-            "Qwen2.5-14B-Instruct-Q4_K_M" if is_gpu else "qwen2.5-3b-instruct-q8_0"
+            MAIN_MODEL if is_gpu else WORKER_MODEL
         )
         max_tokens = 8192 if is_gpu else 7168
         payload = {
