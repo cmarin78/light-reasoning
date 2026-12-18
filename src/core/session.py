@@ -82,6 +82,25 @@ def build_temporal_anchor(now: datetime | None = None) -> str:
     )
 
 
+#: Machine-generated grounding prefix the gateway prepends to every turn.
+_TEMPORAL_ANCHOR_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:\[ANCLAJE TEMPORAL:[^\]]*\]\s*)+"
+)
+
+
+def strip_temporal_anchor(text: str) -> str:
+    """Return the user text without the injected temporal anchor.
+
+    The anchor grounds the model in the current date; it is not part of the
+    question. Feeding it to the semantic retrieval dilutes the query embedding
+    and collapses the cross-encoder scores of every candidate, which silently
+    drops the seeds of the cross-universe dead-end transfer.
+    """
+    if not _TEMPORAL_ANCHOR_PATTERN.match(text):
+        return text
+    return _TEMPORAL_ANCHOR_PATTERN.sub("", text).strip()
+
+
 __all__ = [
     "SYSTEM_MANIFEST",
     "BaseEmbedder",
@@ -91,6 +110,7 @@ __all__ = [
     "OnnxEmbedder",
     "PreparedTurn",
     "build_embedder",
+    "strip_temporal_anchor",
 ]
 
 logger = logging.getLogger("synap.core.session")
@@ -978,18 +998,24 @@ class ChatSession:
         monitor = self.monitor_for(target)
         started = time.perf_counter()
         degraded_stages: list[str] = []
+        # The gateway prepends machine metadata (the temporal anchor) to the
+        # turn: only the question itself may feed the semantic retrieval, or
+        # the diluted query loses every seed below the reranker threshold.
+        semantic_query = strip_temporal_anchor(user_text) or user_text
 
         retrieval_started = time.perf_counter()
         # Multi-entity retrieval: when a question mentions several distinct
         # entities, the stack searches each entity sub-query so a single
         # averaged sentence embedding cannot drown out secondary entities.
-        subqueries = _extract_entity_subqueries(user_text)
+        subqueries = _extract_entity_subqueries(semantic_query)
         retrieved = self.retrieval.retrieve(
-            user_text, top_k=RETRIEVAL_TOP_K, subqueries=subqueries
+            semantic_query, top_k=RETRIEVAL_TOP_K, subqueries=subqueries
         )
         # The cross-encoder re-scores the retrieved concepts against the
         # question (and extracted entity sub-queries) and prunes spurious nodes.
-        ranked = self.retrieval.rerank_concepts(user_text, retrieved, subqueries=subqueries)
+        ranked = self.retrieval.rerank_concepts(
+            semantic_query, retrieved, subqueries=subqueries
+        )
         seed_scores = {key: score for key, score in ranked}
         retrieval_ms = (time.perf_counter() - retrieval_started) * 1000.0
         if retrieval_ms > FAST_PATH_RETRIEVAL_LIMIT_MS:
@@ -1010,7 +1036,7 @@ class ChatSession:
         activated_candidates = [str(item["node_id"]) for item in activated]
         candidates = list(dict.fromkeys(seed_candidates + activated_candidates))
         transfer = self.multiverse.transfer_context(
-            target, candidates, include_local=True, user_text=user_text
+            target, candidates, include_local=True, user_text=semantic_query
         )
         transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
         if transfer_ms > FAST_PATH_TRANSFER_LIMIT_MS:
@@ -1031,13 +1057,13 @@ class ChatSession:
         else:
             wal_snippets = 3
         hydrated_wal = self._hydrate_evicted_wal_snippets(
-            target, user_text, subqueries, buffer_turns, max_snippets=wal_snippets
+            target, semantic_query, subqueries, buffer_turns, max_snippets=wal_snippets
         )
         hydrated_epochs: list[dict[str, Any]] = []
         if self._fast_path_budget_spent(started):
             degraded_stages.append("epoch_hydration")
         else:
-            hydrated_epochs = self._hydrate_epoch_summaries(target, user_text, limit=10)
+            hydrated_epochs = self._hydrate_epoch_summaries(target, semantic_query, limit=10)
         extra_context = hydrated_epochs + hydrated_wal
         warning_by_id = {
             str(w.get("concept_id", "")): w

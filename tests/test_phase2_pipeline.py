@@ -22,7 +22,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 import core.session as session_module  # noqa: E402
-from core.session import ChatSession, LocalHashEmbedder  # noqa: E402
+from core.session import ChatSession, LocalHashEmbedder, build_temporal_anchor  # noqa: E402
 from pipeline.async_worker import AsyncExtractionPipeline  # noqa: E402
 from pipeline.eviction_monitor import EvictionMonitor, HeuristicTokenCounter  # noqa: E402
 from pipeline.hebbian_decay import HebbianDecayEngine, updated_weight  # noqa: E402
@@ -864,6 +864,64 @@ def test_prepare_turn_records_a_stage_over_its_limit(
 
     assert "activation" in prepared.degraded_stages
     assert prepared.prompt
+
+
+# ----------------------------------------------------------------------
+# Cross-universe dead-end transfer through the fast path
+# ----------------------------------------------------------------------
+def test_temporal_anchor_never_hides_a_cross_universe_dead_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A matching question warns about another universe's dead end.
+
+    The gateway prefixes every turn with its temporal anchor. That metadata is
+    grounding for the prompt, not part of the question: if it reaches the
+    semantic retrieval and the cross-encoder it dilutes the query until the
+    dead-end seed is pruned, and the cross-universe warning silently vanishes.
+    """
+    with _budget_session(tmp_path, "anchor-dead-end") as session:
+        session.multiverse.start_session("u-origin", "Origin")
+        session.graph.upsert_concept(
+            "global_database_lock",
+            "Sincronizacion con lock global en base de datos",
+            "failure",
+            "FAILED_DEAD_END",
+            2.0,
+        )
+        session.multiverse.record_failure(
+            "u-origin",
+            "global_database_lock",
+            "Prohibited dead-end: global database lock",
+            "Provoca contencion catastrofica de hilos y serializacion forzada.",
+            penalty_weight=2.0,
+        )
+        session.retrieval.reindex_concepts()
+
+        plain = "Quiero implementar sincronizacion con lock global en la base de datos"
+        anchored = f"{build_temporal_anchor()}\n{plain}"
+
+        seen: list[str] = []
+        original_rerank = session.retrieval.rerank_concepts
+
+        def _spy(
+            query: str,
+            candidates: list[tuple[str, float]],
+            subqueries: tuple[str, ...] = (),
+        ) -> list[tuple[str, float]]:
+            seen.append(query)
+            return original_rerank(query, candidates, subqueries=subqueries)
+
+        monkeypatch.setattr(session.retrieval, "rerank_concepts", _spy)
+
+        prepared = session.prepare_turn(anchored)
+
+    assert seen == [plain], "the temporal anchor must not reach the semantic reranker"
+    warned = {str(w.get("concept_id")): w for w in prepared.warnings}
+    assert "global_database_lock" in warned, (
+        f"expected the cross-universe dead-end warning, got {prepared.warnings}"
+    )
+    assert float(warned["global_database_lock"]["penalty_weight"]) >= 1.8
+    assert warned["global_database_lock"]["origin_universe_id"] == "u-origin"
 
 
 # ----------------------------------------------------------------------
