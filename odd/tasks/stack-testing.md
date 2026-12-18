@@ -229,3 +229,8 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   Verified with `node --check` and the DOM-stub harness on both entries.
   467 tests: 466 passed; the reranker latency check is load-sensitive.
   `mypy` clean, `ael` 0 findings.
+- **L26** T14 (next increment): `modules/streaming.js` owns `detectLoop`;
+  app.js imports it and the gateway asset test covers it. Verified with
+  `node --check`, inline Node assertions on the moved function (empty, short
+  and normal text false; repeated lines and a periodic tail true) and the
+  DOM-stub harness on both entries. 467 passed, `mypy` clean, `ael` 0 findings.
