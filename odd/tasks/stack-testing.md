@@ -163,3 +163,11 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   uses it; an explicit `request.tools` still wins. 7 tests in
   `tests/test_tool_selection.py`; 458 passed, 78.38% coverage, `mypy` clean,
   `ael` 0 findings; the live cognitive battery passes after a gateway restart.
+- **L18** T12: the gateway `/api/cluster/status` now reports a `routing`
+  section: the weighted-fair-queueing policy, the GPU/CPU weights and shares
+  (38 vs 10 tok/s over 4 CPU slots: 48.7% / 51.3%), the live prefix-cache hit
+  rate (0.773 on the running stack) and the recent per-turn dispatch decisions
+  recorded by a process-wide `RoutingLedger` (each `ThroughputDispatcher.acquire`
+  appends one). `probe_prefix_cache` takes a timeout so a status probe never
+  blocks. 4 unit tests plus 1 gateway endpoint test; 463 passed, 78.45%
+  coverage, `mypy` clean, `ael` 0 findings.

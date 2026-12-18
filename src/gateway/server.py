@@ -1113,6 +1113,24 @@ def create_app(
         except Exception:
             cpu_ok = False
 
+        from reasoning.goal_orchestrator import (
+            DEFAULT_CPU_SPEED,
+            DEFAULT_GPU_SPEED,
+            probe_prefix_cache,
+            routing_status,
+        )
+
+        routing = routing_status(
+            "http://127.0.0.1:8081",
+            "http://127.0.0.1:8082",
+            max_workers=4,
+            gpu_speed=DEFAULT_GPU_SPEED,
+            cpu_speed=DEFAULT_CPU_SPEED,
+            prefix_cache_probe=lambda: probe_prefix_cache(
+                ("http://127.0.0.1:8081", "http://127.0.0.1:8082"), timeout=1.0
+            ),
+        )
+
         return {
             "gpu_master": {
                 "endpoint": "http://127.0.0.1:8081",
@@ -1127,6 +1145,7 @@ def create_app(
                 "device": "AMD Ryzen 9 9950X (4 slots, DDR5)",
                 "slots": cpu_slots,
             },
+            "routing": routing,
         }
 
     register_chat_routes(app, session_manager)

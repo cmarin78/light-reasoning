@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
+from typing import Final
 
 
 @dataclass
@@ -21,6 +22,57 @@ class DispatchSlot:
     deficit: float = 0.0
     speed_tok_s: float = 0.0
 
+
+@dataclass(frozen=True)
+class RoutingDecision:
+    """One per-turn dispatch decision of the hybrid pool."""
+
+    turn: int
+    slot_id: int
+    slot_name: str
+    endpoint_url: str
+    is_gpu: bool
+    weight: float
+
+
+class RoutingLedger:
+    """Bounded, thread-safe record of the dispatch decisions.
+
+    A goal runs in its own thread, so the gateway status endpoint can only
+    expose how turns were routed through a shared ledger.
+    """
+
+    def __init__(self, capacity: int = 32) -> None:
+        self._lock = threading.Lock()
+        self._capacity = max(1, capacity)
+        self._decisions: list[RoutingDecision] = []
+
+    def record(self, decision: RoutingDecision) -> None:
+        """Append one decision, dropping the oldest beyond the capacity."""
+        with self._lock:
+            self._decisions.append(decision)
+            del self._decisions[: -self._capacity]
+
+    def last(self) -> RoutingDecision | None:
+        """Return the most recent decision, if any."""
+        with self._lock:
+            return self._decisions[-1] if self._decisions else None
+
+    def recent(self, limit: int = 5) -> list[RoutingDecision]:
+        """Return the last ``limit`` decisions, oldest first."""
+        with self._lock:
+            return self._decisions[-max(1, limit) :]
+
+    def clear(self) -> None:
+        """Forget every recorded decision."""
+        with self._lock:
+            self._decisions.clear()
+
+
+#: Process-wide ledger read by the gateway status endpoint.
+ROUTING_LEDGER: Final[RoutingLedger] = RoutingLedger()
+
+
 class ThroughputDispatcher:
     """Weighted dispatcher for the hybrid GPU/CPU pool.
 
@@ -34,7 +86,11 @@ class ThroughputDispatcher:
     GPU master never idles with work waiting.
     """
 
-    def __init__(self, slots: list[DispatchSlot]) -> None:
+    def __init__(
+        self,
+        slots: list[DispatchSlot],
+        ledger: RoutingLedger | None = None,
+    ) -> None:
         self._slots: dict[int, DispatchSlot] = {slot.slot_id: slot for slot in slots}
         self._pending: list[GoalTask] = []
         self._inflight = 0
@@ -42,6 +98,8 @@ class ThroughputDispatcher:
         self._cv = threading.Condition(self._lock)
         self._gpu_tasks = 0
         self._cpu_tasks = 0
+        self._ledger = ledger if ledger is not None else ROUTING_LEDGER
+        self._turn = 0
 
     @property
     def slots(self) -> list[DispatchSlot]:
@@ -92,6 +150,17 @@ class ThroughputDispatcher:
                         self._gpu_tasks += 1
                     else:
                         self._cpu_tasks += 1
+                    self._turn += 1
+                    self._ledger.record(
+                        RoutingDecision(
+                            turn=self._turn,
+                            slot_id=slot.slot_id,
+                            slot_name=slot.name,
+                            endpoint_url=slot.endpoint_url,
+                            is_gpu=slot.is_gpu,
+                            weight=slot.weight,
+                        )
+                    )
                     return task, slot
                 if not self._pending and self._inflight == 0:
                     return None

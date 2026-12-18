@@ -496,6 +496,17 @@ def test_graph_stats_endpoint() -> None:
     assert "correlation_edges" in payload
 
 
+def test_cluster_status_reports_the_routing() -> None:
+    """GET /api/cluster/status must expose the routing decision inputs."""
+    status, _headers, body = _request("GET", "/api/cluster/status")
+    assert status == 200
+    routing = json.loads(body)["routing"]
+    assert routing["policy"] == "weighted-fair-queueing"
+    assert routing["gpu_master"]["weight"] > routing["cpu_pool"]["weight"]
+    assert 0.0 <= routing["prefix_cache_hit_rate"] <= 1.0
+    assert isinstance(routing["recent_decisions"], list)
+
+
 def test_chat_completions_streams_sse() -> None:
     """POST /v1/chat/completions must stream the OpenAI SSE protocol."""
     status, headers, body = _request(

@@ -14,7 +14,7 @@ import logging
 from pathlib import Path
 import threading
 import time
-from typing import Callable, Final, Sequence
+from typing import Any, Callable, Final, Sequence
 
 from .adversarial_critic import AdversarialCritic
 from .mcts_planner import MCTSPlanner
@@ -54,18 +54,19 @@ SHARED_SYSTEM_PROMPT: Final[str] = (
 )
 
 
-def probe_prefix_cache(base_urls: Sequence[str]) -> float:
+def probe_prefix_cache(base_urls: Sequence[str], timeout: float = 5.0) -> float:
     """Return the prefix-cache hit rate of the given llama-server endpoints.
 
     The rate is ``cached / (cached + freshly processed)`` prompt tokens, read
-    from the Prometheus counters each server exposes.
+    from the Prometheus counters each server exposes. The timeout bounds a
+    status probe: telemetry must never block a request.
     """
     cached_total = 0.0
     processed_total = 0.0
     for base_url in base_urls:
         try:
             request = urllib.request.Request(f"{base_url.rstrip('/')}/metrics")
-            with urllib.request.urlopen(request, timeout=5) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 body = response.read().decode("utf-8", "replace")
         except Exception as exc:  # noqa: BLE001 - telemetry must never break a run
             logger.debug("prefix cache probe failed for %s: %s", base_url, exc)
@@ -92,6 +93,60 @@ def _metric_value(line: str) -> float:
         return 0.0
 
 
+def routing_status(
+    master_url: str = DEFAULT_MASTER_URL,
+    worker_url: str = DEFAULT_WORKER_URL,
+    *,
+    max_workers: int = 4,
+    gpu_speed: float = DEFAULT_GPU_SPEED,
+    cpu_speed: float = DEFAULT_CPU_SPEED,
+    prefix_cache_probe: Callable[[], float] | None = None,
+    ledger: RoutingLedger | None = None,
+) -> dict[str, Any]:
+    """Describe how a turn is routed between the GPU master and the CPU pool.
+
+    The dispatch is weighted fair queueing: the GPU master and every CPU slot
+    carry a weight proportional to their observed throughput. The prefix-cache
+    probe is injected so a status endpoint can bound its timeout and a test can
+    avoid the network.
+    """
+    slots = max(1, int(max_workers))
+    total_weight = float(gpu_speed) + float(cpu_speed) * slots
+    probe = prefix_cache_probe or (
+        lambda: probe_prefix_cache((master_url, worker_url))
+    )
+    decisions = (ledger if ledger is not None else ROUTING_LEDGER).recent(5)
+    return {
+        "policy": "weighted-fair-queueing",
+        "gpu_master": {
+            "endpoint": master_url,
+            "weight": float(gpu_speed),
+            "share": round(float(gpu_speed) / total_weight, 4) if total_weight else 0.0,
+        },
+        "cpu_pool": {
+            "endpoint": worker_url,
+            "slots": slots,
+            "weight": float(cpu_speed),
+            "share": (
+                round(float(cpu_speed) * slots / total_weight, 4)
+                if total_weight
+                else 0.0
+            ),
+        },
+        "prefix_cache_hit_rate": round(float(probe()), 4),
+        "recent_decisions": [
+            {
+                "turn": decision.turn,
+                "slot": decision.slot_name,
+                "endpoint": decision.endpoint_url,
+                "is_gpu": decision.is_gpu,
+                "weight": decision.weight,
+            }
+            for decision in decisions
+        ],
+    }
+
+
 
 
 
@@ -101,6 +156,8 @@ def _metric_value(line: str) -> float:
 from reasoning.goal.dispatch import (
     DispatchSlot as DispatchSlot,
     GoalTask as GoalTask,
+    ROUTING_LEDGER as ROUTING_LEDGER,
+    RoutingLedger as RoutingLedger,
     ThroughputDispatcher as ThroughputDispatcher,
     WorkerSlotState as WorkerSlotState,
 )
