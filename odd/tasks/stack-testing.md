@@ -314,3 +314,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   sidebar on a narrow viewport, an unknown active universe falls back to the
   first) and the DOM-stub harness on both entries. 467 passed, `mypy` clean,
   `ael` 0 findings.
+- **L37** T14 (next increment, the biggest so far): `modules/thread-list.js`
+  owns the thread list rendering behind `createThreadList({el, state,
+  escapeHtml, highlightText, groupThreads, searchThreads, selectThread,
+  deleteThread})` (161 lines); app.js keeps the instantiation and the call
+  sites. The gateway asset test covers it. Verified with `node --check`,
+  inline Node assertions (list cleared, empty-state message, search branch
+  with its count and empty message, clear-button visibility) and the DOM-stub
+  harness on both entries. 467 tests: 466 passed (the reranker latency check
+  is load-sensitive). `mypy` clean, `ael` 0 findings.
