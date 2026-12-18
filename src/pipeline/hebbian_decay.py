@@ -21,6 +21,7 @@ import math
 import threading
 from typing import Any, Final, Mapping
 
+from storage.graph.penalty import clamp
 from storage.ports import GraphStore
 
 __all__ = ["HebbianDecayEngine", "updated_weight", "MS_PER_HOUR"]
@@ -118,7 +119,7 @@ class HebbianDecayEngine:
                 if raw < self.prune_threshold:
                     pruned.append((source_id, target_id))
                     continue
-                bounded = min(MAX_EDGE_WEIGHT, max(MIN_EDGE_WEIGHT, raw))
+                bounded = clamp(raw, MIN_EDGE_WEIGHT, MAX_EDGE_WEIGHT)
                 updates.append(
                     {
                         "source_id": source_id,

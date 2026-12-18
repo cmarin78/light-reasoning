@@ -7,6 +7,8 @@ import re
 import unicodedata
 from typing import Any, Final, Sequence
 
+from storage.graph.penalty import reinforced_penalty
+
 logger = logging.getLogger("synap.mcp.record_dead_end")
 
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_]+")
@@ -108,7 +110,7 @@ def record_dead_end(
     if not clean_rationale:
         return {"status": "error", "error": "rationale cannot be empty"}
 
-    penalty = max(1.0, min(float(penalty_weight), 3.0))
+    penalty = reinforced_penalty(0.0, penalty_weight)
     concept_id = _slugify(clean_name)
     triggers = _extract_triggers(clean_name, clean_rationale, trigger_keywords)
 

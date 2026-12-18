@@ -8,12 +8,12 @@ from typing import Any, Mapping
 
 from .base import GraphPrimitives
 from .constants import (
-    DEAD_END_GAMMA,
     FRONTIER_MIN_ACTIVATION,
     STATE_FAILED_DEAD_END,
     STATE_SUPERSEDED,
     SUPERSEDED_GAMMA,
 )
+from .penalty import suppression
 
 
 class ActivationGraphMixin(GraphPrimitives):
@@ -115,13 +115,13 @@ class ActivationGraphMixin(GraphPrimitives):
             next_frontier: set[str] = set()
             for target_id, energy in incoming.items():
                 name, state, penalty = new_metadata[target_id]
-                gamma = 0.0
+                penalty_energy = 0.0
                 if state == STATE_FAILED_DEAD_END:
-                    gamma = DEAD_END_GAMMA
+                    penalty_energy = suppression(penalty)
                 elif state == STATE_SUPERSEDED:
-                    gamma = SUPERSEDED_GAMMA
+                    penalty_energy = SUPERSEDED_GAMMA * penalty
                 prior = activation.get(target_id, 0.0)
-                value = prior + energy - gamma * penalty
+                value = prior + energy - penalty_energy
                 activation[target_id] = 1.0 / (1.0 + math.exp(-value))
                 metadata[target_id] = (name, state, penalty)
                 if state == STATE_FAILED_DEAD_END:

@@ -34,12 +34,12 @@ from .graph.queries import QueryGraphMixin
 from .graph.concepts import ConceptGraphMixin
 from .graph.curiosity import CuriosityGraphMixin
 from .graph.dead_ends import DeadEndGraphMixin
+from .graph.penalty import DEAD_END_GAMMA as DEAD_END_GAMMA
 from .graph.procedural import ProceduralGraphMixin
 from .graph.universes import UniverseGraphMixin
 from .graph.user_identity import UserIdentityGraphMixin
 
 from .graph.constants import BASE_ACTIVATION_SCORE as BASE_ACTIVATION_SCORE
-from .graph.constants import DEAD_END_GAMMA as DEAD_END_GAMMA
 from .graph.constants import FRONTIER_MIN_ACTIVATION as FRONTIER_MIN_ACTIVATION
 from .graph.constants import NODE_TABLES as NODE_TABLES
 from .graph.constants import REL_TABLES as REL_TABLES

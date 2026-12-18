@@ -117,3 +117,10 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   consolidate to one. 4 new tests in `tests/test_user_learning_and_identity.py`;
   440 tests: 439 passed, the live gateway health latency check (load-sensitive)
   passes alone in 0.11 s. Coverage 78.16%, `mypy` clean, `ael` 0 findings.
+- **L13** T7: `storage.graph.penalty` is now the single route of dead-end
+  penalties. Every writer (`record_dead_end`, cross-universe propagation)
+  reinforces monotonically inside one bounded range, the activation walk
+  subtracts `suppression(penalty)`, and the Hebbian decay clamps its synaptic
+  weights with the same `clamp` helper. `DEAD_END_GAMMA` has one definition.
+  5 tests in `tests/test_penalty_ledger.py`; 445 passed, 78.22% coverage,
+  `mypy` clean, `ael` 0 findings.

@@ -19,6 +19,7 @@ import time
 import unicodedata
 from typing import Any, Final
 
+from storage.graph.penalty import reinforced_penalty
 from storage.ports import GraphStore
 
 __all__ = ["DeadEndPropagator", "DEAD_END_MARKER", "DEAD_END_STATE"]
@@ -67,7 +68,9 @@ class DeadEndPropagator:
         if concept is None:
             raise ValueError(f"unknown concept: {concept_id}")
 
-        effective_penalty = max(float(concept["penalty_weight"]), float(penalty_weight))
+        effective_penalty = reinforced_penalty(
+            float(concept["penalty_weight"]), float(penalty_weight)
+        )
         self.kuzu_engine.set_concept_state(
             concept_id, DEAD_END_STATE, effective_penalty
         )
