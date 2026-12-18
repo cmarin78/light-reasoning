@@ -211,3 +211,9 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   (`OK app.js`, `OK voice.js`) plus the gateway asset tests. 467 tests:
   466 passed; the reranker latency check is load-sensitive. `mypy` clean,
   `ael` 0 findings.
+- **L23** T14 (next increment): `modules/threads.js` also owns the thread sync
+  helpers (`fetchThread(threadId, universeId)`, `syncThreadToServer`,
+  `deleteThreadOnServer`) and `groupThreads(threads)`; app.js keeps no thread
+  storage or sync code, only its call sites. Verified with `node --check` and
+  the DOM-stub harness on both entries. 467 tests: 466 passed (the reranker
+  latency check is load-sensitive); `mypy` clean, `ael` 0 findings.

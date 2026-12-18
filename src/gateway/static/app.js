@@ -1,5 +1,5 @@
 import { escapeHtml, renderMarkdown } from "./modules/markdown.js";
-import { int, loadStoredThreads, normalizeMessage, saveStoredThreads, threadTitle } from "./modules/threads.js";
+import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads, normalizeMessage, saveStoredThreads, syncThreadToServer, threadTitle } from "./modules/threads.js";
 
 (function () {
   "use strict";
@@ -234,7 +234,7 @@ import { int, loadStoredThreads, normalizeMessage, saveStoredThreads, threadTitl
       for (const summary of remote) {
         const known = state.threads.some(function (thread) { return thread.id === summary.id; });
         if (known) continue;
-        const full = await fetchThread(summary.id);
+        const full = await fetchThread(summary.id, state.universe);
         if (full) {
           state.threads.push(full);
         } else {
@@ -253,60 +253,6 @@ import { int, loadStoredThreads, normalizeMessage, saveStoredThreads, threadTitl
       renderThreads();
     } catch (error) {
       /* the local cache stays authoritative while the gateway is unreachable */
-    }
-  }
-
-  async function fetchThread(threadId) {
-    try {
-      const response = await fetch("/api/threads/" + encodeURIComponent(threadId), {
-        headers: { Accept: "application/json" },
-      });
-      if (!response.ok) return null;
-      const payload = await response.json();
-      if (!payload || !Array.isArray(payload.messages)) return null;
-      return {
-        id: String(payload.id || threadId),
-        universe_id: String(payload.universe_id || state.universe),
-        title: String(payload.title || "New chat"),
-        messages: payload.messages.map(normalizeMessage),
-        created_at: int(payload.created_at),
-        updated_at: int(payload.updated_at),
-      };
-    } catch (error) {
-      return null;
-    }
-  }
-
-  async function syncThreadToServer(thread) {
-    // An empty conversation is a local scratch pad: it is not pushed to the
-    // shared store, so the server keeps only real conversations.
-    if (!thread || !Array.isArray(thread.messages) || !thread.messages.length) return;
-    try {
-      await fetch("/api/threads", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: thread.id,
-          universe_id: thread.universe_id,
-          title: thread.title,
-          messages: thread.messages,
-          created_at: thread.created_at,
-          updated_at: thread.updated_at,
-        }),
-      });
-    } catch (error) {
-      /* the local cache keeps the conversation until the gateway returns */
-    }
-  }
-
-  async function deleteThreadOnServer(threadId) {
-    try {
-      await fetch("/api/threads/" + encodeURIComponent(threadId), {
-        method: "DELETE",
-        headers: { Accept: "application/json" },
-      });
-    } catch (error) {
-      /* the deletion is retried on the next synchronisation */
     }
   }
 
@@ -373,20 +319,6 @@ import { int, loadStoredThreads, normalizeMessage, saveStoredThreads, threadTitl
     renderThreads();
     renderConversation();
     if (window.innerWidth <= 860) toggleSidebar(false);
-  }
-
-  function groupThreads() {
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const startOfYesterday = startOfToday - 86400000;
-    const groups = { Today: [], Yesterday: [], Previous: [] };
-    state.threads.forEach(function (thread) {
-      const stamp = thread.updated_at || thread.created_at || 0;
-      if (stamp >= startOfToday) groups.Today.push(thread);
-      else if (stamp >= startOfYesterday) groups.Yesterday.push(thread);
-      else groups.Previous.push(thread);
-    });
-    return groups;
   }
 
   function highlightText(text, query) {
@@ -550,7 +482,7 @@ import { int, loadStoredThreads, normalizeMessage, saveStoredThreads, threadTitl
       el.threadCount.textContent = count ? count + (count === 1 ? " chat" : " chats") : "";
     }
 
-    const groups = groupThreads();
+    const groups = groupThreads(state.threads);
     let rendered = 0;
     ["Today", "Yesterday", "Previous"].forEach(function (label) {
       const items = groups[label];
