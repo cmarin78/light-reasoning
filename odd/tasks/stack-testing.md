@@ -489,3 +489,17 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   (code fences stripped, text sent with lang es, one playback, blank text
   ignored) and the DOM-stub harness on both entries. 467 passed, `mypy` clean,
   `ael` 0 findings.
+- **L56** T14 (next increment, 85 lines): `modules/turn-sender.js` owns `send`
+  behind `createTurnSender({...})` with the command dispatch, thread
+  bookkeeping and streaming; app.js instantiates it and forwards the four call
+  sites. The behavioral assertion surfaced two real regressions left by earlier
+  global renames inside `send`: `attachments.renderAttachmentPreview()` was
+  called on the array (a TypeError on every turn) and
+  `threadList.renderThreads()` / `commandCards.*` / `conversationRenderer.*`
+  leaked into the function. Both fixed before committing; the factory receives
+  `renderAttachmentPreview` explicitly. The gateway asset test covers the
+  module. Verified with `node --check`, the inline Node assertion (no-op on
+  empty and while streaming, /help dispatch without chat streaming,
+  bookkeeping, menu hide, preview refresh, /clear re-render, a normal turn
+  streams) and the DOM-stub harness on both entries. 467 tests: 466 passed;
+  the reranker latency check is load-sensitive. `mypy` clean, `ael` 0 findings.

@@ -9,6 +9,7 @@ import { createComposer } from "./modules/composer.js";
 import { createConversationRenderer } from "./modules/conversation.js";
 import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
 import { createSpeechOutput } from "./modules/speech-output.js";
+import { createTurnSender } from "./modules/turn-sender.js";
 import { createStatusRefresher } from "./modules/status.js";
 import { createShellController } from "./modules/shell.js";
 import { renderToolCall, updateToolCall } from "./modules/tool-render.js";
@@ -668,91 +669,28 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
 
   setInterval(statusRefresher.refreshClusterStatus, 8000);
 
-  async function send(text) {
-    if (state.streaming || (!text.trim() && !state.pendingAttachments.length)) return;
+  const turnSender = createTurnSender({
+    activeThread,
+    attachments,
+    composer,
+    createThread,
+    el,
+    messageNodeRenderer,
+    renderAttachmentPreview: attachments.renderAttachmentPreview,
+    renderConversation: conversationRenderer.renderConversation,
+    renderThreads: threadList.renderThreads,
+    saveThreads,
+    showClusterStatus: commandCards.showClusterStatus,
+    showGraphStats: commandCards.showGraphStats,
+    showHelpCard: commandCards.showHelpCard,
+    slashMenu,
+    state,
+    streamAssistantTurn,
+    streamGoalTurn: goalStream.streamGoalTurn,
+    syncThreadToServer,
+    threadTitle,
+  });
 
-    const attachments = state.pendingAttachments.slice();
-    state.pendingAttachments = [];
-    attachments.renderAttachmentPreview();
-
-    let thread = activeThread();
-    if (!thread) {
-      thread = createThread();
-    }
-
-    let promptWithAttachments = text.trim();
-    if (attachments.length) {
-      const parts = [];
-      attachments.forEach(function (att) {
-        if (att.file_type === "image") {
-          let imgBlock = "[Attached Image: " + att.file_path + " (" + att.filename + ")]";
-          if (att.content_snippet && att.content_snippet.trim()) {
-            imgBlock += "\n[Extracted Text via OCR]:\n```\n" + att.content_snippet.trim() + "\n```";
-          }
-          parts.push(imgBlock);
-        } else if (att.file_type === "text") {
-          parts.push("[Attached File: " + att.filename + "]\n```\n" + (att.content_snippet || "") + "\n```");
-        } else {
-          parts.push("[Attached File: " + att.file_path + " (" + att.filename + ")]");
-        }
-      });
-      const defaultInstruction = "Por favor analiza y describe detalladamente el contenido de los archivos adjuntos.";
-      promptWithAttachments = parts.join("\n\n") + "\n\n" + (text.trim() || defaultInstruction);
-    }
-
-    const userMessage = {
-      role: "user",
-      content: promptWithAttachments,
-      display_content: text.trim() || (attachments.length ? "Analizar archivo(s) adjunto(s)" : ""),
-      attachments: attachments,
-      telemetry: null,
-    };
-    thread.messages.push(userMessage);
-    const initialTitle = text || (attachments[0] && attachments[0].filename) || "Attached file";
-    thread.title = thread.title === "New chat" ? threadTitle(initialTitle) : thread.title;
-    thread.updated_at = Date.now();
-    state.messages = thread.messages;
-    saveThreads();
-    syncThreadToServer(thread);
-    threadList.renderThreads();
-
-    el.empty.style.display = "none";
-    const userNode = messageNodeRenderer.messageNode(userMessage, thread.messages.length - 1);
-    el.threadView.appendChild(userNode);
-
-    const assistant = {
-      role: "assistant",
-      content: "",
-      warnings: [],
-      telemetry: null,
-      finish_reason: null,
-      stopped_reason: null,
-    };
-    thread.messages.push(assistant);
-    const node = messageNodeRenderer.messageNode(assistant, thread.messages.length - 1);
-    el.threadView.appendChild(node);
-
-    el.prompt.value = "";
-    composer.autoGrow();
-    slashMenu.hide();
-
-    const trimmedCmd = text.trim();
-    if (trimmedCmd.startsWith("/goal")) {
-      await streamGoalTurn(thread, assistant, node, trimmedCmd);
-    } else if (trimmedCmd.startsWith("/cluster")) {
-      await commandCards.showClusterStatus(thread, assistant, node);
-    } else if (trimmedCmd.startsWith("/stats")) {
-      await commandCards.showGraphStats(thread, assistant, node);
-    } else if (trimmedCmd.startsWith("/help")) {
-      commandCards.showHelpCard(thread, assistant, node);
-    } else if (trimmedCmd.startsWith("/clear")) {
-      thread.messages = [];
-      saveThreads();
-      conversationRenderer.renderConversation();
-    } else {
-      await streamAssistantTurn(thread, assistant, node);
-    }
-  }
 
   function generationBudget() {
     const value = parseInt(el.lengthPreset.value, 10);
@@ -761,7 +699,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
 
   function continueGeneration(thread) {
     if (state.streaming) return;
-    send("Continue exactly where you stopped, without repeating the text you already produced.");
+    turnSender.send("Continue exactly where you stopped, without repeating the text you already produced.");
   }
 
   const frameHandler = createFrameHandler({
@@ -799,7 +737,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      send(el.prompt.value);
+      turnSender.send(el.prompt.value);
     }
   });
 
@@ -814,14 +752,14 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       if (state.controller) state.controller.abort();
       return;
     }
-    send(el.prompt.value);
+    turnSender.send(el.prompt.value);
   });
 
   Array.prototype.forEach.call(el.chips.children, function (chip) {
     chip.addEventListener("click", function () {
       el.prompt.value = chip.textContent;
       composer.autoGrow();
-      send(chip.textContent);
+      turnSender.send(chip.textContent);
     });
   });
 

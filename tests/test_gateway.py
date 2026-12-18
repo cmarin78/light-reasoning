@@ -453,6 +453,7 @@ def test_static_assets_are_served() -> None:
         "modules/thread-list.js",
         "modules/threads.js",
         "modules/tool-render.js",
+        "modules/turn-sender.js",
         "modules/universe-list.js",
         "modules/vision-scanner.js",
         "modules/voice-settings.js",
