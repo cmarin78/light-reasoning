@@ -28,6 +28,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -558,6 +559,11 @@ class ChatSession:
         # never waits for a whole retrieval.
         self._prepare_lock = threading.Lock()
         self._state_lock = threading.RLock()
+        # Evicted turns are handed to the extraction pipeline asynchronously:
+        # the WAL write happens later, in the workers. This bounded cache keeps
+        # them searchable in the meantime so a turn is never unrecoverable just
+        # because extraction is behind.
+        self._pending_evicted: deque[tuple[str, dict[str, Any]]] = deque(maxlen=512)
         self._closed = False
 
     # ------------------------------------------------------------------
@@ -832,7 +838,33 @@ class ChatSession:
             )
         except Exception:
             return []
-        if not wal_hits:
+        # Turns evicted but not yet persisted by the extraction workers are
+        # still part of the durable intent: search the bounded pending cache
+        # with the same folded terms as the WAL query.
+        with self._state_lock:
+            pending = list(self._pending_evicted)
+        folded_terms = [term.lower() for term in dedup_terms]
+        pending_hits: list[dict[str, Any]] = []
+        for pending_universe, turn in pending:
+            if pending_universe != universe_id:
+                continue
+            content = str(turn.get("content", ""))
+            folded = "".join(
+                c
+                for c in unicodedata.normalize("NFKD", content)
+                if not unicodedata.combining(c)
+            ).lower()
+            if not any(term in folded for term in folded_terms):
+                continue
+            match = re.search(r"turn-(\d+)$", str(turn.get("id", "")))
+            pending_hits.append(
+                {
+                    "content": content,
+                    "role": str(turn.get("role", "USER")),
+                    "turn_index": int(match.group(1)) if match else 0,
+                }
+            )
+        if not pending_hits and not wal_hits:
             return []
 
         # Exclude turns still resident in Zone 3 rolling buffer (avoid duplication)
@@ -840,7 +872,11 @@ class ChatSession:
         active_contents = {str(t.get("content", ""))[:160] for t in active_turns}
         q_norm_set = {t.lower() for t in _TOKEN_PATTERN.findall(query) if len(t) >= 3}
         candidates: list[dict[str, Any]] = []
-        for hit in wal_hits:
+        seen_hits: set[str] = set()
+        for hit in pending_hits + wal_hits:
+            if str(hit.get("content", ""))[:160] in seen_hits:
+                continue
+            seen_hits.add(str(hit.get("content", ""))[:160])
             raw_content = str(hit.get("content", ""))
             if raw_content[:160] in active_contents:
                 continue
@@ -1160,6 +1196,7 @@ class ChatSession:
                 turn_id, role, content, int(time.time() * 1000), question_index
             )
         if evicted:
+            self._pending_evicted.extend((universe_id, turn) for turn in evicted)
             # Non-blocking hand-off: the pipeline digests the turns in the
             # background while the user keeps typing.
             self.pipeline.enqueue_evicted_turns(universe_id, evicted)

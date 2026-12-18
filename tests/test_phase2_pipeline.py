@@ -1053,3 +1053,42 @@ def test_extraction_failure_keeps_the_wal(
         len(wal.fetch_turns("u-loss", limit=_LOSSLESS_TURNS * 2)) == _LOSSLESS_TURNS,
         "the WAL must keep every raw turn for the idempotent retry",
     )
+
+
+# ----------------------------------------------------------------------
+# Eviction durability
+# ----------------------------------------------------------------------
+def _long_filler(index: int, words: int = 900) -> str:
+    """A long, varied background turn, like a real conversation would carry."""
+    sentences: list[str] = []
+    count = 0
+    step = 0
+    vocabulary = ("buffer", "grafo", "métrica", "ventana", "contexto", "nodo", "arista", "umbral")
+    while count < words:
+        step += 1
+        word = vocabulary[(index + step) % len(vocabulary)]
+        sentence = (
+            f"Turno de fondo {index}.{step}: el operador revisó el {word} del lote "
+            f"{index * 37 + step} y anotó que el estado {(index + step) % 11} "
+            f"permanecía estable sin incidentes."
+        )
+        sentences.append(sentence)
+        count += len(sentence.split())
+    return " ".join(sentences)
+
+
+def test_evicted_turns_are_immediately_recoverable(tmp_path: Path) -> None:
+    """An evicted turn is in the WAL and usable before extraction catches up."""
+    with _budget_session(tmp_path, "eviction_durability") as session:
+        universe = session.universe_id
+        session._record_turn("USER", "Recordá: la clave del módulo Halcón es 73-KAPPA.", universe)
+        session._record_turn("ASSISTANT", "Anotado.", universe)
+        for index in range(15):
+            session._record_turn("USER", _long_filler(index), universe)
+            session._record_turn("ASSISTANT", "Anotado el turno de fondo.", universe)
+
+        # The extraction workers have NOT been awaited: the durability of the
+        # evicted turns must not depend on them.
+        prepared = session.prepare_turn("¿Cuál es la clave del módulo Halcón?", universe)
+
+        assert "73-KAPPA" in prepared.prompt
