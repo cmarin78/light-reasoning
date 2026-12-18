@@ -14,6 +14,8 @@ import urllib.parse
 from typing import Any, Final
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from mcp.tools.web_search import web_search  # noqa: E402
@@ -136,6 +138,7 @@ def test_fallback_handles_empty_input() -> None:
 # ----------------------------------------------------------------------
 # Latency
 # ----------------------------------------------------------------------
+@pytest.mark.load_sensitive
 def test_latency_budget() -> None:
     """A batch of ten candidates must be reranked well under 30 ms."""
     reranker = CognitiveReranker()

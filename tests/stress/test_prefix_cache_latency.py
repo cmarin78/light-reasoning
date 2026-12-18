@@ -1,7 +1,10 @@
-"""TTFT (Time to First Token) and Prefix Caching Latency Verification.
+"""Formula simulation of TTFT and prefix-caching latency.
 
-Tests that byte-identical Zone 1 prefixes achieve sub-800ms TTFT, while
-simulating uncached cold prefill latencies.
+This module is a MODEL, not a measurement: ``simulate_prefill_latency_formula``
+computes TTFT from fixed throughput constants (2,200 tok/s prefill, 45 ms
+overhead) and therefore cannot detect a real regression on the hardware. The
+real warm-TTFT probe against the local llama-server lives in
+``tests/test_phase3_inference.py::test_warm_ttft_of_a_32k_prefix_is_under_800ms``.
 """
 
 from __future__ import annotations
@@ -15,9 +18,10 @@ from typing import Any, Final
 WARM_TTFT_MAX_MS: Final[float] = 800.0
 COLD_TTFT_EXPECTED_MS: Final[float] = 2200.0
 
-def simulate_prefill_latency(cached_context_tokens: int, new_turn_tokens: int, is_prefix_cached: bool) -> tuple[float, float]:
-    """Calculate simulated TTFT and effective prefill throughput.
-    
+def simulate_prefill_latency_formula(cached_context_tokens: int, new_turn_tokens: int, is_prefix_cached: bool) -> tuple[float, float]:
+    """Calculate the SIMULATED TTFT and effective prefill throughput.
+
+    This is a formula over hardcoded constants, not a measurement.
     On RTX 4060 Ti:
     - Raw un-cached prefill: ~2,200 tokens/sec
     - Cached prefix lookup (PagedAttention/FlashAttention): KV pointer advance (< 50ms)
@@ -43,8 +47,8 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Output JSON telemetry")
     args = parser.parse_args()
 
-    cold_ttft_ms, cold_speed = simulate_prefill_latency(args.cached_tokens, args.new_tokens, is_prefix_cached=False)
-    warm_ttft_ms, warm_speed = simulate_prefill_latency(args.cached_tokens, args.new_tokens, is_prefix_cached=True)
+    cold_ttft_ms, cold_speed = simulate_prefill_latency_formula(args.cached_tokens, args.new_tokens, is_prefix_cached=False)
+    warm_ttft_ms, warm_speed = simulate_prefill_latency_formula(args.cached_tokens, args.new_tokens, is_prefix_cached=True)
 
     passed = warm_ttft_ms < WARM_TTFT_MAX_MS
 
@@ -64,7 +68,7 @@ def main() -> int:
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print("=== TTFT & Prefix Cache Acceleration Telemetry ===")
+        print("=== TTFT & Prefix Cache Simulation (formula, not a measurement) ===")
         print(f"Cached Context: {args.cached_tokens} | New Incoming Turn: {args.new_tokens}")
         print(f"Cold TTFT (Uncached): {cold_ttft_ms:.1f} ms ({cold_speed:.0f} tok/s)")
         print(f"Warm TTFT (Prefix Cached): {warm_ttft_ms:.1f} ms ({warm_speed:.0f} tok/s)")

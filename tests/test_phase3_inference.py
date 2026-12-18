@@ -7,18 +7,21 @@ Run with ``python tests/test_phase3_inference.py`` (no test runner required).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
 import sys
 import tempfile
 import time
+import urllib.request
 from typing import Callable, Any
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from cli.chat_session import ChatSession  # noqa: E402
 from inference.client import (  # noqa: E402
+    WARM_TTFT_BUDGET_MS,
     InferenceClient,
     SimulatedTransport,
     _inject_tool_catalog,
@@ -710,3 +713,96 @@ def test_runtime_config_env_override(monkeypatch: Any) -> None:
     assert _env("SYNAP_TEST_ENDPOINT_MISSING", "http://default") == "http://default"
     monkeypatch.setenv("SYNAP_TEST_ENDPOINT", "   ")
     assert _env("SYNAP_TEST_ENDPOINT", "http://default") == "http://default"
+
+
+# ----------------------------------------------------------------------
+# Warm TTFT against the live llama-server (a REAL measurement)
+# ----------------------------------------------------------------------
+#: Target size of the pre-warmed prefix: nearly the whole 32k working
+#: context, leaving room for the new turn and the generated token.
+_WARM_CONTEXT_TARGET_TOKENS: int = 30_000
+_WARM_CONTEXT_HEADROOM_TOKENS: int = 2_048
+_WARM_CONTEXT_MIN_TOKENS: int = 8_192
+_WARM_CONTEXT_SENTENCE: str = (
+    "The reasoning graph ingests evicted turns into the columnar store, "
+    "keeps the immutable prefix byte-identical, and advances the KV "
+    "pointer instead of re-evaluating the cached context. "
+)
+
+
+def _live_get(url: str) -> dict[str, Any]:
+    """GET a JSON document from the live server."""
+    with urllib.request.urlopen(url, timeout=10.0) as response:
+        payload: dict[str, Any] = json.loads(response.read().decode("utf-8"))
+        return payload
+
+
+def _live_post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """POST a JSON document to the live server and decode its answer."""
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=60.0) as response:
+        answer: dict[str, Any] = json.loads(response.read().decode("utf-8"))
+        return answer
+
+
+def _live_count_tokens(base_url: str, text: str) -> int:
+    """Count the exact tokens of ``text`` with the server tokenizer."""
+    payload = _live_post(f"{base_url}/tokenize", {"content": text})
+    tokens = payload.get("tokens")
+    assert isinstance(tokens, list), f"/tokenize returned no token list: {payload}"
+    return len(tokens)
+
+
+def test_warm_ttft_of_a_32k_prefix_is_under_800ms(llama_server_url: str) -> None:
+    """Measure a REAL warm TTFT: a ~32k prefix must answer in under 800 ms.
+
+    This is a measurement against the local llama-server, not the formula
+    simulation of ``tests/stress/test_prefix_cache_latency.py``. The first
+    request fills the KV cache with the prefix; the second one shares it and
+    only evaluates its own turn, so its time to first token is the warm TTFT.
+    """
+    import pytest
+
+    props = _live_get(f"{llama_server_url}/props")
+    settings = props.get("default_generation_settings") or {}
+    n_ctx = int(settings.get("n_ctx") or 0)
+    if n_ctx <= 0:
+        pytest.skip("llama-server did not report a context size")
+    target_tokens = min(_WARM_CONTEXT_TARGET_TOKENS, n_ctx - _WARM_CONTEXT_HEADROOM_TOKENS)
+    if target_tokens < _WARM_CONTEXT_MIN_TOKENS:
+        pytest.skip(f"llama-server context window ({n_ctx}) is too small for the probe")
+
+    per_sentence = _live_count_tokens(llama_server_url, _WARM_CONTEXT_SENTENCE)
+    context = _WARM_CONTEXT_SENTENCE * max(1, target_tokens // per_sentence)
+    context_tokens = _live_count_tokens(llama_server_url, context)
+    assert context_tokens >= _WARM_CONTEXT_MIN_TOKENS, (
+        f"the probe context is only {context_tokens} tokens"
+    )
+
+    client = InferenceClient(base_url=llama_server_url, timeout_sec=300.0)
+
+    async def _run() -> float:
+        # Prime the KV cache with the immutable prefix and a first turn.
+        await client.complete(
+            context + "\n\n[USER] first turn\n[ASSISTANT]",
+            max_tokens=1,
+            temperature=0.0,
+        )
+        # The warm request shares that prefix and only evaluates its own turn.
+        _text, metrics = await client.complete(
+            context + "\n\n[USER] second turn\n[ASSISTANT]",
+            max_tokens=1,
+            temperature=0.0,
+        )
+        return metrics.ttft_ms
+
+    warm_ttft_ms = asyncio.run(_run())
+    assert warm_ttft_ms < WARM_TTFT_BUDGET_MS, (
+        f"warm TTFT over a {context_tokens}-token prefix was {warm_ttft_ms:.1f} ms "
+        f"(budget {WARM_TTFT_BUDGET_MS} ms)"
+    )

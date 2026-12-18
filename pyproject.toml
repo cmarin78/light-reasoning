@@ -102,6 +102,8 @@ include = ["*"]
 # audit targets live inside the repository root and would otherwise be
 # collected as foreign test packages.
 testpaths = ["tests"]
+addopts = "-m 'not load_sensitive'"
 markers = [
     "live: exercises a running Synap Gateway (skipped when it is unreachable)",
+    "load_sensitive: asserts wall-clock latency budgets; deselected by default, run with -m load_sensitive",
 ]

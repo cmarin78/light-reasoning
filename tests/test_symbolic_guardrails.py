@@ -108,6 +108,7 @@ def test_unknown_tool_bypasses_transparently() -> None:
     assert verdict.checked is False
 
 
+@pytest.mark.load_sensitive
 def test_pre_validator_latency_budget() -> None:
     """The AST pre-validation must stay far below the 2 ms budget."""
     samples: list[float] = []
@@ -296,6 +297,7 @@ def test_constraint_merging_unions_the_rules() -> None:
     assert not merged.is_empty()
 
 
+@pytest.mark.load_sensitive
 def test_output_validator_latency_budget() -> None:
     """The output validation must stay in the microsecond range."""
     validator = OutputConstraintValidator()

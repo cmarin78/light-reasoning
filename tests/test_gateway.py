@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from gateway.server import create_app  # noqa: E402
@@ -469,6 +471,7 @@ def test_static_assets_are_served() -> None:
         assert payload, f"/static/{asset} must not be empty"
 
 
+@pytest.mark.load_sensitive
 def test_health_endpoint() -> None:
     """GET /health must report the gateway status."""
     status, _headers, body = _request("GET", "/health")

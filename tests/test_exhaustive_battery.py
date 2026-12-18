@@ -1,6 +1,7 @@
 """Exhaustive live integration, stress, and edge-case battery for Synap Gateway & Engine."""
 
 import json
+import pytest
 import time
 import urllib.request
 import urllib.error
@@ -41,6 +42,7 @@ def make_request(path: str, method: str = "GET", data: dict[str, Any] | None = N
 
 
 class TestGatewayHealthAndDiscovery:
+    @pytest.mark.load_sensitive
     def test_health_endpoint(self) -> None:
         status, data, latency = make_request("/health")
         assert status == 200

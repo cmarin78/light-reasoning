@@ -19,9 +19,21 @@ from storage.vector_index import VectorIndex
 from multiverse.engine import MultiverseEngine
 
 
+LLAMA_SERVER_URL = "http://127.0.0.1:8081"
+
+
 def _gateway_is_reachable(url: str = "http://127.0.0.1:8000/health") -> bool:
     try:
         with urllib.request.urlopen(url, timeout=0.3) as resp:
+            return int(resp.status) == 200
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def _llama_server_is_reachable(url: str = LLAMA_SERVER_URL) -> bool:
+    """Return True when the local llama-server answers its health endpoint."""
+    try:
+        with urllib.request.urlopen(f"{url}/health", timeout=0.5) as resp:
             return int(resp.status) == 200
     except (urllib.error.URLError, OSError, ValueError):
         return False
@@ -41,6 +53,14 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 def workdir(tmp_path: Path) -> str:
     """Provide a string path to a temporary directory."""
     return str(tmp_path)
+
+
+@pytest.fixture
+def llama_server_url() -> str:
+    """Return the live llama-server URL, or skip when it is not answering."""
+    if not _llama_server_is_reachable():
+        pytest.skip(f"llama-server is not reachable on {LLAMA_SERVER_URL}")
+    return LLAMA_SERVER_URL
 
 @pytest.fixture
 def graph(tmp_path: Path) -> Generator[KuzuGraphEngine, None, None]:
