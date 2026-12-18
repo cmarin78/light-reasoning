@@ -445,6 +445,7 @@ def test_static_assets_are_served() -> None:
         "modules/streaming.js",
         "modules/threads.js",
         "modules/thread-list.js",
+        "modules/tool-render.js",
     ):
         status, _headers, payload = _request("GET", f"/static/{asset}")
         assert status == 200, f"GET /static/{asset} returned {status}"

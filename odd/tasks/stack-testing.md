@@ -357,3 +357,10 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   harness - which caught a bare `autoGrow` reference that `node --check` cannot
   see; it was fixed before committing. 467 passed, `mypy` clean, `ael` 0
   findings.
+- **L42** T14 (next increment): `modules/tool-render.js` owns
+  `renderToolCall(container, payload)` and `updateToolCall(block, payload)`
+  (58 lines), importing `toolIcon` from the display module; app.js imports
+  them. The gateway asset test covers it. Verified with `node --check`, inline
+  Node assertions under an element stub (block class/dataset/container wiring;
+  status, duration and output updates) and the DOM-stub harness on both
+  entries. 467 passed, `mypy` clean, `ael` 0 findings.
