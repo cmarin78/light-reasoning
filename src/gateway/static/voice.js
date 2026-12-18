@@ -4,6 +4,7 @@ import { escapeHtml } from "./modules/markdown.js";
 import { loadSelectedVoice, loadVoices, saveSelectedVoice, speechLanguage } from "./modules/voice-settings.js";
 import { createAudioSession } from "./modules/audio-session.js";
 import { createPresenceBriefing } from "./modules/presence-briefing.js";
+import { createVoiceState } from "./modules/voice-state.js";
 import { createVisionScanner } from "./modules/vision-scanner.js";
 import { createOrbRenderer } from "./modules/orb-renderer.js";
 
@@ -26,14 +27,13 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
   const webcamVideo = document.getElementById("webcam-video");
 
   // State: 'idle' | 'listening' | 'thinking' | 'speaking'
-  let currentState = "idle";
   let currentAudio = null;
 
   const audioSession = createAudioSession({
     onRecordingReady: (blob) => processSpeechInput(blob),
     onError: (err) => {
       alert("No se pudo acceder al micrófono: " + err.message);
-      setState("idle");
+      voiceState.setState("idle");
     },
   });
 
@@ -55,35 +55,15 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
   voiceSelect.addEventListener("change", () => saveSelectedVoice(voiceSelect.value));
 
   // State Transition Manager
-  function setState(newState, text = "") {
-    currentState = newState;
-    statePill.className = "state-pill";
+  const voiceState = createVoiceState({
+    statePill,
+    stateLabel,
+    ambientGlow,
+    micToggleBtn,
+    captionUser,
+    captionSynap,
+  });
 
-    if (newState === "idle") {
-      stateLabel.textContent = "Toca la esfera para hablar";
-      ambientGlow.style.background = "radial-gradient(circle at 50% 50%, rgba(59, 130, 246, 0.08) 0%, transparent 70%)";
-      micToggleBtn.classList.remove("active");
-    } else if (newState === "listening") {
-      statePill.classList.add("state-listening");
-      stateLabel.textContent = "Escuchando...";
-      ambientGlow.style.background = "radial-gradient(circle at 50% 50%, rgba(34, 211, 238, 0.15) 0%, transparent 70%)";
-      micToggleBtn.classList.add("active");
-      captionUser.textContent = "Escuchando tu voz...";
-    } else if (newState === "thinking") {
-      statePill.classList.add("state-thinking");
-      stateLabel.textContent = "Razonando...";
-      ambientGlow.style.background = "radial-gradient(circle at 50% 50%, rgba(168, 85, 247, 0.18) 0%, transparent 70%)";
-      micToggleBtn.classList.remove("active");
-      captionSynap.textContent = "Pensando...";
-    } else if (newState === "speaking") {
-      statePill.classList.add("state-speaking");
-      stateLabel.textContent = "Hablando...";
-      ambientGlow.style.background = "radial-gradient(circle at 50% 50%, rgba(34, 197, 94, 0.16) 0%, transparent 70%)";
-      micToggleBtn.classList.remove("active");
-    }
-  }
-
-  // Visualizer / Siri Fluid Orb Animation
   function handleVoiceActivity(volume) {
     const SPEECH_THRESHOLD = 0.045; // energy threshold for human speech
     const SILENCE_TIMEOUT_MS = 1250; // pause threshold to submit question (1.25s)
@@ -104,7 +84,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
 
   const orb = createOrbRenderer({
     canvas,
-    getState: () => currentState,
+    getState: () => voiceState.getState(),
     getAnalyser: () => audioSession.getAnalyser(),
     isContinuous: () => continuousMode,
     onVolume: handleVoiceActivity,
@@ -117,7 +97,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
       currentAudio.pause();
       currentAudio = null;
     }
-    if (await audioSession.startRecording()) setState("listening");
+    if (await audioSession.startRecording()) voiceState.setState("listening");
   }
 
   function stopListening() {
@@ -126,11 +106,11 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
 
   async function processSpeechInput(audioBlob) {
     if (!audioBlob || !audioBlob.size) {
-      setState("idle");
+      voiceState.setState("idle");
       return;
     }
 
-    setState("thinking");
+    voiceState.setState("thinking");
 
     try {
       // 1. Transcribe via Faster-Whisper; an empty hint lets it auto-detect
@@ -146,7 +126,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
 
       if (!userText.trim()) {
         captionUser.textContent = "(No se detectó voz clara)";
-        setState("idle");
+        voiceState.setState("idle");
         return;
       }
 
@@ -223,7 +203,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
     } catch (err) {
       console.error(err);
       captionSynap.textContent = "Error al procesar: " + err.message;
-      setState("idle");
+      voiceState.setState("idle");
     }
   }
 
@@ -234,10 +214,10 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
   });
 
   async function speakReply(text) {
-    setState("speaking");
+    voiceState.setState("speaking");
     const chunks = splitSpeechChunks(normalizeForSpeech(text));
     if (!chunks.length) {
-      setState("idle");
+      voiceState.setState("idle");
       return;
     }
 
@@ -245,7 +225,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
     // request: the first sentence starts before the rest is synthesized.
     for (const chunk of chunks) {
       // interrupt() flips the state back to idle: stop the queue there.
-      if (currentState !== "speaking") break;
+      if (voiceState.getState() !== "speaking") break;
       try {
         const synthResp = await fetch("/api/audio/synthesize", {
           method: "POST",
@@ -269,7 +249,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
         await new Promise(resolve => {
           audio.onended = resolve;
           audio.onerror = resolve;
-          audio.onpause = () => { if (currentState !== "speaking") resolve(); };
+          audio.onpause = () => { if (voiceState.getState() !== "speaking") resolve(); };
           audio.play().catch(resolve);
         });
         URL.revokeObjectURL(audioUrl);
@@ -281,10 +261,10 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
     }
 
     currentAudio = null;
-    setState("idle");
+    voiceState.setState("idle");
     if (continuousMode) {
       setTimeout(() => {
-        if (continuousMode && currentState === "idle") {
+        if (continuousMode && voiceState.getState() === "idle") {
           startListening();
         }
       }, 450);
@@ -296,20 +276,20 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
       currentAudio.pause();
       currentAudio = null;
     }
-    if (currentState === "listening") {
+    if (voiceState.getState() === "listening") {
       stopListening();
     }
-    setState("idle");
+    voiceState.setState("idle");
     captionSynap.textContent = "(Interrumpido)";
   }
 
   // Interactions
   function toggleSpeech() {
-    if (currentState === "speaking") {
+    if (voiceState.getState() === "speaking") {
       interrupt();
-    } else if (currentState === "listening") {
+    } else if (voiceState.getState() === "listening") {
       stopListening();
-    } else if (currentState === "idle") {
+    } else if (voiceState.getState() === "idle") {
       startListening();
     }
   }
@@ -324,7 +304,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
       continuousToggleBtn.textContent = "🎙️ Manos Libres: ON";
       continuousToggleBtn.classList.add("active-continuous");
       stateLabel.textContent = "Modo Manos Libres activo · Habla normalmente";
-      if (currentState === "idle") {
+      if (voiceState.getState() === "idle") {
         startListening();
       }
     } else {
@@ -333,7 +313,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
       stateLabel.textContent = "Toca la esfera para hablar";
       silenceStartTs = null;
       userSpokeInCurrentTurn = false;
-      if (currentState === "listening") {
+      if (voiceState.getState() === "listening") {
         stopListening();
       }
     }
@@ -376,7 +356,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
   createPresenceBriefing({
     button: briefingBtn,
     caption: captionSynap,
-    setState,
+    setState: voiceState.setState,
     getUser: vision.getActiveUser,
     audio: {
       get: () => currentAudio,

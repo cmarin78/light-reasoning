@@ -435,3 +435,11 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   avatar and bubble, an assistant node the assistant class) and the DOM-stub
   harness on both entries. 467 tests: 466 passed; the reranker latency check is
   load-sensitive. `mypy` clean, `ael` 0 findings.
+- **L50** T14 (next increment): `modules/voice-state.js` owns the voice state
+  machine (`createVoiceState({statePill, stateLabel, ambientGlow, micToggleBtn,
+  captionUser, captionSynap})` exposing `getState`/`setState`); voice.js reads
+  through `getState()` everywhere, so the mutable state variable is gone from
+  the entry. The gateway asset test covers it. Verified with `node --check`,
+  inline Node assertions (initial idle, pill reset before each class, labels,
+  captions, mic toggling) and the DOM-stub harness on both entries.
+  467 passed, `mypy` clean, `ael` 0 findings.

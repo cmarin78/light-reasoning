@@ -452,6 +452,7 @@ def test_static_assets_are_served() -> None:
         "modules/universe-list.js",
         "modules/vision-scanner.js",
         "modules/voice-settings.js",
+        "modules/voice-state.js",
     ):
         status, _headers, payload = _request("GET", f"/static/{asset}")
         assert status == 200, f"GET /static/{asset} returned {status}"
