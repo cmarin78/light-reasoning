@@ -4,6 +4,7 @@ import { formatBytes, highlightText, toolIcon } from "./modules/display.js";
 import { detectLoop } from "./modules/streaming.js";
 import { createAttachmentController } from "./modules/attachments.js";
 import { copyToClipboard } from "./modules/clipboard.js";
+import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
 import { renderDeadEnds, renderTelemetry } from "./modules/message-meta.js";
 import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads, normalizeMessage, saveStoredThreads, syncThreadToServer, threadTitle } from "./modules/threads.js";
 
@@ -1255,96 +1256,13 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   }
 
   /* ---------------------------------------------------------------- slash commands */
-  const SLASH_COMMANDS = [
-    {
-      cmd: "/goal",
-      args: "<objetivo>",
-      desc: "Despachar objetivo autónomo con auditoría en disco y workers",
-      template: "/goal ",
-    },
-    {
-      cmd: "/cluster",
-      args: "",
-      desc: "Diagnóstico en vivo de GPU Master (:8081), CPU Pool (:8082) y VRAM",
-      template: "/cluster",
-    },
-    {
-      cmd: "/stats",
-      args: "",
-      desc: "Métricas del grafo cognitivo (conceptos, edges, decisiones)",
-      template: "/stats",
-    },
-    {
-      cmd: "/fork",
-      args: "[nombre]",
-      desc: "Bifurcar el universo de razonamiento actual",
-      template: "/fork ",
-    },
-    {
-      cmd: "/clear",
-      args: "",
-      desc: "Limpiar la conversación activa del hilo actual",
-      template: "/clear",
-    },
-    {
-      cmd: "/help",
-      args: "",
-      desc: "Mostrar la lista de comandos disponibles y sintaxis",
-      template: "/help",
-    },
-  ];
-
-  let slashSelectedIndex = 0;
-  let activeSlashFiltered = [];
-
-  function updateSlashMenu() {
-    if (!el.slashMenu || !el.prompt) return;
-    const val = el.prompt.value;
-    if (val.startsWith("/") && !val.includes(" ")) {
-      const query = val.toLowerCase();
-      activeSlashFiltered = SLASH_COMMANDS.filter(function (item) {
-        return item.cmd.toLowerCase().startsWith(query);
-      });
-      if (!activeSlashFiltered.length) {
-        el.slashMenu.style.display = "none";
-        return;
-      }
-      slashSelectedIndex = Math.min(slashSelectedIndex, activeSlashFiltered.length - 1);
-      if (slashSelectedIndex < 0) slashSelectedIndex = 0;
-
-      let html = '<div class="slash-menu-header"><span>Comandos Synap</span><span class="slash-hint">↑↓ navegar · Tab/Enter autocompletar</span></div>';
-      html += activeSlashFiltered.map(function (item, idx) {
-        const isSel = idx === slashSelectedIndex ? "selected" : "";
-        return (
-          '<div class="slash-item ' + isSel + '" data-index="' + idx + '">' +
-          '<span class="slash-cmd">' + escapeHtml(item.cmd) + '</span>' +
-          '<span class="slash-desc">' + escapeHtml(item.desc) + '</span>' +
-          '<span class="slash-hint">' + escapeHtml(item.args) + '</span>' +
-          '</div>'
-        );
-      }).join("");
-      el.slashMenu.innerHTML = html;
-      el.slashMenu.style.display = "block";
-
-      Array.prototype.forEach.call(el.slashMenu.querySelectorAll(".slash-item"), function (itemNode) {
-        itemNode.addEventListener("click", function () {
-          const idx = parseInt(itemNode.dataset.index, 10);
-          selectSlashItem(idx);
-        });
-      });
-    } else {
-      el.slashMenu.style.display = "none";
-    }
-  }
-
-  function selectSlashItem(idx) {
-    if (!activeSlashFiltered[idx]) return;
-    const item = activeSlashFiltered[idx];
-    el.prompt.value = item.template;
-    el.slashMenu.style.display = "none";
-    el.prompt.focus();
-    autoGrow();
-  }
+  const slashMenu = createSlashMenu({
+    menu: el.slashMenu,
+    prompt: el.prompt,
+    commands: SLASH_COMMANDS,
+    escapeHtml,
+    autoGrow,
+  });
 
   async function showClusterStatus(thread, assistant, node) {
     const content = node.querySelector(".content");
@@ -1705,7 +1623,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
 
     el.prompt.value = "";
     autoGrow();
-    if (el.slashMenu) el.slashMenu.style.display = "none";
+    slashMenu.hide();
 
     const trimmedCmd = text.trim();
     if (trimmedCmd.startsWith("/goal")) {
@@ -1801,31 +1719,29 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
 
   el.prompt.addEventListener("input", function () {
     autoGrow();
-    updateSlashMenu();
+    slashMenu.update();
   });
   el.prompt.addEventListener("keydown", function (event) {
-    if (el.slashMenu && el.slashMenu.style.display !== "none" && activeSlashFiltered.length > 0) {
+    if (slashMenu.visible()) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        slashSelectedIndex = (slashSelectedIndex + 1) % activeSlashFiltered.length;
-        updateSlashMenu();
+        slashMenu.move(1);
         return;
       }
       if (event.key === "ArrowUp") {
         event.preventDefault();
-        slashSelectedIndex = (slashSelectedIndex - 1 + activeSlashFiltered.length) % activeSlashFiltered.length;
-        updateSlashMenu();
+        slashMenu.move(-1);
         return;
       }
       if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
         if (el.prompt.value.startsWith("/") && !el.prompt.value.includes(" ")) {
           event.preventDefault();
-          selectSlashItem(slashSelectedIndex);
+          slashMenu.select();
           return;
         }
       }
       if (event.key === "Escape") {
-        el.slashMenu.style.display = "none";
+        slashMenu.hide();
         return;
       }
     }
@@ -1836,8 +1752,8 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   });
 
   document.addEventListener("click", function (e) {
-    if (el.slashMenu && el.composer && !el.composer.contains(e.target)) {
-      el.slashMenu.style.display = "none";
+    if (el.composer && !el.composer.contains(e.target)) {
+      slashMenu.hide();
     }
   });
 

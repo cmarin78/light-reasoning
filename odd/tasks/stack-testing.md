@@ -270,3 +270,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   DOM-stub harness on both entries. 467 tests: 465 passed; the two live
   latency checks (gateway health, reranker) are load-sensitive. `mypy` clean,
   `ael` 0 findings.
+- **L32** T14 (next increment): `modules/slash-menu.js` owns the command
+  catalogue and a `createSlashMenu({menu, prompt, commands, escapeHtml,
+  autoGrow})` controller (`update`, `move`, `select`, `visible`, `count`,
+  `hide`). app.js instantiates it and the keydown handler no longer touches the
+  menu's internal index. Verified with `node --check`, inline Node assertions
+  (filtering, cycling, selection fills the template and hides the menu and runs
+  autoGrow, plain text hides it) and the DOM-stub harness on both entries.
+  467 tests: 466 passed (the reranker latency check is load-sensitive).
+  `mypy` clean, `ael` 0 findings.
