@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi import UploadFile as FastAPIUploadFile
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from gateway.session_manager import SessionManager
@@ -27,6 +28,7 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
     async def transcribe_audio_endpoint(request: Request) -> dict[str, Any]:
         """Transcribe uploaded audio (WAV/WebM/MP3/OGG) via Faster-Whisper on CPU."""
         from sensory.audio_engine import (
+            AudioUnavailableError,
             get_audio_engine,
             resolve_transcription_language,
         )
@@ -50,7 +52,8 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
 
         engine = get_audio_engine()
         try:
-            result = engine.transcribe(raw_bytes, language=language)
+            # Inference is synchronous and CPU-heavy: keep it off the event loop.
+            result = await run_in_threadpool(engine.transcribe, raw_bytes, language=language)
             return {
                 "status": "ok",
                 "text": result.get("text", ""),
@@ -58,6 +61,9 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
                 "duration": result.get("duration", 0.0),
                 "language_probability": result.get("language_probability", 1.0),
             }
+        except AudioUnavailableError as exc:
+            logger.warning("audio transcription unavailable: %s", exc)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
             logger.error("audio transcription failed: %s", exc)
             raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -65,7 +71,7 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
     @app.post("/api/audio/synthesize")
     async def synthesize_audio_endpoint(request: Request) -> Response:
         """Synthesize text into natural WAV audio via Kokoro-ONNX on CPU."""
-        from sensory.audio_engine import get_audio_engine
+        from sensory.audio_engine import AudioUnavailableError, get_audio_engine
 
         try:
             payload = await request.json()
@@ -82,8 +88,14 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
         engine = get_audio_engine()
         voice = str(payload.get("voice") or engine.default_voice).strip()
         try:
-            wav_bytes = engine.synthesize(text, voice=voice, speed=speed, lang=lang)
+            # Inference is synchronous and CPU-heavy: keep it off the event loop.
+            wav_bytes = await run_in_threadpool(
+                engine.synthesize, text, voice=voice, speed=speed, lang=lang
+            )
             return Response(content=wav_bytes, media_type="audio/wav")
+        except AudioUnavailableError as exc:
+            logger.warning("audio synthesis unavailable: %s", exc)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
             logger.error("audio synthesis failed: %s", exc)
             raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -91,10 +103,14 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
     @app.get("/api/audio/voices")
     async def list_audio_voices() -> dict[str, Any]:
         """List installed voice profiles for speech synthesis."""
-        from sensory.audio_engine import get_audio_engine
+        from sensory.audio_engine import AudioUnavailableError, get_audio_engine
 
         engine = get_audio_engine()
-        voices = engine.list_voices()
+        try:
+            voices = await run_in_threadpool(engine.list_voices)
+        except AudioUnavailableError as exc:
+            logger.warning("audio voices unavailable: %s", exc)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {
             "status": "ok",
             "voices": voices,
@@ -266,7 +282,7 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
     @app.api_route("/api/presence/briefing", methods=["GET", "POST"])
     async def presence_briefing_endpoint(request: Request) -> Any:
         """Generate a contextual proactive briefing upon recognizing user presence."""
-        from sensory.audio_engine import get_audio_engine
+        from sensory.audio_engine import AudioUnavailableError, get_audio_engine
 
         audio = request.query_params.get("audio", "false").lower() in {"true", "1"}
         user_name = request.query_params.get("user", "Cesar").strip()
@@ -300,13 +316,23 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
         if audio:
             try:
                 engine = get_audio_engine()
-                wav_bytes = engine.synthesize(briefing_text, voice=engine.default_voice, speed=1.05, lang="es")
+                # Inference is synchronous and CPU-heavy: keep it off the event loop.
+                wav_bytes = await run_in_threadpool(
+                    engine.synthesize,
+                    briefing_text,
+                    voice=engine.default_voice,
+                    speed=1.05,
+                    lang="es",
+                )
                 encoded_text = base64.b64encode(briefing_text.encode("utf-8")).decode("ascii")
                 return Response(
                     content=wav_bytes,
                     media_type="audio/wav",
                     headers={"X-Synap-Briefing-Text": encoded_text},
                 )
+            except AudioUnavailableError as exc:
+                logger.warning("Briefing audio unavailable: %s", exc)
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
             except Exception as exc:
                 logger.warning("Briefing audio synthesis failed: %s", exc)
 

@@ -46,6 +46,42 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
 - [x] **P1.3** Centralize endpoint/model configuration with env overrides.
 - [x] **P1.4** Review every proposed call; correct tool-timeout semantics.
 
+### Phase 2 - concurrency and latency
+
+- [x] **P2.1** Move `prepare_turn` off the gateway event loop
+      (`gateway/server.py`), guarding session thread-safety if needed
+      (`core/session.py`).
+- [x] **P2.2** Offload STT/TTS to a threadpool, declare the voice extras and
+      return a clear 503 when the models are missing
+      (`gateway/routes/sensory.py`, `sensory/audio_engine.py`,
+      `pyproject.toml`).
+- [ ] **P2.3** Enforce the fast-path budget with per-stage limits and a
+      degrade path (`core/session.py`).
+
+### Phase 3 - close the learning loop
+
+- [ ] **P3.1** Persistent, per-universe Hebbian baseline
+      (`pipeline/hebbian_decay.py`, `storage/graph/correlation.py`).
+- [ ] **P3.2** Procedural reinforcement: usage and confidence decay on failed
+      reuse (`storage/procedural_memory.py`, `storage/graph/procedural.py`).
+- [ ] **P3.3** Ground curiosity: no `VALIDATED` concept nor resolved cue when
+      web search and worker synthesis fail (`reasoning/curiosity_engine.py`).
+- [ ] **P3.4** Delete invalidated vectors and prune ephemeral universes
+      (`core/session.py`, `reasoning/inner_dialogue.py`).
+- [ ] **P3.5** Post-mortem from the full WAL trajectory and wire conflict
+      arbitration + success transfer (`reasoning/post_mortem_consolidator.py`,
+      `multiverse/`).
+
+### Phase 4 - interactive surfaces
+
+- [ ] **P4.1** Unify the two REPL dispatchers (`cli/commands/chat.py`).
+- [ ] **P4.2** Graceful streaming interrupt, persistent history and key
+      bindings (`cli/commands/chat.py`, `cli/prompt.py`).
+- [ ] **P4.3** Stream STT/TTS and make the voice UI consume the SSE reply
+      (`sensory/audio_engine.py`, `gateway/static/voice.js`).
+- [ ] **P4.4** Split the remaining SPA assets and verify static serving
+      (`gateway/static/`).
+
 ## Log
 
 - **L1** User request, verbatim: "quiero revisar los mecanismos arquitectonicos
@@ -99,3 +135,17 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
   budget and that the worker thread may still be running. Full suite with
   the live stack: 473 passed; `mypy` clean on 193 files; `ael check --strict`
   0 findings.
+- **L12** P2.1 evidence: all eight in-loop `prepare_turn` calls await
+  `asyncio.to_thread`; `ChatSession` gained `_prepare_lock` (whole fast path)
+  and `_state_lock` (short registry/counter mutations) with lock order
+  prepare -> state -> graph/vector/monitor, which the tool path cannot
+  invert. Two concurrency regressions were added RED-first (prepare off the
+  loop thread while /health answers; no overlapping prepares on one session).
+- **L13** P2.2 evidence: the four STT/TTS calls run in the threadpool;
+  `AudioUnavailableError` maps missing deps or Kokoro files to 503 while real
+  inference errors stay 500; `pyproject.toml` declares the `voice` extras.
+  RED first: 6 failed, then GREEN.
+- **L14** Combined verification: `mypy` clean on 193 files, `ael check
+  --strict` 0 findings, full suite 481 passed with only
+  `test_health_endpoint` flaking (passes in isolation; pre-existing), and the
+  documented reranker latency flake under load.

@@ -26,6 +26,21 @@ DEFAULT_TTS_VOICE: Final[str] = os.getenv("SYNAP_TTS_VOICE", DEFAULT_SPANISH_VOI
 #: Default size of one streamed speech chunk.
 DEFAULT_SPEECH_CHUNK_CHARS: Final[int] = 220
 
+#: Actionable hint returned when the optional voice stack is not installed.
+VOICE_EXTRAS_HINT: Final[str] = (
+    "Voice support requires the optional 'voice' dependencies: "
+    "run `pip install 'synap[voice]'`."
+)
+
+
+class AudioUnavailableError(RuntimeError):
+    """The local voice stack is not usable: a dependency or model file is missing.
+
+    The gateway maps this to HTTP 503 because the request is valid and retrying
+    after installing the extras or downloading the models can succeed. Genuine
+    inference failures keep propagating as ordinary errors (HTTP 500).
+    """
+
 
 def resolve_transcription_language(requested: str | None) -> str | None:
     """Return the Whisper language hint, or ``None`` to auto-detect.
@@ -109,12 +124,23 @@ class AudioEngine:
 
     def _ensure_kokoro(self) -> Any:
         if self._kokoro is None:
-            if not self.kokoro_model_path.exists() or not self.kokoro_voices_path.exists():
-                raise FileNotFoundError(
-                    f"Kokoro model or voices missing: {self.kokoro_model_path}, {self.kokoro_voices_path}"
+            missing = [
+                path
+                for path in (self.kokoro_model_path, self.kokoro_voices_path)
+                if not path.exists()
+            ]
+            if missing:
+                raise AudioUnavailableError(
+                    "Kokoro voice models are missing: "
+                    + ", ".join(str(path) for path in missing)
+                    + ". Download kokoro-v1.0.onnx and voices-v1.0.bin into "
+                    "./data/models/audio/ (see the 'voice' extras note in pyproject.toml)."
                 )
             try:
                 from kokoro_onnx import Kokoro  # type: ignore[import-untyped]
+            except ImportError as exc:
+                raise AudioUnavailableError(VOICE_EXTRAS_HINT) from exc
+            try:
                 logger.info("loading Kokoro TTS engine from %s", self.kokoro_model_path)
                 self._kokoro = Kokoro(
                     model_path=str(self.kokoro_model_path),
@@ -129,6 +155,9 @@ class AudioEngine:
         if self._whisper is None:
             try:
                 from faster_whisper import WhisperModel  # type: ignore[import-untyped]
+            except ImportError as exc:
+                raise AudioUnavailableError(VOICE_EXTRAS_HINT) from exc
+            try:
                 logger.info("loading Faster-Whisper (%s) on CPU", self.whisper_model_size)
                 self._whisper = WhisperModel(
                     self.whisper_model_size,
@@ -247,7 +276,10 @@ class AudioEngine:
             raise ValueError("Text to synthesize cannot be empty")
 
         kokoro = self._ensure_kokoro()
-        import soundfile as sf  # type: ignore[import-untyped]
+        try:
+            import soundfile as sf  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise AudioUnavailableError(VOICE_EXTRAS_HINT) from exc
 
         # Verify voice availability or fall back to the configured default
         available = kokoro.get_voices()
