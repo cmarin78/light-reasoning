@@ -1019,13 +1019,18 @@ class ChatSession:
         # WAL/epoch hydration and procedural recall are optional enrichments:
         # once the total budget is spent they are skipped (empty values) so the
         # mandatory retrieval, activation and assembly still finish in time.
+        # Evicted-turn recovery is the memory guarantee, not an optional
+        # extra: under budget pressure it is narrowed to one snippet instead
+        # of being skipped, because losing it loses the conversation thread.
         hydrated_wal: list[dict[str, Any]] = []
+        wal_snippets = 1
         if self._fast_path_budget_spent(started):
             degraded_stages.append("wal_hydration")
         else:
-            hydrated_wal = self._hydrate_evicted_wal_snippets(
-                target, user_text, subqueries, buffer_turns, max_snippets=3
-            )
+            wal_snippets = 3
+        hydrated_wal = self._hydrate_evicted_wal_snippets(
+            target, user_text, subqueries, buffer_turns, max_snippets=wal_snippets
+        )
         hydrated_epochs: list[dict[str, Any]] = []
         if self._fast_path_budget_spent(started):
             degraded_stages.append("epoch_hydration")

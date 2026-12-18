@@ -808,7 +808,10 @@ def test_prepare_turn_degrades_optional_enrichments_over_budget(
     assert prepared.prompt, "the context assembly must always produce a usable prompt"
     assert prepared.procedural_heuristics == []
     assert prepared.procedural_experiences == []
-    assert called == [], "a spent budget must skip every optional enrichment"
+    assert called == ["wal"], (
+        "a spent budget narrows the evicted-turn recovery to one snippet but "
+        "never skips it; the other enrichments are skipped"
+    )
     assert prepared.degraded_stages == (
         "wal_hydration",
         "epoch_hydration",
