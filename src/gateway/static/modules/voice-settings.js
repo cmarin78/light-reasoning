@@ -21,6 +21,7 @@ export function saveSelectedVoice(voice) {
 export async function loadVoices(select) {
   try {
     const resp = await fetch("/api/audio/voices");
+    if (!resp.ok) return;
     const data = await resp.json();
     if (!data || !data.voices || !data.voices.length) return;
     const preferred = loadSelectedVoice() || data.default || "af_heart";

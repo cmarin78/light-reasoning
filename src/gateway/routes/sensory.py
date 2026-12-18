@@ -73,7 +73,6 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
             raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
 
         text = str(payload.get("text", "")).strip()
-        voice = str(payload.get("voice", "af_heart")).strip()
         speed = float(payload.get("speed", 1.0))
         lang = str(payload.get("lang", "es")).strip()
 
@@ -81,6 +80,7 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
             raise HTTPException(status_code=400, detail="text is required")
 
         engine = get_audio_engine()
+        voice = str(payload.get("voice") or engine.default_voice).strip()
         try:
             wav_bytes = engine.synthesize(text, voice=voice, speed=speed, lang=lang)
             return Response(content=wav_bytes, media_type="audio/wav")
@@ -300,7 +300,7 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
         if audio:
             try:
                 engine = get_audio_engine()
-                wav_bytes = engine.synthesize(briefing_text, voice="af_heart", speed=1.05, lang="es")
+                wav_bytes = engine.synthesize(briefing_text, voice=engine.default_voice, speed=1.05, lang="es")
                 encoded_text = base64.b64encode(briefing_text.encode("utf-8")).decode("ascii")
                 return Response(
                     content=wav_bytes,

@@ -31,10 +31,10 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
 ### Phase 0 - integrity and security
 
 - [x] **P0.1** Protect terminal concept states in `storage/graph/concepts.py`.
-- [ ] **P0.2** Sanitize markdown rendering in `gateway/static/index.html`.
-- [ ] **P0.3** Path containment for `workspace_write` (`mcp/tools/workspace.py`,
+- [x] **P0.2** Sanitize markdown rendering in `gateway/static/index.html`.
+- [x] **P0.3** Path containment for `workspace_write` (`mcp/tools/workspace.py`,
       `mcp/guardrails.py`).
-- [ ] **P0.4** Voice UI error handling and one default voice
+- [x] **P0.4** Voice UI error handling and one default voice
       (`gateway/static/voice.html`, `sensory/audio_engine.py`,
       `gateway/routes/sensory.py`).
 
@@ -60,3 +60,23 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
   `tests/test_bitemporal_graph.py` first. Full suite with the live stack:
   469 passed (the 17 previously skipped live tests now run), `mypy` clean on
   `src/storage`, `ael check --strict` 0 findings.
+- **L4** P0.2 evidence: no code change was needed. `app.js:83-113` already
+  installs a marked renderer that escapes raw HTML tokens and restricts link
+  schemes to `http(s)`, `mailto`, `#` and `/`; `markdown.js` falls back to an
+  escaping renderer without marked. The explorer's "inline monolith" report
+  was stale: the SPA is already split into `app.js`, `voice.js` and
+  `modules/*.js`.
+- **L5** P0.3 evidence: `write_file` authorized any path under
+  `~/Documents/Projects` or the CWD, not just the workspace root. A RED test
+  (`test_workspace_write_rejects_paths_outside_root`, with a faked HOME)
+  proved a sibling project could be written; the check is now
+  root-only. Workspace indexer tests 15 passed.
+- **L6** P0.4 evidence: the transcribe and chat fetches now check
+  `resp.ok` and surface the HTTP status, `loadVoices` ignores a failed
+  response, and the synthesis/briefing paths use `engine.default_voice`
+  instead of the hardcoded `af_heart`, matching `DEFAULT_SPANISH_VOICE`.
+  Gateway and sensory tests 40 passed.
+- **L7** Verification under the live stack: full suite 468-469 passed with
+  only flakes (`test_reranker.py::test_latency_budget`, documented, and
+  `test_health_endpoint`, which passes in isolation and on rerun); `mypy`
+  clean on 192 files; `ael check --strict` 0 findings.

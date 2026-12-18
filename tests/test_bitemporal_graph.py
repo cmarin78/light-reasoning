@@ -157,13 +157,16 @@ def test_upsert_concept_preserves_terminal_state(tmp_path: Path) -> None:
     kuzu.upsert_concept("c_dead", "Unsafe pickle", "security", "ACTIVE")
 
     concept = kuzu.get_concept("c_dead")
+    assert concept is not None
     assert concept["state"] == STATE_FAILED_DEAD_END
     assert concept["penalty_weight"] == 1.8
 
     kuzu.upsert_concept(
         "c_dead", "Unsafe pickle", "security", STATE_VALIDATED, allow_state_override=True
     )
-    assert kuzu.get_concept("c_dead")["state"] == STATE_VALIDATED
+    overridden = kuzu.get_concept("c_dead")
+    assert overridden is not None
+    assert overridden["state"] == STATE_VALIDATED
 
 
 def test_bulk_upsert_preserves_terminal_state(tmp_path: Path) -> None:
@@ -176,10 +179,14 @@ def test_bulk_upsert_preserves_terminal_state(tmp_path: Path) -> None:
     kuzu.upsert_concepts_bulk(
         [{"id": "c_dead", "name": "Unsafe pickle", "domain": "security", "state": "ACTIVE"}]
     )
-    assert kuzu.get_concept("c_dead")["state"] == STATE_FAILED_DEAD_END
+    preserved = kuzu.get_concept("c_dead")
+    assert preserved is not None
+    assert preserved["state"] == STATE_FAILED_DEAD_END
 
     kuzu.upsert_concepts_bulk(
         [{"id": "c_dead", "name": "Unsafe pickle", "domain": "security", "state": "ACTIVE"}],
         allow_state_override=True,
     )
-    assert kuzu.get_concept("c_dead")["state"] == "ACTIVE"
+    forced = kuzu.get_concept("c_dead")
+    assert forced is not None
+    assert forced["state"] == "ACTIVE"

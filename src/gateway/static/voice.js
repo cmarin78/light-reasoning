@@ -121,6 +121,11 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
         headers: { "Content-Type": "audio/webm" },
         body: audioBlob
       });
+      if (!transResp.ok) {
+        captionUser.textContent = "(No pude transcribir el audio: " + transResp.status + ")";
+        voiceState.setState("idle");
+        return;
+      }
       const transData = await transResp.json();
       const userText = transData.text || "";
 
@@ -186,6 +191,11 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
         })
       });
 
+      if (!chatResp.ok) {
+        captionSynap.textContent = "No pude obtener respuesta del gateway (" + chatResp.status + ").";
+        voiceState.setState("idle");
+        return;
+      }
       const chatData = await chatResp.json();
       const synapReply = (chatData.choices && chatData.choices[0] && chatData.choices[0].message)
         ? chatData.choices[0].message.content
@@ -232,7 +242,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             text: chunk,
-            voice: voiceSelect.value || "af_heart",
+            voice: voiceSelect.value || undefined,
             lang: speechLanguage() || "es",
             speed: 1.05
           })

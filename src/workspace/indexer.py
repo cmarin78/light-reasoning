@@ -146,13 +146,8 @@ class WorkspaceIndexer(IngestionMixin, QueryMixin):
         cand = Path(file_path).expanduser()
         target = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
 
-        # Security check: ensure path is inside root, user's projects or workspace
-        authorized = (
-            target.is_relative_to(root)
-            or target.is_relative_to(Path.home() / "Documents" / "Projects")
-            or target.is_relative_to(Path.cwd().resolve())
-        )
-        if not authorized:
+        # Security check: the workspace root is the only authorized tree.
+        if not target.is_relative_to(root):
             return {
                 "status": "error",
                 "error": f"Security boundary violation: target path {str(target)!r} is outside authorized project trees.",
