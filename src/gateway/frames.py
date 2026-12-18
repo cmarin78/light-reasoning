@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping, Sequence
 
-from gateway.react import ToolCall
+from gateway.react import ToolCall, _loads_arguments
 
 
 def _reset_frame(completion_id: str, created_time: int, model_name: str) -> str:
@@ -35,18 +35,8 @@ def _openai_calls(raw_calls: Sequence[Any]) -> list[ToolCall]:
         name = str(raw.get("name") or "").strip()
         if not name:
             continue
-        arguments = raw.get("arguments")
-        parsed: dict[str, Any] = {}
-        if isinstance(arguments, Mapping):
-            parsed = {str(key): value for key, value in arguments.items()}
-        elif isinstance(arguments, str) and arguments.strip():
-            try:
-                decoded = json.loads(arguments)
-            except json.JSONDecodeError:
-                decoded = None
-            if isinstance(decoded, Mapping):
-                parsed = {str(key): value for key, value in decoded.items()}
-        calls.append(ToolCall(name=name, arguments=parsed, raw=json.dumps(raw, default=str)))
+        arguments = _loads_arguments(raw.get("arguments"))
+        calls.append(ToolCall(name=name, arguments=arguments, raw=json.dumps(raw, default=str)))
     return calls
 
 

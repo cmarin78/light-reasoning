@@ -97,4 +97,12 @@ def test_openai_calls_parses_mapping_and_json_strings() -> None:
     assert [call.name for call in calls] == ["a", "b", "c"]
     assert calls[0].arguments == {"x": 1}
     assert calls[1].arguments == {"y": 2}
-    assert calls[2].arguments == {}
+    assert calls[2].arguments == {"input": "not json"}
+
+
+def test_default_known_tools_match_the_registry() -> None:
+    """The bare-call catalogue is derived from the registry, not a copy."""
+    from gateway.react import DEFAULT_KNOWN_TOOLS
+    from mcp.registry import MCPRegistry
+
+    assert set(DEFAULT_KNOWN_TOOLS) == set(MCPRegistry().tool_names)

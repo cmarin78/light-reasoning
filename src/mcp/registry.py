@@ -72,6 +72,9 @@ _TOOL_CAPABILITIES: Final[dict[str, frozenset[str]]] = {
     "workspace_exec": frozenset({"workspace", "execute", "code"}),
 }
 
+#: Names of every built-in tool, in catalogue order.
+BUILTIN_TOOL_NAMES: Final[tuple[str, ...]] = tuple(_TOOL_CAPABILITIES)
+
 #: Tools advertised when the turn does not ask for any capability.
 _CORE_TOOL_NAMES: Final[tuple[str, ...]] = (
     "web_search",

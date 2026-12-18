@@ -21,6 +21,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Final, Mapping, Sequence
 
+from mcp.registry import BUILTIN_TOOL_NAMES
+
 from reasoning.mcts_planner import (
     BRANCH_FAILURE_THRESHOLD,
     MCTSPlanner,
@@ -111,24 +113,7 @@ def resolve_max_tool_iterations(value: int | None) -> int:
     return max(1, min(int(value), MAX_TOOL_ITERATIONS_CEILING))
 
 #: Default tool names recognized for bare tool calls when no registry is supplied.
-DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = (
-    "web_search",
-    "verify_source",
-    "host_cli",
-    "docker_sandbox",
-    "deep_reasoning",
-    "ocr",
-    "record_dead_end",
-    "spawn_subagent",
-    "git_clone",
-    "git_inspect",
-    "workspace_index",
-    "workspace_map",
-    "workspace_query",
-    "workspace_inspect",
-    "workspace_write",
-    "workspace_exec",
-)
+DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = BUILTIN_TOOL_NAMES
 
 #: Opening marker of the inline tool-call dialect.
 TOOL_CALL_MARKER: Final[str] = "<tool_call>"

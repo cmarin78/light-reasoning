@@ -19,7 +19,8 @@ TESTS: dict[str, Callable[[Callable[..., Result]], bool]] = {
     == {"x": 1},
     "json_string_arguments_are_parsed": lambda f: f([{"name": "b", "arguments": '{"y": 2}'}])[0].arguments
     == {"y": 2},
-    "invalid_json_becomes_empty": lambda f: f([{"name": "c", "arguments": "not json"}])[0].arguments == {},
+    "invalid_json_keeps_the_input": lambda f: f([{"name": "c", "arguments": "not json"}])[0].arguments
+    == {"input": "not json"},
     "blank_string_becomes_empty": lambda f: f([{"name": "e", "arguments": "   "}])[0].arguments == {},
     "non_mapping_entries_are_skipped": lambda f: len(f(["x", {"arguments": {}}, {"name": "  "}])) == 0,
     "name_is_stripped": lambda f: f([{"name": "  git_tool  "}])[0].name == "git_tool",
