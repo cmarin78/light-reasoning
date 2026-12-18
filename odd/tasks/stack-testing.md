@@ -261,3 +261,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   writes the text, runs `execCommand("copy")` and marks the button) and the
   DOM-stub harness on both entries. 467 tests: 466 passed (the reranker
   latency check is load-sensitive). `mypy` clean, `ael` 0 findings.
+- **L31** T14 (next increment): `modules/message-meta.js` owns
+  `renderDeadEnds(container, warnings)` and
+  `renderTelemetry(container, meta, universeId)` (the universe is now a
+  parameter, not global state); app.js imports them. Verified with
+  `node --check`, an inline Node assertion under a document stub (telemetry
+  appended, empty dead ends a no-op, a dead-end panel inserted) and the
+  DOM-stub harness on both entries. 467 tests: 465 passed; the two live
+  latency checks (gateway health, reranker) are load-sensitive. `mypy` clean,
+  `ael` 0 findings.
