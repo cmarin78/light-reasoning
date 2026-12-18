@@ -222,6 +222,17 @@ def spawn_subagent(
     choices = body.get("choices") or []
     message = (choices[0].get("message", {}) if choices else {}) or {}
     result = str(message.get("content", "") or "")
+    if not result.strip():
+        # An empty reply is not a delegation result: report the failure but keep
+        # the latency and model evidence gathered from the worker.
+        return {
+            "status": "error",
+            "role": clean_role,
+            "result": result,
+            "error": "the CPU worker returned an empty result",
+            "latency_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "worker_model": worker_model or str(payload["model"]),
+        }
     return {
         "status": "success",
         "role": clean_role,

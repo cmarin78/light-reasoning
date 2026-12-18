@@ -273,21 +273,10 @@ class CuriosityEngine:
             )
 
         if not synthesis:
-            # Fallback heuristic if synthesis was unavailable
-            synthesis = {
-                "concept": {
-                    "name": topic[:50],
-                    "domain": str(cue.get("domain", "general")),
-                    "definition": f"Investigación autónoma sobre {topic}.",
-                },
-                "heuristic": {
-                    "trigger": f"cuando se trabaja con {topic[:40]}",
-                    "action": f"verificar especificaciones y primitivas de {topic[:40]}",
-                    "avoid": "asumir compatibilidad o respuestas especulativas",
-                    "lesson": f"La arquitectura de {topic[:40]} requiere primitivas específicas.",
-                    "confidence": 0.75,
-                },
-            }
+            # The worker synthesis failed. Evidence gathered from search is kept
+            # in the report below, but it is not knowledge on its own: nothing
+            # is fabricated from the topic and the cue is not resolved.
+            synthesis = {}
 
         # 3. Ingest into Declarative and Procedural Memory
         concept_data = synthesis.get("concept") or {}
@@ -318,6 +307,37 @@ class CuriosityEngine:
             heuristic_id = self.procedural.store_heuristic(
                 heuristic_dict,
                 universe_id=str(cue.get("source_universe", "univ-default")),
+            )
+
+        if concept_id is None and heuristic_id is None:
+            # Nothing reached memory: neither a concept nor a heuristic was
+            # persisted. Return the cue to PENDING so a later cycle retries and
+            # keep the gathered evidence in the report instead of resolving it.
+            self.graph.upsert_curiosity_cue(
+                cue_id=cue_id,
+                topic=topic,
+                domain=str(cue["domain"]),
+                rationale=str(cue["rationale"]),
+                priority=float(cue["priority"]),
+                state=STATE_CURIOUS_PENDING,
+                source_universe=str(cue["source_universe"]),
+            )
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            logger.warning(
+                "Curiosity cue %s left pending: the synthesis had no concept or heuristic to persist",
+                cue_id,
+            )
+            return CuriosityExplorationReport(
+                cue_id=cue_id,
+                topic=topic,
+                success=False,
+                search_queries=[search_query],
+                sources=sources,
+                error=(
+                    "The worker synthesis produced neither a concept nor a "
+                    "heuristic to persist."
+                ),
+                elapsed_ms=elapsed_ms,
             )
 
         # 4. Sprout recursive next doubt / curiosity cue if discovered

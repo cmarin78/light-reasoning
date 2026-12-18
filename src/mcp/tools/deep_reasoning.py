@@ -98,9 +98,21 @@ def deep_reasoning(
     # If the output tokens were consumed within reasoning_content, ensure we extract the core conclusion
     final_output = content or reasoning_content
 
+    tokens_evaluated = data.get("usage", {}).get("total_tokens", 0)
+    if not final_output:
+        # Neither content nor reasoning came back: there is no solution to
+        # report, so the call is a failure even though the HTTP request worked.
+        return {
+            "status": "error",
+            "error": "the reasoning engine returned an empty solution",
+            "solution": "",
+            "chain_of_thought_preview": "",
+            "tokens_evaluated": tokens_evaluated,
+        }
+
     return {
         "status": "success",
         "solution": final_output,
         "chain_of_thought_preview": reasoning_content[:800] if reasoning_content else "",
-        "tokens_evaluated": data.get("usage", {}).get("total_tokens", 0),
+        "tokens_evaluated": tokens_evaluated,
     }

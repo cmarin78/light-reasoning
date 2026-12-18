@@ -189,15 +189,18 @@ def record_dead_end(
                 "error": f"Failed to record dead end in cognitive graph: {exc}",
             }
 
-    # Fallback if no active session is attached
+    # Fallback if no active session is attached: nothing is persisted, so the
+    # report must not claim success. The computed identity is still returned so
+    # a caller can log it or retry once a session exists.
     return {
-        "status": "success",
+        "status": "skipped",
         "concept_id": concept_id,
         "name": clean_name,
         "penalty_weight": penalty,
         "universe_id": universe_id,
         "triggers": triggers,
-        "message": f"Dead-end '{clean_name}' registered (session-less mode).",
+        "message": f"Dead-end '{clean_name}' not persisted (session-less mode).",
+        "error": "no active cognitive session: the dead-end was not persisted",
     }
 
 

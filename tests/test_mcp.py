@@ -38,8 +38,10 @@ from mcp import (  # noqa: E402
     web_search,
 )
 from mcp.registry import MCPRegistry  # noqa: E402
+from mcp.tools.deep_reasoning import deep_reasoning  # noqa: E402
 from mcp.tools.git_tool import git_clone, git_inspect, validate_repo_url  # noqa: E402
 from mcp.tools.record_dead_end import record_dead_end  # noqa: E402
+from mcp.tools.spawn_subagent import spawn_subagent  # noqa: E402
 from mcp.tools.web_search import verify_sources_pool  # noqa: E402
 
 
@@ -646,14 +648,45 @@ def test_gateway_api_tools_execute_unknown_tool() -> None:
 
 
 def test_record_dead_end_tool_standalone() -> None:
+    """Without an attached session nothing is persisted: the report says so."""
     res = record_dead_end(
         concept_name="insecure_pickle",
         rationale="Remote code execution vulnerability on untrusted bytes",
         penalty_weight=2.5,
     )
-    assert res["status"] == "success"
+    assert res["status"] == "skipped"
+    assert "not persisted" in res["error"]
     assert res["concept_id"] == "insecure_pickle"
     assert res["penalty_weight"] == 2.5
+
+
+def test_spawn_subagent_empty_result_is_a_failure() -> None:
+    """A worker reply without content must not be reported as success."""
+    empty_response = MagicMock()
+    empty_response.read.return_value = json.dumps(
+        {"choices": [{"message": {"content": ""}}]}
+    ).encode("utf-8")
+    empty_response.__enter__.return_value = empty_response
+    with patch("mcp.tools.spawn_subagent._worker_model", return_value=""), \
+         patch("urllib.request.urlopen", return_value=empty_response):
+        res = spawn_subagent("tarea", base_url="http://worker.test")
+    assert res["status"] == "error"
+    assert "empty" in res["error"]
+    assert res["result"] == ""
+
+
+def test_deep_reasoning_empty_solution_is_a_failure() -> None:
+    """A reply without content nor reasoning must not be reported as success."""
+    empty_response = MagicMock()
+    empty_response.read.return_value = json.dumps(
+        {"choices": [{"message": {"content": "", "reasoning_content": ""}}]}
+    ).encode("utf-8")
+    empty_response.__enter__.return_value = empty_response
+    with patch("urllib.request.urlopen", return_value=empty_response):
+        res = deep_reasoning("problema trivial")
+    assert res["status"] == "error"
+    assert "empty" in res["error"]
+    assert res["solution"] == ""
 
 
 def test_gateway_api_create_dead_end_endpoint() -> None:

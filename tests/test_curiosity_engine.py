@@ -268,8 +268,8 @@ def test_explore_cue_with_ungrounded_worker_output_writes_nothing(temp_graph_dir
     graph.close()
 
 
-def test_explore_cue_with_search_evidence_keeps_fallback_on_worker_failure(temp_graph_dir: str) -> None:
-    """With usable search evidence the previous topic-derived fallback still applies."""
+def test_explore_cue_with_search_evidence_and_worker_failure_reports_failure(temp_graph_dir: str) -> None:
+    """Search evidence alone is not knowledge: a failed synthesis neither validates nor succeeds."""
     graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
     procedural = ProceduralMemoryEngine(graph, embedder=None)
     engine = CuriosityEngine(graph=graph, procedural=procedural)
@@ -294,13 +294,61 @@ def test_explore_cue_with_search_evidence_keeps_fallback_on_worker_failure(temp_
          patch("urllib.request.urlopen", side_effect=OSError("worker unavailable")):
         report = engine.explore_cue("cue_evidence")
 
-    assert report.success is True
-    assert report.concept_id is not None
-    concept = graph.get_concept(report.concept_id)
-    assert concept is not None
-    assert concept["state"] == STATE_VALIDATED
+    assert report.success is False
+    assert report.concept_id is None
+    assert report.heuristic_id is None
+    assert report.error
+    # The useful partial output (where the evidence came from) is preserved.
+    assert report.sources == ["https://example.test/doc"]
+    assert graph.fetch_concepts(limit=10) == []
+    assert graph.fetch_procedural_heuristics() == []
     cue = graph.get_curiosity_cue("cue_evidence")
     assert cue is not None
-    assert cue["state"] == STATE_CURIOUS_RESOLVED
+    assert cue["state"] == STATE_CURIOUS_PENDING
+    assert cue["resolved_at"] == 0
+
+    graph.close()
+
+
+def test_explore_cue_with_evidence_but_no_persistable_synthesis_reports_failure(temp_graph_dir: str) -> None:
+    """A synthesis that yields neither a concept nor a heuristic is not a success."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    procedural = ProceduralMemoryEngine(graph, embedder=None)
+    engine = CuriosityEngine(graph=graph, procedural=procedural)
+    graph.upsert_curiosity_cue(
+        cue_id="cue_no_persist",
+        topic="Tema sin síntesis persistible",
+        domain="system",
+        priority=0.6,
+    )
+
+    unstorable = {
+        "concept": {},
+        "heuristic": {"trigger": "cuando algo pasa", "confidence": 0.9},
+    }
+    search_results = {
+        "status": "success",
+        "results": [
+            {
+                "title": "Documentación",
+                "snippet": "Evidencia técnica útil para destilar.",
+                "url": "https://example.test/doc",
+            }
+        ],
+    }
+    with patch("reasoning.curiosity_engine.web_search", return_value=search_results), \
+         patch("urllib.request.urlopen", return_value=_worker_response(json.dumps(unstorable))):
+        report = engine.explore_cue("cue_no_persist")
+
+    assert report.success is False
+    assert report.concept_id is None
+    assert report.heuristic_id is None
+    assert report.error
+    assert graph.fetch_concepts(limit=10) == []
+    assert graph.fetch_procedural_heuristics() == []
+    cue = graph.get_curiosity_cue("cue_no_persist")
+    assert cue is not None
+    assert cue["state"] == STATE_CURIOUS_PENDING
+    assert cue["resolved_at"] == 0
 
     graph.close()

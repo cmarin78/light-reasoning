@@ -11,6 +11,7 @@ from typing import Final
 import urllib.request
 
 from reasoning.adversarial_critic import AdversarialCritic
+from inference.config import MAIN_MODEL
 from reasoning.goal.dispatch import GoalTask
 from reasoning.goal.models import (
     DEFAULT_DOMAIN_PROFILE_KEY,
@@ -659,7 +660,7 @@ class PlanningMixin:
     def _generate_subtopics_from_llm(self, topic: str, count: int) -> list[tuple[str, str]] | None:
         """Query GPU Master (:8081) to generate a tailored chapter outline for any topic."""
         payload = {
-            "model": "Qwen2.5-14B-Instruct-Q4_K_M",
+            "model": MAIN_MODEL,
             "messages": [
                 {
                     "role": "system",
