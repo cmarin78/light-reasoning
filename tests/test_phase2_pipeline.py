@@ -13,12 +13,16 @@ import sys
 import tempfile
 import time
 from functools import partial
+from pathlib import Path
 from typing import Any, Callable, cast
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+import core.session as session_module  # noqa: E402
+from core.session import ChatSession, LocalHashEmbedder  # noqa: E402
 from pipeline.async_worker import AsyncExtractionPipeline  # noqa: E402
 from pipeline.eviction_monitor import EvictionMonitor, HeuristicTokenCounter  # noqa: E402
 from pipeline.hebbian_decay import HebbianDecayEngine, updated_weight  # noqa: E402
@@ -626,3 +630,116 @@ def test_hebbian_weight_law_clamps_and_gates_the_bonus() -> None:
         == updated_weight(0.5, 0.015, 0, 1.0, 0.12),
         "a negative co-occurrence count must be clamped to zero",
     )
+
+
+# ----------------------------------------------------------------------
+# Fast-path budget (P2.3)
+# ----------------------------------------------------------------------
+_FAST_PATH_STAGE_LIMITS = (
+    "FAST_PATH_RETRIEVAL_LIMIT_MS",
+    "FAST_PATH_ACTIVATION_LIMIT_MS",
+    "FAST_PATH_TRANSFER_LIMIT_MS",
+    "FAST_PATH_CONTEXT_LIMIT_MS",
+)
+
+
+def _budget_session(tmp_path: Path, name: str) -> ChatSession:
+    """Build an offline session whose fast path needs no live stack."""
+    return ChatSession(
+        universe_id=f"u-{name}",
+        db_path=str(tmp_path / f"kuzu_{name}"),
+        wal_path=str(tmp_path / f"wal_{name}.duckdb"),
+        offline_simulation=True,
+        embedder=LocalHashEmbedder(),
+    )
+
+
+def _unbounded_stage_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raise every per-stage limit so only the forced stage can be recorded."""
+    for name in _FAST_PATH_STAGE_LIMITS:
+        monkeypatch.setattr(session_module, name, float("inf"))
+
+
+def test_prepare_turn_degrades_optional_enrichments_over_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spent fast-path budget skips the optional enrichments but keeps a prompt."""
+    _unbounded_stage_limits(monkeypatch)
+    called: list[str] = []
+
+    def _record(name: str) -> Callable[..., list[dict[str, Any]]]:
+        def stub(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+            called.append(name)
+            return []
+
+        return stub
+
+    with _budget_session(tmp_path, "over-budget") as session:
+        def _slow_rerank(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+            time.sleep(session_module.FAST_PATH_DEGRADE_MS / 1000.0 + 0.02)
+            return []
+
+        monkeypatch.setattr(session.retrieval, "rerank_turns", _slow_rerank)
+        monkeypatch.setattr(session, "_hydrate_evicted_wal_snippets", _record("wal"))
+        monkeypatch.setattr(session, "_hydrate_epoch_summaries", _record("epoch"))
+        monkeypatch.setattr(session.procedural, "retrieve_heuristics", _record("heuristics"))
+        monkeypatch.setattr(session.procedural, "retrieve_experiences", _record("experiences"))
+
+        prepared = session.prepare_turn("hello over budget")
+
+    assert prepared.prompt, "the context assembly must always produce a usable prompt"
+    assert prepared.procedural_heuristics == []
+    assert prepared.procedural_experiences == []
+    assert called == [], "a spent budget must skip every optional enrichment"
+    assert prepared.degraded_stages == (
+        "wal_hydration",
+        "epoch_hydration",
+        "procedural_recall",
+    )
+
+
+def test_prepare_turn_keeps_enrichments_within_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Within the budget the enrichments still run and reach the prepared turn."""
+    _unbounded_stage_limits(monkeypatch)
+    wal_node = {
+        "id": "wal_turn_1",
+        "name": "[Evicted WAL Turn 1 · USER] sentinel",
+        "domain": "episodic_wal",
+        "state": "VERBATIM_WAL",
+        "score": 0.9,
+        "hops": 1,
+    }
+    heuristics = [{"id": "recipe_1", "name": "Recipe", "reward": 1.0}]
+
+    with _budget_session(tmp_path, "within-budget") as session:
+        monkeypatch.setattr(
+            session, "_hydrate_evicted_wal_snippets", lambda *_a, **_k: [dict(wal_node)]
+        )
+        monkeypatch.setattr(session, "_hydrate_epoch_summaries", lambda *_a, **_k: [])
+        monkeypatch.setattr(
+            session.procedural, "retrieve_heuristics", lambda *_a, **_k: list(heuristics)
+        )
+        monkeypatch.setattr(session.procedural, "retrieve_experiences", lambda *_a, **_k: [])
+
+        prepared = session.prepare_turn("hello within budget")
+
+    assert prepared.degraded_stages == ()
+    assert prepared.procedural_heuristics == heuristics
+    assert any(node.get("id") == "wal_turn_1" for node in prepared.activated)
+    assert prepared.prompt
+
+
+def test_prepare_turn_records_a_stage_over_its_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stage over its own limit is recorded without dropping the prompt."""
+    _unbounded_stage_limits(monkeypatch)
+    monkeypatch.setattr(session_module, "FAST_PATH_ACTIVATION_LIMIT_MS", 0.0)
+
+    with _budget_session(tmp_path, "stage-limit") as session:
+        prepared = session.prepare_turn("hello stage limit")
+
+    assert "activation" in prepared.degraded_stages
+    assert prepared.prompt

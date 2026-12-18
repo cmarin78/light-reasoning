@@ -115,6 +115,22 @@ NEURAL_RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.65
 #: Default generation length of a reply (2048 tokens allows full scripts/explanations).
 DEFAULT_MAX_TOKENS: Final[int] = 2048
 
+#: Target wall-clock budget of the synchronous fast path (see module docstring).
+FAST_PATH_BUDGET_MS: Final[float] = 50.0
+
+#: Hard limit that engages the degrade path. Optional enrichments are only
+#: dropped when the fast path is far beyond its target, so ordinary turns
+#: never lose context just because the machine is busy.
+FAST_PATH_DEGRADE_MS: Final[float] = 250.0
+
+#: Per-stage limits of the fast path. A stage that exceeds its limit is
+#: recorded in :attr:`PreparedTurn.degraded_stages` for the gateway telemetry;
+#: the mandatory stages still run so a usable prompt is always produced.
+FAST_PATH_RETRIEVAL_LIMIT_MS: Final[float] = 20.0
+FAST_PATH_ACTIVATION_LIMIT_MS: Final[float] = 10.0
+FAST_PATH_TRANSFER_LIMIT_MS: Final[float] = 5.0
+FAST_PATH_CONTEXT_LIMIT_MS: Final[float] = 10.0
+
 _ENTITY_SUBQUERY_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\b(?:[A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑáéíóúñ0-9]*(?:-[A-Za-zÁÉÍÓÚÑáéíóúñ0-9]+)+|"
     r"[A-ZÁÉÍÓÚÑ][a-zA-Záéíóúñ0-9]+(?:\s+[A-ZÁÉÍÓÚÑ][a-zA-Záéíóúñ0-9]+)+|"
@@ -430,6 +446,9 @@ class PreparedTurn:
     activation_ms: float = 0.0
     transfer_ms: float = 0.0
     context_ms: float = 0.0
+    #: Stages that exceeded their limit or optional enrichments skipped because
+    #: the fast-path budget was spent, in execution order.
+    degraded_stages: tuple[str, ...] = ()
 
 
 class ChatSession:
@@ -833,6 +852,11 @@ class ChatSession:
     # ------------------------------------------------------------------
     # Fast path
     # ------------------------------------------------------------------
+    @staticmethod
+    def _fast_path_budget_spent(started: float) -> bool:
+        """Return whether the hard fast-path limit has been exceeded since ``started``."""
+        return (time.perf_counter() - started) * 1000.0 >= FAST_PATH_DEGRADE_MS
+
     def prepare_turn(
         self,
         user_text: str,
@@ -853,6 +877,7 @@ class ChatSession:
         target = universe_id or self.universe_id
         monitor = self.monitor_for(target)
         started = time.perf_counter()
+        degraded_stages: list[str] = []
 
         retrieval_started = time.perf_counter()
         # Multi-entity retrieval: when a question mentions several distinct
@@ -867,6 +892,8 @@ class ChatSession:
         ranked = self.retrieval.rerank_concepts(user_text, retrieved, subqueries=subqueries)
         seed_scores = {key: score for key, score in ranked}
         retrieval_ms = (time.perf_counter() - retrieval_started) * 1000.0
+        if retrieval_ms > FAST_PATH_RETRIEVAL_LIMIT_MS:
+            degraded_stages.append("retrieval")
 
         activation_started = time.perf_counter()
         activated = (
@@ -875,6 +902,8 @@ class ChatSession:
             else []
         )
         activation_ms = (time.perf_counter() - activation_started) * 1000.0
+        if activation_ms > FAST_PATH_ACTIVATION_LIMIT_MS:
+            degraded_stages.append("activation")
 
         transfer_started = time.perf_counter()
         seed_candidates = list(seed_scores.keys())
@@ -884,13 +913,26 @@ class ChatSession:
             target, candidates, include_local=True, user_text=user_text
         )
         transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
+        if transfer_ms > FAST_PATH_TRANSFER_LIMIT_MS:
+            degraded_stages.append("transfer")
 
         context_started = time.perf_counter()
         buffer_turns = self.retrieval.rerank_turns(user_text, monitor.get_active_buffer())
-        hydrated_wal = self._hydrate_evicted_wal_snippets(
-            target, user_text, subqueries, buffer_turns, max_snippets=3
-        )
-        hydrated_epochs = self._hydrate_epoch_summaries(target, user_text, limit=10)
+        # WAL/epoch hydration and procedural recall are optional enrichments:
+        # once the total budget is spent they are skipped (empty values) so the
+        # mandatory retrieval, activation and assembly still finish in time.
+        hydrated_wal: list[dict[str, Any]] = []
+        if self._fast_path_budget_spent(started):
+            degraded_stages.append("wal_hydration")
+        else:
+            hydrated_wal = self._hydrate_evicted_wal_snippets(
+                target, user_text, subqueries, buffer_turns, max_snippets=3
+            )
+        hydrated_epochs: list[dict[str, Any]] = []
+        if self._fast_path_budget_spent(started):
+            degraded_stages.append("epoch_hydration")
+        else:
+            hydrated_epochs = self._hydrate_epoch_summaries(target, user_text, limit=10)
         extra_context = hydrated_epochs + hydrated_wal
         warning_by_id = {
             str(w.get("concept_id", "")): w
@@ -916,11 +958,16 @@ class ChatSession:
             for w in transfer.warnings
             if str(w.get("concept_id", "")) not in active_ids
         ]
-        procedural_heuristics = self.procedural.retrieve_heuristics(user_text)
-        # Proactive grounding: the consolidated experiences of the past
-        # sessions that match this question are injected as directives, so
-        # the model starts from what was learned instead of rediscovering it.
-        procedural_experiences = self.procedural.retrieve_experiences(user_text)
+        procedural_heuristics: list[dict[str, Any]] = []
+        procedural_experiences: list[dict[str, Any]] = []
+        if self._fast_path_budget_spent(started):
+            degraded_stages.append("procedural_recall")
+        else:
+            procedural_heuristics = self.procedural.retrieve_heuristics(user_text)
+            # Proactive grounding: the consolidated experiences of the past
+            # sessions that match this question are injected as directives, so
+            # the model starts from what was learned instead of rediscovering it.
+            procedural_experiences = self.procedural.retrieve_experiences(user_text)
 
         effective_user_text = user_text
         if "[ANCLAJE TEMPORAL:" not in user_text:
@@ -941,6 +988,8 @@ class ChatSession:
         )
         zone_counts = self.retrieval.assembler.validate_budget(prompt, strict=False)
         context_ms = (time.perf_counter() - context_started) * 1000.0
+        if context_ms > FAST_PATH_CONTEXT_LIMIT_MS:
+            degraded_stages.append("context")
 
         fast_path_ms = (time.perf_counter() - started) * 1000.0
         return PreparedTurn(
@@ -959,6 +1008,7 @@ class ChatSession:
             activation_ms=activation_ms,
             transfer_ms=transfer_ms,
             context_ms=context_ms,
+            degraded_stages=tuple(degraded_stages),
         )
 
     # ------------------------------------------------------------------
