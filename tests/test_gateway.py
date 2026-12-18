@@ -408,6 +408,7 @@ def test_index_serves_the_spa() -> None:
     assert "Synap" in text, "the index page must carry the Synap brand"
     assert "universe-list" in text, "the index page must expose the universe switcher"
     assert "/static/app.js" in text, "the index page must load its application script"
+    assert "/static/styles.css" in text, "the index page must load its stylesheet"
 
     # The application logic lives in the static asset; it must wire the turn
     # to the OpenAI endpoint and route it by universe.
@@ -428,6 +429,8 @@ def test_static_assets_are_served() -> None:
     for asset in (
         "app.js",
         "voice.js",
+        "styles.css",
+        "voice.css",
         "modules/attachments.js",
         "modules/audio-session.js",
         "modules/clipboard.js",

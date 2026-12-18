@@ -75,12 +75,12 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
 ### Phase 4 - interactive surfaces
 
 - [x] **P4.1** Unify the two REPL dispatchers (`cli/commands/chat.py`).
-- [ ] **P4.2** Graceful streaming interrupt, persistent history and key
+- [x] **P4.2** Graceful streaming interrupt, persistent history and key
       bindings (`cli/commands/chat.py`, `cli/prompt.py`).
 - [x] **P4.3** Voice UI consumes the SSE reply (done); streamed STT/TTS is
       blocked by the one-JSON-body and whole-WAV contracts, documented with
       evidence in `sensory/audio_engine.py` and `gateway/routes/sensory.py`.
-- [ ] **P4.4** Split the remaining SPA assets and verify static serving
+- [x] **P4.4** Split the remaining SPA assets and verify static serving
       (`gateway/static/`).
 
 ## Log
@@ -211,3 +211,15 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
   WAV header frame count), so they were documented instead of invented.
 - **L27** Combined verification: `mypy` clean on 193 files, `ael check
   --strict` 0 findings, full suite 505 passed.
+- **L28** P4.2 evidence: `KeyboardInterrupt` during streamed replies is caught in
+  both turn paths (the Rich Live region already closes in its `finally`),
+  history moved to a file-backed `FileHistory` at `./data/synap_cli_history`,
+  and documented key bindings were added (Ctrl+L, Ctrl+U, Alt+Enter; Ctrl+C
+  untouched). Two RED-first tests.
+- **L29** P4.4 evidence: the inline CSS of both SPAs moved to
+  `/static/styles.css` and `/static/voice.css`; the gateway static test now
+  serves them and the index test asserts the stylesheet link.
+- **L30** Final verification: `mypy` clean on 193 files, `ael check --strict`
+  0 findings, full suite 506 passed with only the documented reranker latency
+  flake (passes on rerun under load).
+- **L31** Phases 2-4 done.
