@@ -136,6 +136,7 @@ class DeadEndPropagator:
             raise ValueError("target_universe_id must be a non-empty string")
 
         candidates = list(dict.fromkeys(candidate_concept_ids))
+        explicit_hits: set[str] = set()
 
         # Check explicit concept name or id matches in the user's prompt text
         if user_text:
@@ -151,6 +152,7 @@ class DeadEndPropagator:
                 cid_match = bool(cid and re.search(rf"\b{re.escape(cid)}\b", norm_q))
                 cname_match = bool(cname and re.search(rf"\b{re.escape(cname)}\b", norm_q))
                 if cid_match or cname_match:
+                    explicit_hits.add(str(de.get("concept_id", "")))
                     if cid not in candidates:
                         candidates.append(cid)
 
@@ -171,6 +173,14 @@ class DeadEndPropagator:
             origin_universe = str(origin["origin_universe_id"])
             cross_universe = origin_universe != target_universe_id
             if not cross_universe and not include_local:
+                continue
+            # A dead end without penalty carries no negative evidence: it is
+            # informative only when the user explicitly names it, never when it
+            # merely sits near the query in the embedding space.
+            if (
+                float(origin["penalty_weight"]) <= 0.0
+                and str(origin["concept_id"]) not in explicit_hits
+            ):
                 continue
             key = (str(origin["concept_id"]), origin_universe)
             if key in seen:

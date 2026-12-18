@@ -285,6 +285,39 @@ def test_dead_end_topological_bridging(
     check(len(transfer_clean.warnings) == 0, "unrelated query must produce zero warnings")
 
 
+def test_zero_penalty_dead_end_stays_informational(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    """A dead end with no penalty carries no negative evidence.
+
+    Semantic proximity alone must not raise it as a transfer warning; only an
+    explicit mention of its id or name keeps it informative.
+    """
+    engine.start_session("univ-noise", "Noise")
+    engine.start_session("univ-probe-zero", "Probe Zero")
+    graph.upsert_concept(
+        concept_id="dead_zero",
+        name="Utilizar primitivas formales para el analisis",
+        domain="dead_end",
+        state=STATE_FAILED_DEAD_END,
+    )
+
+    proximity = engine.transfer_context("univ-probe-zero", ["dead_zero"])
+    check(
+        len(proximity.warnings) == 0,
+        "a zero-penalty dead end must not transfer on semantic proximity alone",
+    )
+
+    named = engine.transfer_context(
+        "univ-probe-zero", [], user_text="¿Sigue prohibido dead_zero?"
+    )
+    check(
+        len(named.warnings) == 1,
+        "an explicitly named zero-penalty dead end must still inform",
+    )
+
+
 # ----------------------------------------------------------------------
 # Conflict arbitration
 # ----------------------------------------------------------------------
@@ -491,6 +524,7 @@ def main() -> int:
                 lambda: test_canonical_bridging(engine),
                 lambda: test_dead_end_transfer(graph, wal, engine),
                 lambda: test_dead_end_topological_bridging(graph, engine),
+                lambda: test_zero_penalty_dead_end_stays_informational(graph, engine),
                 lambda: test_conflict_arbitration(graph, engine),
                 lambda: test_universe_branching(graph, engine),
                 lambda: test_multiverse_deterministic_reasoning_audit(graph, engine),
