@@ -443,3 +443,13 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   inline Node assertions (initial idle, pill reset before each class, labels,
   captions, mic toggling) and the DOM-stub harness on both entries.
   467 passed, `mypy` clean, `ael` 0 findings.
+- **L51** T14 (next increment): `modules/conversation.js` owns the conversation
+  rendering (`createConversationRenderer({el, state, messageNodeRenderer,
+  streamView})`); the two earlier factories receive a lazy
+  `renderConversation` reference because they are instantiated before it. The
+  DOM-stub harness now prints the failing stack (it located a wrongly cut
+  `createComposer` line and a double-prefixed lambda). The gateway asset test
+  covers the module. Verified with `node --check`, inline Node assertions
+  (empty state shown, view cleared, one node per message, empty state hidden,
+  one scroll) and the harness on both entries. 467 tests: 466 passed (the
+  reranker latency check is load-sensitive). `mypy` clean, `ael` 0 findings.

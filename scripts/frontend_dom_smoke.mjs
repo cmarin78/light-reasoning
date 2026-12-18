@@ -183,6 +183,7 @@ for (const script of scripts) {
   } catch (error) {
     failed = true;
     console.log(`FAIL ${script}: ${error.name}: ${error.message}`);
+    console.log(error.stack);
   }
 }
 process.exit(failed ? 1 : 0);

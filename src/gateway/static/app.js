@@ -6,6 +6,7 @@ import { createAttachmentController } from "./modules/attachments.js";
 import { copyToClipboard } from "./modules/clipboard.js";
 import { createCommandCards } from "./modules/command-cards.js";
 import { createComposer } from "./modules/composer.js";
+import { createConversationRenderer } from "./modules/conversation.js";
 import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
 import { createStatusRefresher } from "./modules/status.js";
 import { renderToolCall, updateToolCall } from "./modules/tool-render.js";
@@ -196,7 +197,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     saveThreads();
     syncThreadToServer(thread);
     threadList.renderThreads();
-    renderConversation();
+    conversationRenderer.renderConversation();
     el.prompt.value = "";
     composer.autoGrow();
     el.prompt.focus();
@@ -219,7 +220,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     saveThreads();
     deleteThreadOnServer(threadId);
     threadList.renderThreads();
-    renderConversation();
+    conversationRenderer.renderConversation();
   }
 
   function selectThread(threadId) {
@@ -232,7 +233,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     }
     el.lengthPreset.value = thread.max_tokens !== undefined ? String(thread.max_tokens) : "-1";
     threadList.renderThreads();
-    renderConversation();
+    conversationRenderer.renderConversation();
     if (window.innerWidth <= 860) toggleSidebar(false);
   }
 
@@ -305,7 +306,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   const messageActions = createMessageActions({
     activeThread,
     el,
-    renderConversation,
+    renderConversation: () => conversationRenderer.renderConversation(),
     saveThreads,
     state,
     streamAssistantTurn,
@@ -316,30 +317,19 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     activeThread,
     continueGeneration,
     messageActions,
-    renderConversation,
+    renderConversation: () => conversationRenderer.renderConversation(),
     renderFinishNote,
     speakText,
     state,
   });
 
-  function renderConversation() {
-    el.threadView.innerHTML = "";
-    if (!state.messages.length) {
-      el.empty.style.display = "";
-      return;
-    }
-    el.empty.style.display = "none";
-    state.messages.forEach(function (message, idx) {
-      const node = messageNodeRenderer.messageNode(message, idx);
-      el.threadView.appendChild(node);
-      const content = node.querySelector(".content");
-      renderMath(content);
-      enhanceCodeBlocks(content);
-    });
-    streamView.scrollToBottom(true);
-  }
-
   const composer = createComposer({ state, el });
+  const conversationRenderer = createConversationRenderer({
+    el,
+    state,
+    messageNodeRenderer,
+    streamView,
+  });
 
   function renderFinishNote(container, kind, text, onContinue) {
     const note = document.createElement("div");
@@ -994,7 +984,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     } else if (trimmedCmd.startsWith("/clear")) {
       thread.messages = [];
       saveThreads();
-      renderConversation();
+      conversationRenderer.renderConversation();
     } else {
       await streamAssistantTurn(thread, assistant, node);
     }
@@ -1193,7 +1183,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     createThread();
   }
   threadList.renderThreads();
-  renderConversation();
+  conversationRenderer.renderConversation();
   syncThreadsFromServer();
   statusRefresher.refreshHealth();
   statusRefresher.refreshUniverses();
