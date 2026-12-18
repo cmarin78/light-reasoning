@@ -203,3 +203,11 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   two failures are the load-sensitive live latency checks (gateway health and
   the reranker budget), which pass when the machine is idle. `mypy` clean,
   `ael` 0 findings. Remaining: more modules out of the two entry scripts.
+- **L22** T14 (next increment): `static/modules/threads.js` owns thread
+  persistence and normalization (`int`, `isThread`, `normalizeMessage`,
+  `loadStoredThreads`, `saveStoredThreads`, `threadTitle`, `STORAGE_KEY`,
+  `TITLE_LIMIT`); app.js keeps only the state-bound `loadThreads`/`saveThreads`
+  wrappers. Verified with `node --check` and the DOM-stub harness
+  (`OK app.js`, `OK voice.js`) plus the gateway asset tests. 467 tests:
+  466 passed; the reranker latency check is load-sensitive. `mypy` clean,
+  `ael` 0 findings.

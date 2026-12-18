@@ -1,10 +1,8 @@
 import { escapeHtml, renderMarkdown } from "./modules/markdown.js";
+import { int, loadStoredThreads, normalizeMessage, saveStoredThreads, threadTitle } from "./modules/threads.js";
 
 (function () {
   "use strict";
-
-  const STORAGE_KEY = "synap_chat_threads";
-  const TITLE_LIMIT = 28;
 
   const state = {
     universe: "univ-default",
@@ -202,48 +200,11 @@ import { escapeHtml, renderMarkdown } from "./modules/markdown.js";
 
   /* ---------------------------------------------------------------- threads */
   function loadThreads() {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
-      state.threads = Array.isArray(parsed) ? parsed.filter(isThread) : [];
-      state.threads.forEach(function (thread) {
-        thread.messages = (thread.messages || []).map(normalizeMessage);
-        if (!thread.title) thread.title = "New chat";
-      });
-    } catch (error) {
-      state.threads = [];
-    }
-  }
-
-  function isThread(candidate) {
-    return (
-      candidate &&
-      typeof candidate.id === "string" &&
-      typeof candidate.universe_id === "string" &&
-      Array.isArray(candidate.messages)
-    );
-  }
-
-  function normalizeMessage(message) {
-    const normalized = {
-      role: message && message.role === "user" ? "user" : "assistant",
-      content: message && typeof message.content === "string" ? message.content : "",
-      telemetry: null,
-    };
-    if (!message) return normalized;
-    if (message.telemetry) normalized.telemetry = message.telemetry;
-    if (Array.isArray(message.warnings)) normalized.warnings = message.warnings;
-    if (typeof message.finish_reason === "string") normalized.finish_reason = message.finish_reason;
-    if (typeof message.stopped_reason === "string") normalized.stopped_reason = message.stopped_reason;
-    return normalized;
+    state.threads = loadStoredThreads();
   }
 
   function saveThreads() {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state.threads));
-    } catch (error) {
-      /* storage may be unavailable (private mode) */
-    }
+    saveStoredThreads(state.threads);
   }
 
   /* ---------------------------------------------------------------- sync */
@@ -293,11 +254,6 @@ import { escapeHtml, renderMarkdown } from "./modules/markdown.js";
     } catch (error) {
       /* the local cache stays authoritative while the gateway is unreachable */
     }
-  }
-
-  function int(value) {
-    const parsed = parseInt(value, 10);
-    return Number.isFinite(parsed) ? parsed : 0;
   }
 
   async function fetchThread(threadId) {
@@ -359,12 +315,6 @@ import { escapeHtml, renderMarkdown } from "./modules/markdown.js";
       if (state.threads[index].id === state.activeThreadId) return state.threads[index];
     }
     return null;
-  }
-
-  function threadTitle(text) {
-    const clean = String(text || "").replace(/\s+/g, " ").trim();
-    if (!clean) return "New chat";
-    return clean.length > TITLE_LIMIT ? clean.slice(0, TITLE_LIMIT) + "…" : clean;
   }
 
   function createThread() {
