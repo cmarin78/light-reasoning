@@ -318,6 +318,59 @@ def test_zero_penalty_dead_end_stays_informational(
     )
 
 
+def test_action_dead_end_needs_grounded_intent(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    """An embedding-only dead-end hit warns only when the query is grounded."""
+    engine.start_session("univ-intent", "Intent")
+    engine.start_session("univ-seeker", "Seeker")
+    graph.upsert_concept(
+        concept_id="formal_primitives",
+        name="Utilizar primitivas formales de analisis",
+        domain="dead_end",
+        state=STATE_FAILED_DEAD_END,
+        penalty_weight=1.5,
+    )
+
+    # A candidate by embedding proximity only: the calculus question shares
+    # no vocabulary with the dead end, so it must not inherit its warning.
+    unrelated = engine.transfer_context(
+        "univ-seeker",
+        ["formal_primitives"],
+        user_text="Explicame el teorema fundamental del calculo y derivadas parciales",
+    )
+    check(
+        len(unrelated.warnings) == 0,
+        "an ungrounded embedding hit must not warn",
+    )
+
+    # The same candidate with a query that speaks its vocabulary does warn.
+    grounded = engine.transfer_context(
+        "univ-seeker",
+        ["formal_primitives"],
+        user_text="Quiero usar primitivas formales de analisis en el parser",
+    )
+    check(len(grounded.warnings) == 1, "a grounded query must warn")
+
+    # An explicitly named dead end always warns.
+    named = engine.transfer_context(
+        "univ-seeker", [], user_text="¿Por qué está prohibido formal_primitives?"
+    )
+    check(len(named.warnings) == 1, "an explicitly named dead end must warn")
+
+    # A trigger concept reaches the dead end topologically, with no overlap.
+    graph.upsert_concept("lock_primitive", "lock primitive", "test", "ACTIVE")
+    graph.link_concepts("lock_primitive", "formal_primitives", weight=1.0)
+    bridged = engine.transfer_context(
+        "univ-seeker", ["lock_primitive"], user_text="otra consulta sin relacion"
+    )
+    check(
+        any(w["concept_id"] == "formal_primitives" for w in bridged.warnings),
+        "a trigger concept must reach the dead end topologically",
+    )
+
+
 # ----------------------------------------------------------------------
 # Conflict arbitration
 # ----------------------------------------------------------------------
@@ -525,6 +578,7 @@ def main() -> int:
                 lambda: test_dead_end_transfer(graph, wal, engine),
                 lambda: test_dead_end_topological_bridging(graph, engine),
                 lambda: test_zero_penalty_dead_end_stays_informational(graph, engine),
+                lambda: test_action_dead_end_needs_grounded_intent(graph, engine),
                 lambda: test_conflict_arbitration(graph, engine),
                 lambda: test_universe_branching(graph, engine),
                 lambda: test_multiverse_deterministic_reasoning_audit(graph, engine),

@@ -134,3 +134,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   the CPU synthesis. 4 tests (interval, disable, scheduling, no synthesis).
   449 tests: 448 passed; the load-flaky reranker latency check passes alone in
   0.11 s. Coverage 78.31%, `mypy` clean, `ael` 0 findings.
+- **L15** T9: an embedding-only dead-end hit is now grounded before it warns.
+  `get_transferable_warnings` tracks the seed candidates apart from the
+  trigger-bridged neighbours and accepts a direct hit only when it is
+  explicitly named, reached through a trigger concept, or shares a content
+  token/stem with the dead end's name, summary or rationale. The same lexical
+  gate already protects procedural experience retrieval. RED verified by
+  disabling the gate (the calculus query then warns). 450 passed, 78.33%
+  coverage, `mypy` clean, `ael` 0 findings; the live cognitive battery passes
+  against a restarted gateway.
