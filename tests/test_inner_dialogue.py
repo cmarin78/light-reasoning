@@ -140,13 +140,17 @@ def test_inner_dialogue_challenged_triggers_empiricist_and_dead_end(temp_graph_d
     assert report.dead_end_identified is not None
     assert "OBJECIÓN VALIDADA" in report.distilled_resolution
 
-    # Verify dead end was recorded in KùzuDB
+    # Verify the validated objection was recorded through the dead-end API:
+    # it keeps its full text, carries a real penalty, and is addressable by slug.
     assert report.dead_end_identified is not None
-    import hashlib
-    dead_id = f"dead_{hashlib.sha256(report.dead_end_identified.encode()).hexdigest()[:12]}"
+    from mcp.tools.record_dead_end import _slugify
+
+    dead_id = _slugify(report.dead_end_identified)
     concept = graph.get_concept(dead_id)
     assert concept is not None
     assert concept["state"] == STATE_FAILED_DEAD_END
+    assert concept["name"] == report.dead_end_identified
+    assert concept["penalty_weight"] > 0.0
 
     graph.close()
 

@@ -27,9 +27,9 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Final, Mapping, Protocol, Sequence
 
+from mcp.tools.record_dead_end import record_dead_end
 from mcp.tools.web_search import web_search
 from storage.kuzu_graph import (
-    STATE_FAILED_DEAD_END,
     STATE_VALIDATED,
     KuzuGraphEngine,
 )
@@ -222,16 +222,28 @@ class InnerDialogueEngine:
             self._record(t3, ephemeral_id)
             empirical_evidence = arbiter_content
 
-            # Record dead end in graph if a concrete pitfall was proven
+            # Record the validated pitfall through the single dead-end API so
+            # it keeps its full text, a real rationale and a real penalty
+            # instead of becoming an anonymous zero-weight concept.
             if "no existe" in objection.lower() or "incompatible" in objection.lower() or "bloquea" in objection.lower():
-                dead_end_identified = objection[:160]
+                dead_end_identified = objection.strip()
                 try:
-                    self.session.graph.upsert_concept(
-                        concept_id=f"dead_{hashlib.sha256(dead_end_identified.encode()).hexdigest()[:12]}",
-                        name=dead_end_identified[:50],
+                    recorded = record_dead_end(
+                        concept_name=objection.strip(),
+                        rationale=(
+                            "Dialectic skeptic objection validated by the "
+                            f"empiricist: {objection.strip()}"
+                        ),
+                        penalty_weight=1.0,
                         domain="dead_end",
-                        state=STATE_FAILED_DEAD_END,
+                        session=self.session,
+                        universe_id=parent,
                     )
+                    if recorded.get("status") != "success":
+                        logger.warning(
+                            "Could not persist dead-end from dialectic: %s",
+                            recorded.get("error", "unknown error"),
+                        )
                 except Exception as exc:
                     logger.warning("Could not persist dead-end from dialectic: %s", exc)
 

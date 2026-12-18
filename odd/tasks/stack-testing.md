@@ -70,3 +70,9 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   `ael check --strict` 0 findings. The live battery exposed one false dead-end
   warning on an unrelated query; fixed in `4e9a993` (zero-penalty dead ends stay
   informational unless explicitly named) with its unit check.
+- **L7** Root cause behind L6: `inner_dialogue` wrote dead ends directly as
+  zero-penalty concepts with 50-char names and a generic rationale. It now goes
+  through `record_dead_end` (full text, validated rationale, penalty 1.0), and
+  `tests/test_inner_dialogue.py` pins the new contract. Full suite after it:
+  all green except the load-flaky `test_reranker.py::test_latency_budget`, which
+  passes alone in 0.12 s while the live stack saturates the CPU.
