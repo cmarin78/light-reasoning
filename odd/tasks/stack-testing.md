@@ -425,3 +425,13 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   message and returns to idle) and the DOM-stub harness on both entries.
   467 tests: 466 passed; the reranker latency check is load-sensitive.
   `mypy` clean, `ael` 0 findings.
+- **L49** T14 (next increment, 133 lines): `modules/message-node.js` owns the
+  message bubble rendering (`createMessageNodeRenderer({activeThread,
+  continueGeneration, messageActions, renderConversation, renderFinishNote,
+  speakText, state})`) and the user/assistant avatar constants; app.js
+  instantiates it and calls it from the conversation and streaming paths. The
+  gateway asset test covers it. Verified with `node --check`, inline Node
+  assertions under an element stub (a user node carries the user class with
+  avatar and bubble, an assistant node the assistant class) and the DOM-stub
+  harness on both entries. 467 tests: 466 passed; the reranker latency check is
+  load-sensitive. `mypy` clean, `ael` 0 findings.

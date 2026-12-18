@@ -436,6 +436,7 @@ def test_static_assets_are_served() -> None:
         "modules/markdown.js",
         "modules/message-actions.js",
         "modules/message-meta.js",
+        "modules/message-node.js",
         "modules/orb-renderer.js",
         "modules/presence-briefing.js",
         "modules/rendering.js",
