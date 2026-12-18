@@ -26,10 +26,14 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
     @app.post("/api/audio/transcribe")
     async def transcribe_audio_endpoint(request: Request) -> dict[str, Any]:
         """Transcribe uploaded audio (WAV/WebM/MP3/OGG) via Faster-Whisper on CPU."""
-        from sensory.audio_engine import get_audio_engine
+        from sensory.audio_engine import (
+            get_audio_engine,
+            resolve_transcription_language,
+        )
 
         content_type = request.headers.get("content-type", "")
-        language = request.query_params.get("language", "es")
+        # The request owns the language hint: no Spanish default.
+        language = resolve_transcription_language(request.query_params.get("language"))
         raw_bytes = b""
 
         if "multipart/form-data" in content_type:
@@ -50,7 +54,7 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
             return {
                 "status": "ok",
                 "text": result.get("text", ""),
-                "language": result.get("language", language),
+                "language": result.get("language", language or "auto"),
                 "duration": result.get("duration", 0.0),
                 "language_probability": result.get("language_probability", 1.0),
             }
@@ -91,7 +95,12 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
 
         engine = get_audio_engine()
         voices = engine.list_voices()
-        return {"status": "ok", "voices": voices, "count": len(voices)}
+        return {
+            "status": "ok",
+            "voices": voices,
+            "count": len(voices),
+            "default": engine.default_voice,
+        }
 
     # ------------------------------------------------------------------
     # Vision & Face Recognition Endpoints

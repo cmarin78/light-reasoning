@@ -8,9 +8,10 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Sequence
 
 logger = logging.getLogger("synap.sensory.audio")
 
@@ -18,6 +19,76 @@ DEFAULT_KOKORO_MODEL: Final[str] = "./data/models/audio/kokoro-v1.0.onnx"
 DEFAULT_KOKORO_VOICES: Final[str] = "./data/models/audio/voices-v1.0.bin"
 DEFAULT_WHISPER_MODEL: Final[str] = "tiny"
 DEFAULT_SPANISH_VOICE: Final[str] = "em_alex"
+
+#: Voice used when the request does not name an installed one.
+DEFAULT_TTS_VOICE: Final[str] = os.getenv("SYNAP_TTS_VOICE", DEFAULT_SPANISH_VOICE)
+
+#: Default size of one streamed speech chunk.
+DEFAULT_SPEECH_CHUNK_CHARS: Final[int] = 220
+
+
+def resolve_transcription_language(requested: str | None) -> str | None:
+    """Return the Whisper language hint, or ``None`` to auto-detect.
+
+    The request owns the hint: an explicit ISO code is honored, anything else
+    (missing, empty, ``auto``) lets Whisper detect the language instead of
+    forcing Spanish on every clip.
+    """
+    if requested is None:
+        return None
+    code = str(requested).strip().lower()
+    if not code or code == "auto":
+        return None
+    return code if re.fullmatch(r"[a-z]{2,3}", code) else None
+
+
+def resolve_voice(
+    requested: str | None,
+    available: Sequence[str],
+    default: str = DEFAULT_TTS_VOICE,
+) -> str:
+    """Return the voice to speak with: the requested one if installed."""
+    if requested and requested in available:
+        return requested
+    if default in available:
+        return default
+    if available:
+        return available[0]
+    return requested or default
+
+
+def split_speech_chunks(
+    text: str, max_chars: int = DEFAULT_SPEECH_CHUNK_CHARS
+) -> list[str]:
+    """Split text into speakable chunks of at most ``max_chars`` characters.
+
+    The split prefers sentence boundaries, then clause punctuation, then the
+    last whitespace. The voice UI synthesizes and plays the chunks in order,
+    so a long answer starts speaking before it is fully generated instead of
+    being truncated to a single request.
+    """
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+    remaining = " ".join(str(text).split())
+    chunks: list[str] = []
+    while len(remaining) > max_chars:
+        window = remaining[:max_chars]
+        cut = -1
+        for pattern in (r"[.!?…]\s", r"[,;:]\s", r"\s"):
+            matches = list(re.finditer(pattern, window))
+            if matches:
+                cut = matches[-1].end()
+                break
+        if cut <= 0:
+            cut = max_chars
+        chunk = remaining[:cut].strip()
+        if chunk:
+            chunks.append(chunk)
+        remaining = remaining[cut:].strip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
 
 
 class AudioEngine:
@@ -73,9 +144,12 @@ class AudioEngine:
     def transcribe(
         self,
         audio_data: str | bytes | io.BytesIO,
-        language: str = "es",
+        language: str | None = None,
     ) -> dict[str, Any]:
-        """Transcribe an audio clip into text using Faster-Whisper on CPU."""
+        """Transcribe an audio clip into text using Faster-Whisper on CPU.
+
+        ``language`` is a hint: ``None`` lets Whisper detect it.
+        """
         whisper = self._ensure_whisper()
 
         temp_path: str | None = None
@@ -175,9 +249,9 @@ class AudioEngine:
         kokoro = self._ensure_kokoro()
         import soundfile as sf  # type: ignore[import-untyped]
 
-        # Verify voice availability or fallback to first available
+        # Verify voice availability or fall back to the configured default
         available = kokoro.get_voices()
-        selected_voice = voice if voice in available else (available[0] if available else voice)
+        selected_voice = resolve_voice(voice, available)
 
         samples, sample_rate = kokoro.create(
             clean_text,
@@ -194,6 +268,11 @@ class AudioEngine:
         """Return the list of installed Kokoro voice profiles."""
         kokoro = self._ensure_kokoro()
         return list(kokoro.get_voices())
+
+    @property
+    def default_voice(self) -> str:
+        """Return the configured default voice."""
+        return DEFAULT_TTS_VOICE
 
 
 _GLOBAL_AUDIO_ENGINE: AudioEngine | None = None

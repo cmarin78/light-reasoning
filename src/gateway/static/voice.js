@@ -40,18 +40,29 @@
   const copyFullBtn = document.getElementById("copy-full-btn");
   let lastSynapFullText = "";
 
+  const VOICE_KEY = "synap.voice.selected";
+  const LANGUAGE_KEY = "synap.voice.language";
+
+  function speechLanguage() {
+    const stored = localStorage.getItem(LANGUAGE_KEY);
+    if (stored !== null) return stored;
+    const nav = (navigator.language || "").slice(0, 2).toLowerCase();
+    return /^[a-z]{2,3}$/.test(nav) ? nav : "";
+  }
+
   // Load Voices from Gateway
   async function loadVoices() {
     try {
       const resp = await fetch("/api/audio/voices");
       const data = await resp.json();
       if (data && data.voices && data.voices.length) {
+        const preferred = localStorage.getItem(VOICE_KEY) || data.default || "af_heart";
         voiceSelect.innerHTML = "";
         data.voices.forEach(v => {
           const opt = document.createElement("option");
           opt.value = v;
           opt.textContent = "Voz: " + v;
-          if (v === "af_heart" || v.startsWith("es_") || v === "em_alex") opt.selected = true;
+          if (v === preferred) opt.selected = true;
           voiceSelect.appendChild(opt);
         });
       }
@@ -60,6 +71,7 @@
     }
   }
   loadVoices();
+  voiceSelect.addEventListener("change", () => localStorage.setItem(VOICE_KEY, voiceSelect.value));
 
   // State Transition Manager
   function setState(newState, text = "") {
@@ -240,8 +252,10 @@
     const audioBlob = new Blob(audioChunks, { type: "audio/webm" });
 
     try {
-      // 1. Transcribe via Faster-Whisper
-      const transResp = await fetch("/api/audio/transcribe?language=es", {
+      // 1. Transcribe via Faster-Whisper; an empty hint lets it auto-detect
+      const languageHint = speechLanguage();
+      const transcribeUrl = "/api/audio/transcribe" + (languageHint ? `?language=${encodeURIComponent(languageHint)}` : "");
+      const transResp = await fetch(transcribeUrl, {
         method: "POST",
         headers: { "Content-Type": "audio/webm" },
         body: audioBlob
@@ -467,59 +481,89 @@
   }
 
   // Speech Output Playback via Kokoro-82M
+  function splitSpeechChunks(rawText, maxChars = 220) {
+    let remaining = String(rawText).replace(/\s+/g, " ").trim();
+    const chunks = [];
+    while (remaining.length > maxChars) {
+      const window = remaining.slice(0, maxChars);
+      let cut = -1;
+      for (const pattern of [/[.!?…]\s/g, /[,;:]\s/g, /\s/g]) {
+        let match;
+        let last = -1;
+        while ((match = pattern.exec(window)) !== null) last = match.index + match[0].length;
+        if (last > 0) { cut = last; break; }
+      }
+      if (cut <= 0) cut = maxChars;
+      const chunk = remaining.slice(0, cut).trim();
+      if (chunk) chunks.push(chunk);
+      remaining = remaining.slice(cut).trim();
+    }
+    if (remaining) chunks.push(remaining);
+    return chunks;
+  }
+
   async function speakReply(text) {
     setState("speaking");
-    const clean = normalizeForSpeech(text);
-
-    try {
-      const synthResp = await fetch("/api/audio/synthesize", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: clean.slice(0, 500),
-          voice: voiceSelect.value || "af_heart",
-          lang: "es",
-          speed: 1.05
-        })
-      });
-
-      if (!synthResp.ok) throw new Error("Synthesis failed");
-
-      const wavBlob = await synthResp.blob();
-      const audioUrl = URL.createObjectURL(wavBlob);
-
-      currentAudio = new Audio(audioUrl);
-
-      // Connect currentAudio to analyser for speaking reactive waves
-      if (audioContext) {
-        const audioSrc = audioContext.createMediaElementSource(currentAudio);
-        analyser = audioContext.createAnalyser();
-        analyser.fftSize = 128;
-        audioSrc.connect(analyser);
-        analyser.connect(audioContext.destination);
-      }
-
-      currentAudio.onended = () => {
-        currentAudio = null;
-        setState("idle");
-        if (continuousMode) {
-          setTimeout(() => {
-            if (continuousMode && currentState === "idle") {
-              startListening();
-            }
-          }, 450);
-        }
-      };
-
-      currentAudio.onerror = () => {
-        currentAudio = null;
-        setState("idle");
-      };
-
-      await currentAudio.play();
-    } catch (err) {
-      console.warn("Speech playback error:", err);
+    const chunks = splitSpeechChunks(normalizeForSpeech(text));
+    if (!chunks.length) {
       setState("idle");
+      return;
+    }
+
+    // Speak the answer chunk by chunk instead of truncating it to one
+    // request: the first sentence starts before the rest is synthesized.
+    for (const chunk of chunks) {
+      // interrupt() flips the state back to idle: stop the queue there.
+      if (currentState !== "speaking") break;
+      try {
+        const synthResp = await fetch("/api/audio/synthesize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: chunk,
+            voice: voiceSelect.value || "af_heart",
+            lang: speechLanguage() || "es",
+            speed: 1.05
+          })
+        });
+
+        if (!synthResp.ok) throw new Error("Synthesis failed");
+
+        const audioUrl = URL.createObjectURL(await synthResp.blob());
+        const audio = new Audio(audioUrl);
+        currentAudio = audio;
+
+        // Connect the audio to the analyser for the reactive speaking waves
+        if (audioContext) {
+          const audioSrc = audioContext.createMediaElementSource(audio);
+          analyser = audioContext.createAnalyser();
+          analyser.fftSize = 128;
+          audioSrc.connect(analyser);
+          analyser.connect(audioContext.destination);
+        }
+
+        await new Promise(resolve => {
+          audio.onended = resolve;
+          audio.onerror = resolve;
+          audio.onpause = () => { if (currentState !== "speaking") resolve(); };
+          audio.play().catch(resolve);
+        });
+        URL.revokeObjectURL(audioUrl);
+        currentAudio = null;
+      } catch (err) {
+        console.warn("Speech playback error:", err);
+        break;
+      }
+    }
+
+    currentAudio = null;
+    setState("idle");
+    if (continuousMode) {
+      setTimeout(() => {
+        if (continuousMode && currentState === "idle") {
+          startListening();
+        }
+      }, 450);
     }
   }
 

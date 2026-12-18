@@ -20,6 +20,7 @@ def test_audio_voices_endpoint(tmp_path: Path) -> None:
         data = resp.json()
         assert data["status"] == "ok"
         assert len(data["voices"]) > 0
+        assert isinstance(data["default"], str) and data["default"]
 
 
 def test_audio_synthesize_and_transcribe_endpoints(tmp_path: Path) -> None:
@@ -53,6 +54,18 @@ def test_audio_synthesize_and_transcribe_endpoints(tmp_path: Path) -> None:
         assert trans_data["status"] == "ok"
         assert "text" in trans_data
         assert trans_data["duration"] > 0.3
+
+        # 3. Without a language hint Whisper auto-detects instead of receiving
+        # a forced Spanish default.
+        auto_resp = client.post(
+            "/api/audio/transcribe",
+            content=wav_bytes,
+            headers={"Content-Type": "audio/wav"},
+        )
+        assert auto_resp.status_code == 200
+        auto_data = auto_resp.json()
+        assert auto_data["status"] == "ok"
+        assert auto_data["language"]
 
 
 def test_voice_ui_endpoint(tmp_path: Path) -> None:

@@ -180,3 +180,16 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   served with the endpoint wiring. The full ES-module split remains pending.
   463 tests: 462 passed; the reranker latency check is timing-sensitive under
   the live stack and unrelated to this change.
+- **L20** T15: the voice path no longer hardcodes Spanish or truncates speech.
+  `resolve_transcription_language` makes the request the only owner of the
+  Whisper hint (missing/empty/auto -> detect), `resolve_voice` prefers the
+  requested voice then the configured default (`SYNAP_TTS_VOICE`, reported by
+  `/api/audio/voices`), and `split_speech_chunks` cuts the answer at sentence
+  boundaries for sequential synthesis. voice.js sends the persisted/browser
+  language, speaks chunk by chunk instead of `slice(0, 500)`, and persists the
+  selected voice in localStorage. Tests: 4 pure-function checks plus the
+  endpoint roundtrip without a language hint. 467 tests: 466 passed; the
+  reranker latency check stays timing-sensitive under the live stack.
+  Coverage 78.51%, `mypy` clean, `ael` 0 findings. The full ES-module split of
+  app.js/voice.js is still pending: it changes script semantics and cannot be
+  safely verified without the interactive UI.

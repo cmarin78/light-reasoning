@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
-from sensory.audio_engine import AudioEngine, get_audio_engine
+from sensory.audio_engine import (
+    get_audio_engine,
+    resolve_transcription_language,
+    resolve_voice,
+    split_speech_chunks,
+)
 
 
 def test_audio_engine_singleton() -> None:
@@ -38,3 +43,33 @@ def test_speech_synthesis_and_transcription_roundtrip(tmp_path: Path) -> None:
     transcribed = result["text"].lower()
     # At least key semantic words should be recognized
     assert "prueba" in transcribed or "español" in transcribed or "synap" in transcribed
+
+
+def test_transcription_language_is_optional() -> None:
+    """The language is a hint: the request decides it, never a Spanish default."""
+    assert resolve_transcription_language(None) is None
+    assert resolve_transcription_language("") is None
+    assert resolve_transcription_language("auto") is None
+    assert resolve_transcription_language("ES") == "es"
+    assert resolve_transcription_language("en") == "en"
+    assert resolve_transcription_language("pt-br") is None
+
+
+def test_voice_resolution_prefers_the_request_then_the_default() -> None:
+    available = ["af_heart", "em_alex", "es_female"]
+    assert resolve_voice("es_female", available, default="em_alex") == "es_female"
+    assert resolve_voice("missing", available, default="em_alex") == "em_alex"
+    assert resolve_voice(None, available, default="missing") == "af_heart"
+    assert resolve_voice(None, [], default="em_alex") == "em_alex"
+
+
+def test_speech_chunks_prefer_sentence_boundaries() -> None:
+    text = "Primera oración corta. Segunda oración un poco más larga, con coma. Tercera."
+    chunks = split_speech_chunks(text, max_chars=40)
+    assert all(len(chunk) <= 40 for chunk in chunks)
+    assert chunks[0] == "Primera oración corta."
+    assert "".join(chunks).replace(" ", "") == text.replace(" ", "")
+
+
+def test_speech_chunks_never_loop_on_long_words() -> None:
+    assert split_speech_chunks("x" * 100, max_chars=10) == ["x" * 10] * 10
