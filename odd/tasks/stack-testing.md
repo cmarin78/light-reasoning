@@ -217,3 +217,9 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   storage or sync code, only its call sites. Verified with `node --check` and
   the DOM-stub harness on both entries. 467 tests: 466 passed (the reranker
   latency check is load-sensitive); `mypy` clean, `ael` 0 findings.
+- **L24** T14 (next increment): `modules/rendering.js` owns `renderMath(root)`
+  and `enhanceCodeBlocks(root)`; app.js imports them. The gateway asset test
+  now covers every extracted module (markdown, rendering, speech, threads).
+  Verified with `node --check` and the DOM-stub harness on both entries.
+  467 tests: 466 passed; the live gateway health latency check is
+  load-sensitive. `mypy` clean, `ael` 0 findings.
