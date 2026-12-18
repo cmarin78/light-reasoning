@@ -287,3 +287,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   (online/offline pill, model name, universe list, stat counters) and the
   DOM-stub harness on both entries. 467 tests: 466 passed; the live gateway
   health latency check is load-sensitive. `mypy` clean, `ael` 0 findings.
+- **L34** T14 (next increment): `modules/command-cards.js` owns the
+  slash-command result cards (`showClusterStatus`, `showGraphStats`,
+  `showHelpCard`) behind `createCommandCards({marked, saveThreads,
+  slashCommands})`; app.js only instantiates it and dispatches. The gateway
+  asset test covers it. Verified with `node --check`, inline Node assertions
+  (help card renders and persists; graph stats renders with a fetch stub and
+  persists) and the DOM-stub harness on both entries. 467 tests: 466 passed
+  (the reranker latency check is load-sensitive). `mypy` clean, `ael` 0
+  findings.
