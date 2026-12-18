@@ -11,6 +11,7 @@ import contextlib
 import json
 from typing import Any, Final, Iterator, Mapping
 
+from inference import config as inference_config
 from inference.client import InferenceMetrics
 from rich import box
 from rich.console import Console, Group
@@ -33,6 +34,7 @@ __all__ = [
     "render_tool_call_result",
     "render_turn_telemetry",
     "render_user_turn_header",
+    "hardware_summary",
 ]
 
 #: The Synap banner.
@@ -45,15 +47,29 @@ BANNER_TEXT: Final[str] = r"""
  ╚═════╝     ╚═╝   ╚═╝  ╚═══╝╚═╝  ╚═╝╚═╝     
 """
 
-#: Hardware allocation summary rendered under the banner.
-HARDWARE_SUMMARY: Final[tuple[tuple[str, str], ...]] = (
-    ("CPU", "AMD Ryzen 9 9950X (16C/32T) · 4x CPU Pool (:8082)"),
-    ("GPU", "NVIDIA RTX 4060 Ti 16 GB · Qwen 2.5 14B Q4_K_M (:8081)"),
-    ("RAM", "128 GB DDR5 · 32 GB KùzuDB pool · 16 GB HNSW Vector Index"),
-    ("Graph", "KùzuDB in-process · USearch HNSW · DuckDB WAL"),
-    ("Engine", "Bitemporal Graph · Epistemic Grounding · Anti-Stall Guard"),
-    ("Budget", "32,000 tokens (2,048 prefix / 8,192 subgraph / 17,664 buffer / 4,096 headroom)"),
-)
+def hardware_summary() -> tuple[tuple[str, str], ...]:
+    """Return the banner hardware lines from runtime configuration.
+
+    The labels are configuration, not measurements: a deployment describes
+    its own machine through ``SYNAP_HARDWARE_*`` instead of inheriting
+    someone else's hardware baked into the source.
+    """
+    return (
+        (
+            "CPU",
+            f"{inference_config.HARDWARE_CPU_LABEL} · {inference_config.WORKER_MODEL} "
+            f"({inference_config.CPU_WORKER_URL})",
+        ),
+        (
+            "GPU",
+            f"{inference_config.HARDWARE_GPU_LABEL} · {inference_config.MAIN_MODEL} "
+            f"({inference_config.GPU_MASTER_URL})",
+        ),
+        ("RAM", inference_config.HARDWARE_RAM_LABEL),
+        ("Graph", "KùzuDB in-process · USearch HNSW · DuckDB WAL"),
+        ("Engine", "Bitemporal Graph · Epistemic Grounding · Anti-Stall Guard"),
+        ("Budget", "32,000 tokens (2,048 prefix / 8,192 subgraph / 17,664 buffer / 4,096 headroom)"),
+    )
 
 
 def get_console() -> Console:
@@ -68,7 +84,7 @@ def print_banner(console: Console | None = None) -> None:
     hw_table = Table(box=None, show_header=False, padding=(0, 2), pad_edge=False)
     hw_table.add_column(style="bold cyan", justify="right")
     hw_table.add_column(style="dim white")
-    for label, value in HARDWARE_SUMMARY:
+    for label, value in hardware_summary():
         hw_table.add_row(label, value)
 
     content_table = Table.grid(padding=(1, 0))

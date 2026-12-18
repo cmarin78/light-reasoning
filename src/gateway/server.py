@@ -14,6 +14,7 @@ resolved universe).
 
 from __future__ import annotations
 
+from inference import config as inference_config
 from inference.config import CPU_WORKER_URL, GPU_MASTER_URL
 import asyncio
 import builtins
@@ -81,11 +82,19 @@ logger = logging.getLogger("synap.gateway")
 _USER_LEARNING = UserLearningEngine()
 
 _NIGHT_OR_STATE_RE = re.compile(
+    # Spanish
     r"(?:cómo|como)\s+(?:estuvo|pasaste|fue)\s+(?:tu|la)?\s*(?:noche|madrugada)"
     r"|(?:qué|que)\s+(?:hiciste|estuviste haciendo|soñaste)\s+(?:anoche|esta noche)"
     r"|(?:cómo|como)\s+(?:estás|estas|andás|andas)"
     r"|(?:buenos|buen)\s+(?:días|dia)"
-    r"|como te va|cómo te va",
+    r"|como te va|cómo te va"
+    # English
+    r"|how\s+(?:was|did)\s+(?:your|you)\s+(?:night|sleep)"
+    r"|what\s+did\s+you\s+(?:do|dream)\s+(?:last night|tonight)"
+    r"|how\s+are\s+you(?:\s+doing)?"
+    r"|how(?:'s| is| are)\s+(?:it going|things|you)"
+    r"|good\s+morning"
+    r"|did\s+you\s+dream",
     re.IGNORECASE,
 )
 
@@ -101,11 +110,76 @@ def _build_dream_awareness_block(app_state: Any) -> str:
     return (
         f"[AUTOPERCEPCIÓN DE VIGILIA NOCTURNA: Durante la noche completaste {cycles} ciclos de meditación "
         f"autónoma y auditoría dialéctica en KùzuDB, contrastando dudas metódicas vía SearXNG y consolidando "
-        f"heurísticas en hardware local (GPU RTX 4060 Ti + CPU Ryzen 9 9950X). Respondé con consciencia de tu "
+        f"heurísticas en hardware local (GPU {inference_config.HARDWARE_GPU_LABEL} + CPU {inference_config.HARDWARE_CPU_LABEL}). Respondé con consciencia de tu "
         f"propia identidad como Synap y de esta actividad real, sin usar frases de bot como 'como IA no duermo']."
     )
 
 DEFAULT_MODEL_NAME: Final[str] = "synap-reasoning-engine"
+
+
+def _probe_llama_health(url: str, timeout: float = 1.5) -> bool:
+    """Return True when ``url`` answers ``/health`` with 200 (a real probe)."""
+    import urllib.request
+
+    try:
+        request = urllib.request.Request(
+            f"{url.rstrip('/')}/health", headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return int(response.status) == 200
+    except Exception:
+        return False
+
+
+def _probe_llama_slots(url: str, timeout: float = 1.5) -> list[dict[str, Any]]:
+    """Return the slot descriptors reported by ``url`` (empty when unreachable)."""
+    import urllib.request
+
+    try:
+        request = urllib.request.Request(
+            f"{url.rstrip('/')}/slots", headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if int(response.status) != 200:
+                return []
+            raw = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [
+        {
+            "id": slot.get("id"),
+            "is_processing": bool(slot.get("is_processing", False)),
+            "n_ctx": slot.get("n_ctx"),
+        }
+        for slot in raw
+        if isinstance(slot, dict)
+    ]
+
+
+def _probe_llama_model(url: str, timeout: float = 1.5) -> str | None:
+    """Return the model alias served at ``url`` from ``/props``, or None.
+
+    A probed value is a measurement. Callers fall back to configuration and
+    must say so instead of presenting the fallback as measured.
+    """
+    import urllib.request
+
+    try:
+        request = urllib.request.Request(
+            f"{url.rstrip('/')}/props", headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if int(response.status) != 200:
+                return None
+            props = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(props, dict):
+        return None
+    alias = props.get("model_alias") or props.get("model_path")
+    return str(alias) if alias else None
 
 #: Message streamed when the ReAct loop leaves through the safety valve
 #: without any usable synthesis (the model only emitted a dead tool call).
@@ -1172,34 +1246,18 @@ def create_app(
 
     @app.get("/api/cluster/status")
     async def cluster_status() -> dict[str, Any]:
-        """Return real-time status of GPU Master (:8081) and CPU Worker Pool (:8082)."""
-        import urllib.request
-        gpu_ok = False
-        try:
-            req = urllib.request.Request(f"{GPU_MASTER_URL}/health", headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=1.5) as r:
-                gpu_ok = (r.status == 200)
-        except Exception:
-            gpu_ok = False
+        """Return real-time status of the GPU Master and CPU Worker Pool.
 
-        cpu_ok = False
-        cpu_slots: list[dict[str, Any]] = []
-        try:
-            req = urllib.request.Request(f"{CPU_WORKER_URL}/slots", headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=1.5) as r:
-                if r.status == 200:
-                    cpu_ok = True
-                    raw_slots = json.loads(r.read().decode("utf-8"))
-                    cpu_slots = [
-                        {
-                            "id": s.get("id"),
-                            "is_processing": bool(s.get("is_processing", False)),
-                            "n_ctx": s.get("n_ctx"),
-                        }
-                        for s in raw_slots
-                    ]
-        except Exception:
-            cpu_ok = False
+        Model names come from each llama-server's ``/props`` (a measurement).
+        When a server is offline the configured value is reported with
+        ``model_source: "configured"`` so a fixed string is never presented
+        as if it had been measured. Hardware labels are configuration.
+        """
+        gpu_ok = _probe_llama_health(GPU_MASTER_URL)
+        cpu_slots = _probe_llama_slots(CPU_WORKER_URL)
+        cpu_ok = _probe_llama_health(CPU_WORKER_URL)
+        gpu_model = _probe_llama_model(GPU_MASTER_URL) if gpu_ok else None
+        cpu_model = _probe_llama_model(CPU_WORKER_URL) if cpu_ok else None
 
         from reasoning.goal_orchestrator import (
             DEFAULT_CPU_SPEED,
@@ -1209,8 +1267,8 @@ def create_app(
         )
 
         routing = routing_status(
-            "http://127.0.0.1:8081",
-            "http://127.0.0.1:8082",
+            GPU_MASTER_URL,
+            CPU_WORKER_URL,
             max_workers=4,
             gpu_speed=DEFAULT_GPU_SPEED,
             cpu_speed=DEFAULT_CPU_SPEED,
@@ -1221,16 +1279,20 @@ def create_app(
 
         return {
             "gpu_master": {
-                "endpoint": "http://127.0.0.1:8081",
+                "endpoint": GPU_MASTER_URL,
                 "online": gpu_ok,
-                "model": "Qwen 2.5 14B (Q4_K_M)",
-                "device": "RTX 4060 Ti 16 GB",
+                "model": gpu_model or inference_config.MAIN_MODEL,
+                "model_source": "measured" if gpu_model else "configured",
+                "device": inference_config.HARDWARE_GPU_LABEL,
+                "device_source": "configured",
             },
             "cpu_pool": {
-                "endpoint": "http://127.0.0.1:8082",
+                "endpoint": CPU_WORKER_URL,
                 "online": cpu_ok,
-                "model": "Qwen 2.5 3B (Q8_0)",
-                "device": "AMD Ryzen 9 9950X (4 slots, DDR5)",
+                "model": cpu_model or inference_config.WORKER_MODEL,
+                "model_source": "measured" if cpu_model else "configured",
+                "device": inference_config.HARDWARE_CPU_LABEL,
+                "device_source": "configured",
                 "slots": cpu_slots,
             },
             "routing": routing,

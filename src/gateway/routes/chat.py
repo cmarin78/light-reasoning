@@ -23,6 +23,7 @@ from gateway.react import (
 from gateway.routing import DEFAULT_UNIVERSE, EXTERNAL_UNIVERSE_PREFIX, derive_universe
 from gateway.session_manager import SessionManager
 from gateway.server import ChatCompletionRequest, GoalRequest
+from inference import config as inference_config
 from mcp.guardrails import OutputConstraints
 from mcp.registry import default_registry
 from reasoning.goal_orchestrator import (
@@ -34,6 +35,20 @@ from reasoning.goal_orchestrator import (
 )
 
 logger = logging.getLogger("synap.gateway")
+
+
+def _resolve_user_identity(requested_name: str | None) -> tuple[str, str, bool]:
+    """Resolve a request identity to ``(name, user_id, anonymous)``.
+
+    The explicit request identity wins; otherwise the deployment default
+    (``SYNAP_DEFAULT_USER_NAME``) applies. An empty result is anonymous,
+    which suppresses recognition and user-state writes instead of inventing
+    a person.
+    """
+    name = (requested_name or inference_config.DEFAULT_USER_NAME).strip()
+    if not name:
+        return "", "anonymous", True
+    return name, name.lower().replace(" ", "_"), False
 
 
 def register_chat_routes(app: FastAPI, session_manager: SessionManager) -> None:
@@ -300,9 +315,10 @@ def register_chat_routes(app: FastAPI, session_manager: SessionManager) -> None:
 
         last_user_msg = await _enrich_with_ocr_if_needed(last_user_msg)
 
-        active_user_name = (x_synap_user_name or "Cesar").strip()
-        active_user_id = active_user_name.lower().replace(" ", "_")
+        active_user_name, active_user_id, anonymous = _resolve_user_identity(x_synap_user_name)
 
+        # Camera recognition is only written for an explicit request identity:
+        # an anonymous turn must never invent a person.
         if x_synap_user_name and x_synap_user_name.strip():
             clean_user = x_synap_user_name.strip()
             last_user_msg = f"[PERCEPCIÓN VISUAL: Usuario identificado frente a cámara: {clean_user}]\n{last_user_msg}"
@@ -314,18 +330,19 @@ def register_chat_routes(app: FastAPI, session_manager: SessionManager) -> None:
             except Exception:
                 pass
 
-        # 1. Process and persist any behavioral feedback / mandates given by the user
-        _USER_LEARNING.process_and_persist(
-            last_user_msg,
-            user_id=active_user_id,
-            user_name=active_user_name,
-            session=session,
-        )
+        if not anonymous:
+            # 1. Process and persist any behavioral feedback / mandates given by the user
+            _USER_LEARNING.process_and_persist(
+                last_user_msg,
+                user_id=active_user_id,
+                user_name=active_user_name,
+                session=session,
+            )
 
-        # 2. Inject active user behavioral mandates if present
-        user_directives = _USER_LEARNING.get_user_directives_prompt(active_user_id, session)
-        if user_directives:
-            last_user_msg = f"{user_directives}\n{last_user_msg}"
+            # 2. Inject active user behavioral mandates if present
+            user_directives = _USER_LEARNING.get_user_directives_prompt(active_user_id, session)
+            if user_directives:
+                last_user_msg = f"{user_directives}\n{last_user_msg}"
 
         # 3. Inject nocturnal self-awareness if user asks about the night, greetings or state
         if _NIGHT_OR_STATE_RE.search(last_user_msg):

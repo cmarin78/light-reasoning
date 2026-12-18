@@ -13,6 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from gateway.session_manager import SessionManager
+from inference import config as inference_config
 
 logger = logging.getLogger("synap.gateway")
 
@@ -294,31 +295,48 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
         from sensory.audio_engine import AudioUnavailableError, get_audio_engine
 
         audio = request.query_params.get("audio", "false").lower() in {"true", "1"}
-        user_name = request.query_params.get("user", "Cesar").strip()
-        user_id = user_name.lower().replace(" ", "_")
+        user_name = request.query_params.get("user", inference_config.DEFAULT_USER_NAME).strip()
+        anonymous = not user_name
+        user_id = "" if anonymous else user_name.lower().replace(" ", "_")
 
         now = datetime.now()
-        date_str = now.strftime("%A %d de %B de %Y")
-        time_str = now.strftime("%H:%M")
+        greeting_intro = "Buenos días" if now.hour < 13 else ("Buenas tardes" if now.hour < 20 else "Buenas noches")
 
-        # 1. Nocturnal meditation telemetry
+        # 1. Nocturnal meditation telemetry. Only claim cycles when the loop
+        #    exists: an absent loop is unknown, not zero.
         loop = getattr(app.state, "dream_loop", None)
-        cycles = getattr(loop, "cycles_completed", 0) if loop else 0
+        cycles = getattr(loop, "cycles_completed", 0) if loop is not None else 0
 
-        # 2. Workstation ambient telemetry
-        weather_summary = "Cielo despejado con temperaturas veraniegas"
+        # 2. Ambient telemetry. Neither weather nor cluster health is measured
+        #    here, so both are reported as unavailable instead of invented.
+        weather: dict[str, Any] = {
+            "status": "unavailable",
+            "reason": "no weather source is configured",
+        }
+        cluster: dict[str, Any] = {
+            "status": "unavailable",
+            "reason": "cluster health is not measured by this endpoint",
+        }
 
-        # 3. User directives from KùzuDB
+        # 3. User directives from KùzuDB. An anonymous request has no identity
+        #    to look up and must not load anyone else's directives.
         session = session_manager.session()
-        identity = session.graph.get_user_identity(user_id) if hasattr(session, "graph") else None
+        identity = None
+        if not anonymous and hasattr(session, "graph"):
+            identity = session.graph.get_user_identity(user_id)
         directives = identity.get("metadata", {}).get("directives", []) if identity else []
 
-        greeting_intro = "Buenos días" if now.hour < 13 else ("Buenas tardes" if now.hour < 20 else "Buenas noches")
+        address = f" {user_name}." if not anonymous else "."
+        recognition = " Te reconozco presente." if not anonymous else ""
+        night_line = (
+            f" Durante la noche completé {cycles} ciclos de meditación en KùzuDB."
+            if loop is not None
+            else ""
+        )
         briefing_text = (
-            f"{greeting_intro} {user_name}. Te reconozco presente. "
-            f"Durante la noche completé {cycles} ciclos de meditación en KùzuDB. "
-            f"Para hoy en Buenos Aires: {weather_summary}. "
-            f"El clúster local está al 100% y alineado a tus directivas de trabajo. "
+            f"{greeting_intro}{address}{recognition}{night_line} "
+            f"No tengo una fuente de clima disponible. "
+            f"No tengo una medición del estado del clúster. "
             f"¿Por dónde arrancamos hoy?"
         )
 
@@ -348,9 +366,11 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
         return {
             "status": "ok",
             "user": user_name,
+            "anonymous": anonymous,
             "briefing": briefing_text,
             "cycles_completed": cycles,
-            "weather": weather_summary,
+            "weather": weather,
+            "cluster": cluster,
             "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
             "directives_count": len(directives),
         }

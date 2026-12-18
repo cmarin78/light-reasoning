@@ -27,3 +27,14 @@ GATEWAY_URL: Final[str] = _env("SYNAP_GATEWAY_URL", "http://127.0.0.1:8000")
 #: Model identifiers sent to the llama-server endpoints.
 MAIN_MODEL: Final[str] = _env("SYNAP_MAIN_MODEL", "Qwen2.5-14B-Instruct-Q4_K_M")
 WORKER_MODEL: Final[str] = _env("SYNAP_WORKER_MODEL", "qwen2.5-3b-instruct-q8_0")
+
+#: Fallback identity for a request that does not name its user. Empty means
+#: anonymous: no recognition, no user directives and no user-state writes.
+DEFAULT_USER_NAME: Final[str] = _env("SYNAP_DEFAULT_USER_NAME", "")
+
+#: Hardware labels shown in prompts and status displays. They describe the
+#: deployment's configuration, never a measurement: endpoints that report
+#: them must not present them as probed telemetry.
+HARDWARE_GPU_LABEL: Final[str] = _env("SYNAP_HARDWARE_GPU_LABEL", "GPU Master")
+HARDWARE_CPU_LABEL: Final[str] = _env("SYNAP_HARDWARE_CPU_LABEL", "CPU Worker Pool")
+HARDWARE_RAM_LABEL: Final[str] = _env("SYNAP_HARDWARE_RAM_LABEL", "System RAM")
