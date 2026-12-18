@@ -234,3 +234,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   `node --check`, inline Node assertions on the moved function (empty, short
   and normal text false; repeated lines and a periodic tail true) and the
   DOM-stub harness on both entries. 467 passed, `mypy` clean, `ael` 0 findings.
+- **L27** T14 (next increment): `modules/attachments.js` owns the attachment
+  lifecycle through a `createAttachmentController({state, el, escapeHtml,
+  formatBytes, autoGrow})` factory (chip rendering, upload, quick OCR); app.js
+  only instantiates it, wires its listeners and calls
+  `renderAttachmentPreview()` after sending. This is the first extraction that
+  needed explicit dependency injection instead of a pure function. Verified
+  with `node --check` and the DOM-stub harness on both entries. 467 tests:
+  466 passed (the reranker latency check is load-sensitive). `mypy` clean,
+  `ael` 0 findings.

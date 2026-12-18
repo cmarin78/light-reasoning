@@ -427,6 +427,7 @@ def test_static_assets_are_served() -> None:
         "app.js",
         "voice.js",
         "modules/display.js",
+        "modules/attachments.js",
         "modules/markdown.js",
         "modules/rendering.js",
         "modules/speech.js",
