@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+import unicodedata
 import uuid
 from typing import Any, Callable, Final
 
@@ -47,6 +48,102 @@ _SLUG_RE = re.compile(r"[^a-zA-Z0-9_]+")
 def _slugify(text: str) -> str:
     cleaned = _SLUG_RE.sub("_", text.strip().lower()).strip("_")
     return cleaned[:36] or "unnamed"
+
+
+#: Capability tags of every built-in tool. A turn only advertises the tools
+#: whose capability its wording asks for, which keeps the injected catalogue
+#: (part of the prompt) bounded and focused.
+_TOOL_CAPABILITIES: Final[dict[str, frozenset[str]]] = {
+    "web_search": frozenset({"search"}),
+    "verify_source": frozenset({"search"}),
+    "host_cli": frozenset({"execute", "diagnostics"}),
+    "docker_sandbox": frozenset({"execute", "code"}),
+    "deep_reasoning": frozenset({"reason"}),
+    "ocr": frozenset({"vision"}),
+    "record_dead_end": frozenset({"memory"}),
+    "spawn_subagent": frozenset({"delegate"}),
+    "git_clone": frozenset({"git", "workspace"}),
+    "git_inspect": frozenset({"git", "workspace"}),
+    "workspace_index": frozenset({"workspace"}),
+    "workspace_map": frozenset({"workspace"}),
+    "workspace_query": frozenset({"workspace"}),
+    "workspace_inspect": frozenset({"workspace"}),
+    "workspace_write": frozenset({"workspace", "write", "code"}),
+    "workspace_exec": frozenset({"workspace", "execute", "code"}),
+}
+
+#: Tools advertised when the turn does not ask for any capability.
+_CORE_TOOL_NAMES: Final[tuple[str, ...]] = (
+    "web_search",
+    "workspace_query",
+    "record_dead_end",
+)
+
+#: Maximum number of tools advertised in one turn.
+DEFAULT_TOOL_LIMIT: Final[int] = 8
+
+#: Vocabulary (Spanish and English, accent-free) of every capability.
+_CAPABILITY_KEYWORDS: Final[dict[str, tuple[str, ...]]] = {
+    "search": (
+        "busca", "buscar", "internet", "web", "url", "enlace", "link", "noticia",
+        "noticias", "documentacion", "docs", "precio", "clima", "github",
+        "repositorio", "search", "latest", "version", "descarga", "download",
+    ),
+    "execute": (
+        "ejecuta", "corre", "test", "tests", "pytest", "compila", "script",
+        "terminal", "comando", "run", "execute", "bash", "shell", "benchmark",
+    ),
+    "code": (
+        "codigo", "code", "programa", "funcion", "clase", "implementa",
+        "refactor", "bug", "debug", "fix",
+    ),
+    "write": (
+        "escribe", "escribi", "guarda", "crea", "modifica", "edita", "write",
+        "save", "create", "edit", "patch",
+    ),
+    "workspace": (
+        "archivo", "archivos", "directorio", "carpeta", "file", "files",
+        "directory", "workspace", "repo", "proyecto", "project", "ruta", "path",
+    ),
+    "git": (
+        "git", "commit", "diff", "branch", "rama", "clone", "clona", "merge",
+        "rebase",
+    ),
+    "vision": (
+        "imagen", "foto", "captura", "ocr", "pdf", "documento", "escanea",
+        "image", "screenshot",
+    ),
+    "reason": (
+        "analiza", "razona", "por que", "disena", "arquitectura", "compara",
+        "why", "analyze", "design", "plan", "explica",
+    ),
+    "delegate": ("subagente", "subagent", "delega", "delegate", "paralelo", "parallel"),
+    "memory": (
+        "recorda", "memoria", "dead end", "callejon", "antipatron", "no repitas",
+        "aprendi", "remember",
+    ),
+    "diagnostics": (
+        "diagnostico", "estado", "proceso", "cpu", "ram", "disco", "disk",
+        "nvidia", "gpu", "vram",
+    ),
+}
+
+
+def detect_capabilities(intent: str) -> frozenset[str]:
+    """Return the capabilities the wording of a turn asks for."""
+    normalized = "".join(
+        char
+        for char in unicodedata.normalize("NFKD", intent)
+        if not unicodedata.combining(char)
+    ).lower()
+    matched: set[str] = set()
+    for capability, keywords in _CAPABILITY_KEYWORDS.items():
+        if any(
+            re.search(rf"\b{re.escape(keyword)}\b", normalized) for keyword in keywords
+        ):
+            matched.add(capability)
+    return frozenset(matched)
+
 
 
 class MCPRegistry:
@@ -93,6 +190,35 @@ class MCPRegistry:
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         """Return all registered tool definitions in OpenAI tools format."""
         return list(self._schemas.values())
+
+    def select_tools(
+        self, intent: str, *, limit: int = DEFAULT_TOOL_LIMIT
+    ) -> list[dict[str, Any]]:
+        """Return a bounded catalogue for the capabilities the turn asks for.
+
+        The catalogue is part of the prompt prefix, so advertising all sixteen
+        tools on every turn costs tokens and dilutes the instruction. The
+        selection is deterministic: capability matches are scored, ties keep
+        the registration order, and a turn with no recognizable intent gets
+        the core set.
+        """
+        if limit <= 0:
+            return []
+        capabilities = detect_capabilities(intent)
+        scored: list[tuple[int, int, str]] = []
+        for order, name in enumerate(self._tools):
+            matches = len(_TOOL_CAPABILITIES.get(name, frozenset()) & capabilities)
+            if matches:
+                scored.append((-matches, order, name))
+        scored.sort()
+        selected = [name for _, _, name in scored[:limit]]
+        if not selected:
+            selected = [name for name in _CORE_TOOL_NAMES if name in self._tools]
+            selected += [
+                name for name in self._tools if name not in _TOOL_CAPABILITIES
+            ]
+            selected = selected[:limit]
+        return [self._schemas[name] for name in selected]
 
     def get_tool(self, name: str) -> tuple[Callable[..., dict[str, Any]], dict[str, Any]] | None:
         """Return the handler and the schema of a registered tool."""

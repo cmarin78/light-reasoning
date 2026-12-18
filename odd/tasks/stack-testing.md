@@ -154,3 +154,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   load-sensitive (the health one is auto-skipped when the gateway misses the
   probe timeout) and the reranker check passes alone in 0.11 s. `mypy` clean,
   `ael` 0 findings.
+- **L17** T11: `MCPRegistry.select_tools(intent)` bounds the per-turn
+  catalogue. Every built-in tool declares capability tags,
+  `detect_capabilities` maps Spanish/English wording (accent-free) to them,
+  matches are scored deterministically (ties keep registration order), and a
+  turn with no recognizable intent gets the core set
+  (`web_search`, `workspace_query`, `record_dead_end`). The gateway chat route
+  uses it; an explicit `request.tools` still wins. 7 tests in
+  `tests/test_tool_selection.py`; 458 passed, 78.38% coverage, `mypy` clean,
+  `ael` 0 findings; the live cognitive battery passes after a gateway restart.

@@ -365,8 +365,12 @@ def register_chat_routes(app: FastAPI, session_manager: SessionManager) -> None:
         # A negative budget means "unbounded": the server stops on the model's
         # end-of-sequence token instead of a token limit.
         max_tokens = request.max_tokens if request.max_tokens < 0 else min(request.max_tokens, 32768)
-        # The model is told which tools exist so it can request them.
-        tool_schemas = request.tools or default_registry.get_tool_schemas()
+        # The model is told which tools exist so it can request them. The
+        # catalogue is bounded to the capabilities this turn asks for: it is
+        # part of the prompt prefix and advertising all sixteen tools on every
+        # turn dilutes the instruction. A request that brings its own tools
+        # (external orchestrator) keeps them untouched.
+        tool_schemas = request.tools or default_registry.select_tools(last_user_msg)
         # The ReAct budget is dynamic per request (repository audits need more
         # rounds) but always clamped by the hard safety ceiling.
         max_iterations = resolve_max_tool_iterations(request.max_tool_iterations)
