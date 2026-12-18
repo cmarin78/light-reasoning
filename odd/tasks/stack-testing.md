@@ -248,3 +248,10 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   imports it. Verified with `node --check`, inline Node assertions (markdown
   link, bare-URL dedupe, code-block language/content, full text) and the
   DOM-stub harness on both entries. 467 passed, `mypy` clean, `ael` 0 findings.
+- **L29** T14 (next increment): `modules/emerging.js` also exports
+  `createEmergingCardsRenderer({emergingBody, emergingCards, escapeHtml})`,
+  which owns the card rendering and the copy buttons; voice.js instantiates it
+  and keeps the call site. Verified with `node --check`, an inline Node
+  assertion under a minimal document stub (two cards appended and the panel
+  shown; an empty payload hides it) and the DOM-stub harness on both entries.
+  467 passed, `mypy` clean, `ael` 0 findings.
