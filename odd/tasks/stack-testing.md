@@ -99,3 +99,14 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   load-flaky reranker latency test failed under CPU saturation and passes
   alone in 0.11 s. Coverage 77.80%, `mypy` clean, `ael` 0 findings, and the
   live cognitive battery passes against a restarted gateway.
+- **L11** T5: `pipeline.unit_of_work.MemoryUnitOfWork` groups the three stores
+  of a batch. The WAL is the durable intent log written first; the graph writes
+  commit in one Kùzu transaction (now reentrant, and reads inside it go through
+  the write connection because Kùzu only exposes uncommitted writes to the
+  owning connection); the vector index is staged and applied after the commit
+  because it is a derived index. The worker uses the unit, embeds ingested
+  concepts into the index, and drops its id caches after a failed batch. Tests:
+  6 for the unit plus 2 worker-level (vector indexing, partial-batch rollback
+  with the WAL retained). 436 tests: 434 passed; the two load-sensitive latency
+  checks (gateway health < 50 ms, reranker) pass alone in 0.03 s and 0.12 s.
+  `mypy` clean, `ael` 0 findings.

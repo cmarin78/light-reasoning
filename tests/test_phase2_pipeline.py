@@ -13,7 +13,9 @@ import sys
 import tempfile
 import time
 from functools import partial
-from typing import Any, Callable
+from typing import Any, Callable, cast
+
+import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -26,6 +28,8 @@ from pipeline.triple_extractor import (  # noqa: E402
 )
 from storage.episodic_log import EpisodicWAL  # noqa: E402
 from storage.kuzu_graph import STATE_FAILED_DEAD_END, KuzuGraphEngine  # noqa: E402
+from storage.ports import GraphStore  # noqa: E402
+from storage.vector_index import VectorIndex  # noqa: E402
 
 _FAILURES: list[str] = []
 
@@ -444,6 +448,101 @@ def test_async_pipeline(graph: KuzuGraphEngine, wal: EpisodicWAL) -> None:
     check(pipeline.pending_tasks() == 0, "no task may remain after shutdown")
 
 
+class _FailingDecisionGraph:
+    """Graph proxy that fails one write to exercise the batch rollback."""
+
+    def __init__(self, inner: KuzuGraphEngine) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def upsert_decision(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("injected graph failure")
+
+
+_TWO_TURNS = [
+    {
+        "id": "turn-1",
+        "role": "USER",
+        "content": "We decided to adopt DuckDB. The `wal_module` raised an exception.",
+        "timestamp": 1,
+    },
+    {
+        "id": "turn-2",
+        "role": "ASSISTANT",
+        "content": "Acknowledged, the Wal Module is now the source of truth.",
+        "timestamp": 2,
+    },
+]
+
+
+def _drain(pipeline: AsyncExtractionPipeline) -> None:
+    deadline = time.time() + 30.0
+    while pipeline.pending_tasks() > 0 and time.time() < deadline:
+        time.sleep(0.01)
+
+
+def test_async_pipeline_indexes_ingested_concepts(
+    graph: KuzuGraphEngine, wal: EpisodicWAL
+) -> None:
+    graph.upsert_universe("u-vec", "vector", "main", {})
+    index = VectorIndex(dimensions=4, capacity=100)
+    pipeline = AsyncExtractionPipeline(
+        graph,
+        wal,
+        max_workers=1,
+        decay_interval_batches=1000,
+        audit_interval_batches=1000,
+        vector_index=index,
+        embed=lambda _text: np.ones(4, dtype=np.float32) / 2.0,
+    )
+    pipeline.start()
+    try:
+        pipeline.enqueue_evicted_turns("u-vec", _TWO_TURNS)
+        _drain(pipeline)
+        check(pipeline.stats()["batches_processed"] == 1, "the batch must be processed")
+    finally:
+        pipeline.shutdown(wait=True)
+    check(len(index) >= 1, "ingested concepts must reach the vector index")
+
+
+def test_async_pipeline_rolls_back_a_partial_batch(
+    graph: KuzuGraphEngine, wal: EpisodicWAL
+) -> None:
+    graph.upsert_universe("u-rollback", "rollback", "main", {})
+    pipeline = AsyncExtractionPipeline(
+        cast(GraphStore, _FailingDecisionGraph(graph)),
+        wal,
+        max_workers=1,
+        decay_interval_batches=1000,
+        audit_interval_batches=1000,
+    )
+    pipeline.start()
+    try:
+        pipeline.enqueue_evicted_turns("u-rollback", _TWO_TURNS)
+        _drain(pipeline)
+        check(
+            pipeline.stats()["batches_failed"] == 1,
+            "the injected failure must be counted",
+        )
+    finally:
+        pipeline.shutdown(wait=True)
+
+    check(
+        graph.fetch_ids("Concept") == [],
+        "a failed batch must leave no concepts behind",
+    )
+    check(
+        graph.fetch_ids("EpisodicEvent", universe_id="u-rollback") == [],
+        "a failed batch must leave no events behind",
+    )
+    check(
+        len(wal.fetch_turns("u-rollback", limit=10)) == 2,
+        "the WAL must keep the raw turns for the idempotent retry",
+    )
+
+
 def test_pipeline_queue_overflow(graph: KuzuGraphEngine, wal: EpisodicWAL) -> None:
     pipeline = AsyncExtractionPipeline(graph, wal, max_workers=1, queue_size=2)
     for index in range(10):
@@ -477,6 +576,8 @@ def main() -> int:
                 test_triple_extractor,
                 lambda: test_hebbian_decay(graph),
                 lambda: test_async_pipeline(graph, wal),
+                lambda: test_async_pipeline_indexes_ingested_concepts(graph, wal),
+                lambda: test_async_pipeline_rolls_back_a_partial_batch(graph, wal),
                 lambda: test_pipeline_queue_overflow(graph, wal),
             ]
         )

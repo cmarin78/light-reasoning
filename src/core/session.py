@@ -501,6 +501,8 @@ class ChatSession:
             max_workers=1,
             extractor=TripleExtractor(worker_url=worker_url),
             reasoning_engine=self.multiverse.reasoning,
+            vector_index=self.retrieval.vector_index,
+            embed=self.retrieval.embedder.embed,
         )
         self.pipeline.start()
 

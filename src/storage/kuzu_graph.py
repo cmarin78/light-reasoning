@@ -465,9 +465,19 @@ class KuzuGraphEngine(
             self._conn.execute(query, dict(params) if params is not None else {})
 
     def _fetch(self, query: str, params: Mapping[str, Any] | None = None) -> list[tuple[Any, ...]]:
-        """Execute a read statement serialized against write checkpoints via RLock."""
+        """Execute a read statement serialized against write checkpoints via RLock.
+
+        Inside a write transaction the read goes through the write connection,
+        because KùzuDB only exposes uncommitted writes to the connection that
+        owns the transaction.
+        """
         with self._write_lock:
-            result = self._read_connection().execute(
+            connection = (
+                self._conn
+                if getattr(self._local, "transaction_depth", 0)
+                else self._read_connection()
+            )
+            result = connection.execute(
                 query, dict(params) if params is not None else {}
             )
             if isinstance(result, list):
@@ -496,10 +506,20 @@ class KuzuGraphEngine(
         """Run a block inside a single write transaction.
 
         The engine write lock is held for the whole transaction so that a
-        concurrent writer cannot interleave statements into it.
+        concurrent writer cannot interleave statements into it. Nested calls
+        join the outer transaction instead of opening a second one.
         """
+        depth = getattr(self._local, "transaction_depth", 0)
+        if depth:
+            self._local.transaction_depth = depth + 1
+            try:
+                yield
+            finally:
+                self._local.transaction_depth = depth
+            return
         with self._write_lock:
             self._conn.execute("BEGIN TRANSACTION")
+            self._local.transaction_depth = 1
             try:
                 yield
             except BaseException:
@@ -508,7 +528,14 @@ class KuzuGraphEngine(
                 except Exception:  # pragma: no cover - transaction already aborted
                     pass
                 raise
-            self._conn.execute("COMMIT")
+            else:
+                self._conn.execute("COMMIT")
+            finally:
+                self._local.transaction_depth = 0
+
+    def transaction(self) -> contextlib.AbstractContextManager[None]:
+        """Open one write transaction, or join the one already active."""
+        return self._transaction()
 
     # ------------------------------------------------------------------
     # Node upserts

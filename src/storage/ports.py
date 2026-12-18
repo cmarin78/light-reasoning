@@ -8,6 +8,7 @@ implementation without inheriting from the Kùzu adapter.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from typing import Any, Mapping, Protocol, Sequence
 
 __all__ = ["GraphStore"]
@@ -273,6 +274,10 @@ class GraphStore(Protocol):
         ...
 
     # -- lifecycle -----------------------------------------------------
+    def transaction(self) -> AbstractContextManager[None]:
+        """Open one write transaction, or join the one already active."""
+        ...
+
     def close(self) -> None:
         """Release the engine resources."""
         ...
