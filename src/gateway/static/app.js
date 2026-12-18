@@ -1,5 +1,6 @@
 import { escapeHtml, renderMarkdown } from "./modules/markdown.js";
 import { enhanceCodeBlocks, renderMath } from "./modules/rendering.js";
+import { formatBytes, highlightText, toolIcon } from "./modules/display.js";
 import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads, normalizeMessage, saveStoredThreads, syncThreadToServer, threadTitle } from "./modules/threads.js";
 
 (function () {
@@ -233,15 +234,6 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     if (window.innerWidth <= 860) toggleSidebar(false);
   }
 
-  function highlightText(text, query) {
-    if (!query) return escapeHtml(text);
-    const escapedText = escapeHtml(text);
-    const escapedQuery = escapeHtml(query.trim());
-    if (!escapedQuery) return escapedText;
-    const regex = new RegExp("(" + escapedQuery.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&") + ")", "gi");
-    return escapedText.replace(regex, '<mark class="thread-highlight">$1</mark>');
-  }
-
   function searchThreads(query) {
     const clean = query.trim().toLowerCase();
     if (!clean) return [];
@@ -455,12 +447,6 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       empty.textContent = "No conversations yet.";
       el.threadGroups.appendChild(empty);
     }
-  }
-
-  function formatBytes(bytes) {
-    if (!bytes || bytes < 1024) return (bytes || 0) + " B";
-    if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KB";
-    return (bytes / 1048576).toFixed(1) + " MB";
   }
 
   /* ---------------------------------------------------------------- render */
@@ -819,17 +805,6 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     }
 
     return false;
-  }
-
-  const TOOL_ICONS = {
-    web_search: "🔍",
-    host_cli: "💻",
-    docker_sandbox: "🐳",
-    ocr: "👁️",
-  };
-
-  function toolIcon(name) {
-    return TOOL_ICONS[name] || "🛠️";
   }
 
   function renderToolCall(container, payload) {

@@ -223,3 +223,9 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   Verified with `node --check` and the DOM-stub harness on both entries.
   467 tests: 466 passed; the live gateway health latency check is
   load-sensitive. `mypy` clean, `ael` 0 findings.
+- **L25** T14 (next increment): `modules/display.js` owns the display
+  formatting (`TOOL_ICONS`, `toolIcon`, `formatBytes`, `highlightText`; it
+  imports `escapeHtml` from markdown.js). The gateway asset test covers it.
+  Verified with `node --check` and the DOM-stub harness on both entries.
+  467 tests: 466 passed; the reranker latency check is load-sensitive.
+  `mypy` clean, `ael` 0 findings.

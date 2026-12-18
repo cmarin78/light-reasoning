@@ -426,6 +426,7 @@ def test_static_assets_are_served() -> None:
     for asset in (
         "app.js",
         "voice.js",
+        "modules/display.js",
         "modules/markdown.js",
         "modules/rendering.js",
         "modules/speech.js",
