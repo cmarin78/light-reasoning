@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, TypeAlias
 
@@ -1081,141 +1082,123 @@ def _reject_in_session(session: ChatSession, reason: str) -> int:
 # -- router builders ---------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _ReplBackend:
+    """The execution backend behind one REPL's shared command table.
+
+    ``_build_command_router`` owns the command grammar and the handlers both
+    REPLs share; a backend only supplies the side effects that genuinely
+    differ (the gateway talks HTTP, the local REPL owns a ``ChatSession``) and
+    any command that exists in one mode only.
+    """
+
+    consolidate: Callable[[Console], None]
+    purge: Callable[[str], tuple[str, int, str]]
+    reject: Callable[[str], int]
+    curiosity: CuriosityBackend
+    think: Callable[[str, Console], None]
+    fork: CommandHandler
+    stats: Callable[[], Any]
+    goal_execute: Callable[[str, Console], tuple[GoalPlan, GoalExecutionResult] | None]
+    goal_record_context: Callable[[str], None]
+    extras: tuple[tuple[str, CommandHandler], ...] = ()
+
+
+def _build_command_router(backend: _ReplBackend) -> SlashCommandRouter:
+    """Register the command table shared by both REPLs.
+
+    ``/fork`` is the one command whose *effect* genuinely differs: the
+    gateway REPL can only switch the active universe id (the gateway owns the
+    database), while the local REPL forks the universe in-process. Each mode
+    passes its own handler instead of one silently winning. ``extras`` holds
+    the commands that exist in one mode only.
+    """
+    router = SlashCommandRouter()
+    router.register("/help", _handle_help, "/?")
+    router.register("/clear", _handle_clear)
+    router.register("/command", _handle_host_command)
+    router.register("/abort", _handle_abort)
+    router.register_exact("/exit --drop", _handle_abort)
+    router.register_exact("/quit --drop", _handle_abort)
+    router.register("/exit", _make_exit_handler(backend.consolidate), "/quit")
+    router.register("/reflect", _make_reflect_handler(backend.consolidate))
+    router.register("/purge", _make_purge_handler(backend.purge))
+    router.register("/reject", _make_reject_handler(backend.reject))
+    router.register("/curiosity", _make_curiosity_handler(backend.curiosity))
+    router.register("/think", _make_think_handler(backend.think), "/think:deep")
+    router.register("/fork", backend.fork)
+    router.register("/stats", _make_stats_handler(backend.stats))
+    router.register(
+        "/goal", _make_goal_handler(backend.goal_execute, backend.goal_record_context)
+    )
+    for name, handler in backend.extras:
+        router.register(name, handler)
+    return router
+
+
 def _build_gateway_command_router(
     gateway_url: str,
     get_universe: Callable[[], str],
     set_universe: Callable[[str], None],
 ) -> SlashCommandRouter:
     """Register the commands of the gateway-backed REPL."""
-    router = SlashCommandRouter()
-    router.register("/help", _handle_help, "/?")
-    router.register("/clear", _handle_clear)
-    router.register("/command", _handle_host_command)
-    router.register("/abort", _handle_abort)
-    router.register_exact("/exit --drop", _handle_abort)
-    router.register_exact("/quit --drop", _handle_abort)
-    router.register(
-        "/exit",
-        _make_exit_handler(
-            lambda console: _consolidate_via_gateway(
+    return _build_command_router(
+        _ReplBackend(
+            consolidate=lambda console: _consolidate_via_gateway(
                 get_universe(), console, gateway_url
-            )
-        ),
-        "/quit",
-    )
-    router.register(
-        "/reflect",
-        _make_reflect_handler(
-            lambda console: _consolidate_via_gateway(
-                get_universe(), console, gateway_url
-            )
-        ),
-    )
-    router.register(
-        "/purge",
-        _make_purge_handler(
-            lambda target: _purge_via_gateway(target, gateway_url, get_universe())
-        ),
-    )
-    router.register(
-        "/reject",
-        _make_reject_handler(
-            lambda reason: _reject_via_gateway(reason, gateway_url, get_universe())
-        ),
-    )
-    router.register(
-        "/curiosity",
-        _make_curiosity_handler(GatewayCuriosityBackend(gateway_url, get_universe)),
-    )
-    router.register(
-        "/dialectic", _make_dialectic_handler(gateway_url, get_universe)
-    )
-    router.register("/dream", _make_dream_handler(gateway_url))
-    router.register(
-        "/think",
-        _make_think_handler(
-            lambda query, console: _stream_gateway_turn(
+            ),
+            purge=lambda target: _purge_via_gateway(target, gateway_url, get_universe()),
+            reject=lambda reason: _reject_via_gateway(
+                reason, gateway_url, get_universe()
+            ),
+            curiosity=GatewayCuriosityBackend(gateway_url, get_universe),
+            think=lambda query, console: _stream_gateway_turn(
                 query, get_universe(), console, gateway_url, deep_exploration=True
-            )
-        ),
-    )
-    router.register("/fork", _make_gateway_fork_handler(set_universe))
-    router.register(
-        "/stats",
-        _make_stats_handler(lambda: _gateway_json("/api/universes", url=gateway_url)),
-    )
-    router.register(
-        "/goal",
-        _make_goal_handler(
-            lambda objective, console: _execute_goal_command(
+            ),
+            # The gateway owns the database, so the CLI can only point the
+            # conversation at another universe id; it cannot fork it here.
+            fork=_make_gateway_fork_handler(set_universe),
+            stats=lambda: _gateway_json("/api/universes", url=gateway_url),
+            goal_execute=lambda objective, console: _execute_goal_command(
                 objective, console, gateway_url=gateway_url
             ),
-            lambda text: _gateway_json(
+            goal_record_context=lambda text: _gateway_json(
                 f"/api/universes/{get_universe()}/context",
                 method="POST",
                 data={"text": text, "role": "SYSTEM"},
                 url=gateway_url,
             ),
-        ),
+            extras=(
+                ("/dialectic", _make_dialectic_handler(gateway_url, get_universe)),
+                ("/dream", _make_dream_handler(gateway_url)),
+            ),
+        )
     )
-    return router
 
 
 def _build_local_command_router(session: ChatSession) -> SlashCommandRouter:
     """Register the commands of the in-process REPL."""
-    router = SlashCommandRouter()
-    router.register("/help", _handle_help, "/?")
-    router.register("/clear", _handle_clear)
-    router.register("/command", _handle_host_command)
-    router.register("/abort", _handle_abort)
-    router.register_exact("/exit --drop", _handle_abort)
-    router.register_exact("/quit --drop", _handle_abort)
-    router.register(
-        "/exit",
-        _make_exit_handler(lambda console: _consolidate_session(session, console)),
-        "/quit",
-    )
-    router.register(
-        "/reflect",
-        _make_reflect_handler(lambda console: _consolidate_session(session, console)),
-    )
-    router.register(
-        "/purge",
-        _make_purge_handler(lambda target: _purge_in_session(session, target)),
-    )
-    router.register(
-        "/reject",
-        _make_reject_handler(lambda reason: _reject_in_session(session, reason)),
-    )
-    router.register(
-        "/curiosity",
-        _make_curiosity_handler(SessionCuriosityBackend(session)),
-    )
-    router.register(
-        "/think",
-        _make_think_handler(
-            lambda query, console: _run_single_turn(
+    return _build_command_router(
+        _ReplBackend(
+            consolidate=lambda console: _consolidate_session(session, console),
+            purge=lambda target: _purge_in_session(session, target),
+            reject=lambda reason: _reject_in_session(session, reason),
+            curiosity=SessionCuriosityBackend(session),
+            think=lambda query, console: _run_single_turn(
                 session, query, console, deep_exploration=True
-            )
-        ),
-    )
-    router.register("/fork", _make_local_fork_handler(session))
-    router.register(
-        "/stats", _make_stats_handler(lambda: session.get_session_stats())
-    )
-    router.register("/warnings", _make_warnings_handler(session))
-    router.register(
-        "/goal",
-        _make_goal_handler(
-            lambda objective, console: _execute_goal_command(
+            ),
+            # This REPL owns the session, so it forks a real child universe.
+            fork=_make_local_fork_handler(session),
+            stats=lambda: session.get_session_stats(),
+            goal_execute=lambda objective, console: _execute_goal_command(
                 objective, console, master_url=session.server_url
             ),
-            lambda text: session.record_turn(
+            goal_record_context=lambda text: session.record_turn(
                 "SYSTEM", text, session.universe_id
             ),
-        ),
+            extras=(("/warnings", _make_warnings_handler(session)),),
+        )
     )
-    return router
 
 
 def _run_gateway_repl(
