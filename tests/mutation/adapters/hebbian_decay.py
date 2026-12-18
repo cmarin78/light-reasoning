@@ -43,6 +43,9 @@ TESTS: dict[str, Callable[[Callable[..., float]], bool]] = {
     "hebbian_bonus_requires_coactivation": lambda f: f(0.5, 0.015, 1, 10.0, 0.12, reinforced=False)
     < f(0.5, 0.015, 1, 10.0, 0.12),
     "negative_elapsed_is_clamped": lambda f: f(0.5, 0.015, 1, -5.0, 0.12) == f(0.5, 0.015, 1, 0.0, 0.12),
+    # Any negative elapsed must clamp, including the (-1, 0) window: a clock
+    # skew must never amplify an edge instead of freezing its decay.
+    "small_negative_elapsed_is_clamped": lambda f: f(0.5, 0.015, 1, -0.5, 0.12) == f(0.5, 0.015, 1, 0.0, 0.12),
     "negative_cooccurrences_are_clamped": lambda f: f(0.5, 0.015, -3, 1.0, 0.12) == f(0.5, 0.015, 0, 1.0, 0.12),
     "monotone_in_weight": lambda f: f(0.9, 0.015, 2, 3.0, 0.12) > f(0.4, 0.015, 2, 3.0, 0.12),
     "no_reinforcement_is_pure_decay": lambda f: abs(
