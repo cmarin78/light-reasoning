@@ -18,6 +18,15 @@
         }
       }
     },
+    "invariant.single_writer_graph": {
+      "verifier_symbols": {
+        "tests::test_storage_concurrency::test_concurrent_readers_never_observe_a_partial_batch": {
+          "file": "tests/test_storage_concurrency.py",
+          "signature_hash": "e0b7c93a502adb7323875d8afeabaa396f83a0e95baccf7a1145deb2581384bd",
+          "body_hash": "b3991a4f223b36751a9a3b7ad6b8909b9cfb7a4bfe78b0edf73c1b28411fd406"
+        }
+      }
+    },
     "operation.core::prepare_turn": {
       "signatures": {
         "src::core::session::ChatSession::prepare_turn": {
