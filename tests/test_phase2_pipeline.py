@@ -878,18 +878,22 @@ def test_vector_index_prunes_dead_concepts(tmp_path: Path) -> None:
                 {"id": "c_live", "name": "alpha", "domain": "t", "state": "HYPOTHESIS"},
                 {"id": "c_superseded", "name": "alpha", "domain": "t", "state": "HYPOTHESIS"},
                 {"id": "c_invalidated", "name": "alpha", "domain": "t", "state": "HYPOTHESIS"},
+                {"id": "c_dead_end", "name": "alpha", "domain": "t", "state": "FAILED_DEAD_END"},
             ]
         )
         embed = session.retrieval.embedder.embed
         index = session.retrieval.vector_index
-        for concept_id in ("c_live", "c_superseded", "c_invalidated", "c_orphan"):
+        for concept_id in ("c_live", "c_superseded", "c_invalidated", "c_orphan", "c_dead_end"):
             index.add(concept_id, embed("alpha"))
         graph.set_concept_state("c_superseded", "SUPERSEDED")
         cast(KuzuGraphEngine, graph).invalidate_concept("c_invalidated")
 
         session.sync_vector_index()
 
-        assert {key for key, _ in index.search(embed("alpha"), top_k=10)} == {"c_live"}
+        indexed = {key for key, _ in index.search(embed("alpha"), top_k=10)}
+        # Dead ends stay retrievable: they drive cross-universe warnings and
+        # the activation walk already refuses to propagate through them.
+        assert indexed == {"c_live", "c_dead_end"}
         # A key that is already absent (or was never indexed) is harmless.
         assert index.remove("c_invalidated") is False
 

@@ -49,7 +49,7 @@ from retrieval.stack import CROSS_ENCODER_MIN_LOGIT, RetrievalStack
 from retrieval.text import STOPWORDS as _STOPWORDS
 from retrieval.text import TOKEN_PATTERN as _TOKEN_PATTERN
 from storage.episodic_log import EpisodicWAL
-from storage.graph.constants import TERMINAL_CONCEPT_STATES
+from storage.graph.constants import STATE_SUPERSEDED
 from storage.kuzu_graph import KuzuGraphEngine
 from storage.ports import GraphStore
 from storage.procedural_memory import ProceduralMemoryEngine
@@ -688,11 +688,13 @@ class ChatSession:
         """Drop dead concepts from the HNSW index and persist the result.
 
         The index only grows through ``reindex_concepts``: a concept that is
-        invalidated, superseded or deleted from the graph would keep
-        occupying the top-k of every search and could still seed activation.
-        A concept stays indexed only while it exists in the graph, is not in a
-        terminal state and its bi-temporal window is still open. Keys that are
-        already absent from the index are skipped safely.
+        superseded, invalidated or deleted from the graph would keep occupying
+        the top-k of every search. A concept stays indexed only while it exists
+        in the graph, is not superseded and its bi-temporal window is still
+        open. Dead ends stay indexed on purpose: they are retrievable negative
+        knowledge (cross-universe warnings) and the activation walk already
+        refuses to propagate through them. Keys that are already absent from
+        the index are skipped safely.
 
         Returns the number of vectors removed.
         """
@@ -711,7 +713,7 @@ class ChatSession:
             concept_id = str(row[0])
             state = str(row[1]) if row[1] is not None else ""
             valid_until = int(row[2]) if row[2] is not None else 0
-            if state in TERMINAL_CONCEPT_STATES:
+            if state == STATE_SUPERSEDED:
                 continue
             if valid_until and valid_until <= now:
                 continue
