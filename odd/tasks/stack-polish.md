@@ -55,7 +55,7 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
       return a clear 503 when the models are missing
       (`gateway/routes/sensory.py`, `sensory/audio_engine.py`,
       `pyproject.toml`).
-- [ ] **P2.3** Enforce the fast-path budget with per-stage limits and a
+- [x] **P2.3** Enforce the fast-path budget with per-stage limits and a
       degrade path (`core/session.py`).
 
 ### Phase 3 - close the learning loop
@@ -64,7 +64,7 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
       (`pipeline/hebbian_decay.py`, `storage/graph/correlation.py`).
 - [ ] **P3.2** Procedural reinforcement: usage and confidence decay on failed
       reuse (`storage/procedural_memory.py`, `storage/graph/procedural.py`).
-- [ ] **P3.3** Ground curiosity: no `VALIDATED` concept nor resolved cue when
+- [x] **P3.3** Ground curiosity: no `VALIDATED` concept nor resolved cue when
       web search and worker synthesis fail (`reasoning/curiosity_engine.py`).
 - [ ] **P3.4** Delete invalidated vectors and prune ephemeral universes
       (`core/session.py`, `reasoning/inner_dialogue.py`).
@@ -149,3 +149,21 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
   --strict` 0 findings, full suite 481 passed with only
   `test_health_endpoint` flaking (passes in isolation; pre-existing), and the
   documented reranker latency flake under load.
+- **L15** P2.3 evidence: `FAST_PATH_BUDGET_MS` (target telemetry) and per-stage
+  limits are recorded in `PreparedTurn.degraded_stages`; optional WAL/epoch
+  hydration and procedural recall are skipped only past the hard
+  `FAST_PATH_DEGRADE_MS` limit. First cut used the 50 ms target as the
+  degrade trigger and made
+  `test_hierarchical_summaries::test_hierarchical_epoch_summaries_and_global_query_hydration`
+  flake (2/3 runs failed under load): the hard limit is now 250 ms, so
+  ordinary turns never lose context. RED-first tests cover over-budget,
+  within-budget and per-stage recording.
+- **L16** P3.3 evidence: when web search yields no usable evidence and the
+  worker synthesis is absent or ungrounded, `explore_cue` writes no concept,
+  leaves the cue `PENDING` and returns `success=False`; the successful path
+  is unchanged. Chose PENDING over DISCARDED because the dominant causes are
+  transient and a discard reason cannot be persisted. Three RED-first tests.
+- **L17** Combined verification: `mypy` clean on 193 files, `ael check
+  --strict` 0 findings, full suite 471 passed (16 skips without the live
+  stack) with only the documented reranker latency flake under load average
+  ~15.

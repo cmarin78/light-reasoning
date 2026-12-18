@@ -232,6 +232,46 @@ class CuriosityEngine:
         )
 
         synthesis = self._call_cpu_worker(prompt)
+        concept_data = synthesis.get("concept") if synthesis else None
+        grounded_synthesis = isinstance(concept_data, dict) and bool(
+            str(concept_data.get("name", "")).strip()
+        )
+
+        if not evidence_snippets and not grounded_synthesis:
+            # No external evidence and no grounded distillation: the only text
+            # available is the topic itself. Never persist it as validated
+            # knowledge nor report the cue as resolved. Return the cue to
+            # PENDING (instead of DISCARDED) so a later cycle retries when the
+            # search service or the worker recovers; the existing state machine
+            # has no place to persist a discard reason, so a retry keeps the
+            # original rationale intact.
+            self.graph.upsert_curiosity_cue(
+                cue_id=cue_id,
+                topic=topic,
+                domain=str(cue["domain"]),
+                rationale=str(cue["rationale"]),
+                priority=float(cue["priority"]),
+                state=STATE_CURIOUS_PENDING,
+                source_universe=str(cue["source_universe"]),
+            )
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            logger.warning(
+                "Curiosity cue %s left pending: no usable search evidence and no grounded synthesis",
+                cue_id,
+            )
+            return CuriosityExplorationReport(
+                cue_id=cue_id,
+                topic=topic,
+                success=False,
+                search_queries=[search_query],
+                sources=sources,
+                error=(
+                    "No grounding: web search returned no usable evidence and the "
+                    "worker synthesis failed."
+                ),
+                elapsed_ms=elapsed_ms,
+            )
+
         if not synthesis:
             # Fallback heuristic if synthesis was unavailable
             synthesis = {
