@@ -17,7 +17,7 @@ import { createMessageNodeRenderer } from "./modules/message-node.js";
 import { createStreamView } from "./modules/stream-view.js";
 import { createUniverseList } from "./modules/universe-list.js";
 import { createThreadList } from "./modules/thread-list.js";
-import { renderDeadEnds, renderTelemetry } from "./modules/message-meta.js";
+import { renderDeadEnds, renderFinishNote, renderTelemetry } from "./modules/message-meta.js";
 import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads, normalizeMessage, saveStoredThreads, syncThreadToServer, threadTitle } from "./modules/threads.js";
 
 (function () {
@@ -331,23 +331,6 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     messageNodeRenderer,
     streamView,
   });
-
-  function renderFinishNote(container, kind, text, onContinue) {
-    const note = document.createElement("div");
-    note.className = "finish-note " + kind;
-    const label = document.createElement("span");
-    label.textContent = text;
-    note.appendChild(label);
-    if (onContinue) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = "click to continue";
-      button.addEventListener("click", onContinue);
-      note.appendChild(button);
-    }
-    container.appendChild(note);
-    return note;
-  }
 
   /* ---------------------------------------------------------------- sidebar */
   const shell = createShellController({

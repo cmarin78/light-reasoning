@@ -464,3 +464,11 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   via the API and via the menu/scrim) and the DOM-stub harness on both
   entries. 467 tests: 466 passed; the reranker latency check is
   load-sensitive. `mypy` clean, `ael` 0 findings.
+- **L53** T14 (next increment): `renderFinishNote` joined
+  `modules/message-meta.js` (per-message UI state like the telemetry and
+  dead-end renderers); app.js imports it and keeps its two call sites and the
+  factory dependency. Verified with `node --check`, inline Node assertions
+  (note appended with its class and label, no continue button without a
+  callback, callback wired when present) and the DOM-stub harness on both
+  entries. 467 tests: 466 passed; the reranker latency check is
+  load-sensitive. `mypy` clean, `ael` 0 findings.

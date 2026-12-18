@@ -49,3 +49,20 @@ export function renderTelemetry(container, meta, universeId) {
   });
   container.appendChild(bar);
 }
+
+export function renderFinishNote(container, kind, text, onContinue) {
+  const note = document.createElement("div");
+  note.className = "finish-note " + kind;
+  const label = document.createElement("span");
+  label.textContent = text;
+  note.appendChild(label);
+  if (onContinue) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "click to continue";
+    button.addEventListener("click", onContinue);
+    note.appendChild(button);
+  }
+  container.appendChild(note);
+  return note;
+}
