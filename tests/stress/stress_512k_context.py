@@ -311,7 +311,7 @@ def main() -> int:
                 for i in range(120)
             ]
             session.graph.upsert_concepts_bulk(bulk_concepts)
-            session.reindex_concepts()
+            session.retrieval.reindex_concepts()
 
             planted: set[int] = set()
             cumulative_tokens = 0
@@ -341,7 +341,7 @@ def main() -> int:
                         "VALIDATED",
                     )
                     session.graph.link_universe_contains("univ-heavy", "Concept", needle["concept_id"])
-                    session.reindex_concepts()
+                    session.retrieval.reindex_concepts()
                 else:
                     user_msg, asst_msg = _make_heavy_turn(turn_idx)
 
@@ -356,7 +356,7 @@ def main() -> int:
                         total_in = prepared.zone_counts.get("total_tokens", 0)
                         if total_in > max_input_tokens:
                             max_input_tokens = total_in
-                        if total_in > session.assembler.budget.input_tokens:
+                        if total_in > session.retrieval.assembler.budget.input_tokens:
                             budget_violations += 1
                             anomalies.append(f"Budget overflow at {cumulative_tokens} tok: {total_in}")
                     except Exception as exc:
@@ -383,7 +383,7 @@ def main() -> int:
                 anomalies.append(f"Pipeline failed to drain in 60s (remaining={session.pipeline.pending_tasks()})")
             if session.pipeline.last_error():
                 anomalies.append(f"Pipeline error: {session.pipeline.last_error()}")
-            session.reindex_concepts()
+            session.retrieval.reindex_concepts()
 
             ingest_elapsed = time.perf_counter() - t_start
             st = session.get_session_stats()
@@ -392,7 +392,7 @@ def main() -> int:
             print(f"Total Cumulative Tokens Ingested:   {cumulative_tokens:,} tokens across {turn_idx} heavy turns")
             print(f"Total Ingestion + Eviction Time:    {ingest_elapsed:.2f}s (drain={drain_ms:.0f}ms)")
             print(f"Zone 1 Prefix Digests (must be 1):  {len(zone1_digests)}")
-            print(f"Max Assembled Input Tokens:         {max_input_tokens} / {session.assembler.budget.input_tokens} (violations: {budget_violations})")
+            print(f"Max Assembled Input Tokens:         {max_input_tokens} / {session.retrieval.assembler.budget.input_tokens} (violations: {budget_violations})")
             print(f"Evicted Turns / Active Buffer:      {st['evicted_turns']} evicted | {st['buffered_turns']} active ({st['buffer_tokens']} tok)")
             print(f"KùzuDB / Pipeline Stats:            {st['concepts']} concepts | {st['episodic_events']} events | {st['pipeline_processed']} batches | {st['pipeline_failed']} failed | {st['pipeline_audits']} audits")
             if fast_path_latencies:
@@ -409,8 +409,8 @@ def main() -> int:
             try:
                 huge_prep = session.prepare_turn(huge_paste)
                 huge_in = huge_prep.zone_counts.get("total_tokens", 0)
-                print(f"  prepare_turn({huge_tokens:,} tok): OK (assembled={huge_in} / {session.assembler.budget.input_tokens})")
-                if huge_in > session.assembler.budget.input_tokens:
+                print(f"  prepare_turn({huge_tokens:,} tok): OK (assembled={huge_in} / {session.retrieval.assembler.budget.input_tokens})")
+                if huge_in > session.retrieval.assembler.budget.input_tokens:
                     anomalies.append(f"Oversized turn bypassed input budget: {huge_in}")
             except ContextBudgetError as err:
                 print(f"  prepare_turn({huge_tokens:,} tok): CAUGHT ContextBudgetError: {err}")
@@ -420,8 +420,8 @@ def main() -> int:
             try:
                 giant_prep = session.prepare_turn(giant_prompt)
                 giant_in = giant_prep.zone_counts.get("total_tokens", 0)
-                print(f"  prepare_turn({giant_tokens:,} tok): OK (assembled={giant_in} / {session.assembler.budget.input_tokens})")
-                if giant_in > session.assembler.budget.input_tokens:
+                print(f"  prepare_turn({giant_tokens:,} tok): OK (assembled={giant_in} / {session.retrieval.assembler.budget.input_tokens})")
+                if giant_in > session.retrieval.assembler.budget.input_tokens:
                     anomalies.append(f"Giant prompt overflowed 32k input budget: {giant_in} tokens!")
             except ContextBudgetError as err:
                 print(f"  prepare_turn({giant_tokens:,} tok): CLEANLY REJECTED: {err}")

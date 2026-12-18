@@ -89,3 +89,13 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   `tests/test_storage_ports.py` fails if the protocol gains a member the
   adapter lacks. Suite: 423 passed, 77.67% coverage, `mypy` clean, `ael` 0
   findings.
+- **L10** T4: `ChatSession` no longer owns the retrieval machinery.
+  `retrieval.stack.RetrievalStack` owns the embedder, the HNSW vector index,
+  the reranker and the context assembler, plus the index persistence and the
+  ranking (`retrieve`, `rerank_concepts`, `rerank_turns`, `reindex_concepts`,
+  `sync_index`); the session delegates and keeps the cognitive pipeline.
+  `tests/test_retrieval_stack.py` covers indexing, embedder-space persistence,
+  retrieval merge/filter, sync and turn reranking. 428 tests: 427 passed; the
+  load-flaky reranker latency test failed under CPU saturation and passes
+  alone in 0.11 s. Coverage 77.80%, `mypy` clean, `ael` 0 findings, and the
+  live cognitive battery passes against a restarted gateway.

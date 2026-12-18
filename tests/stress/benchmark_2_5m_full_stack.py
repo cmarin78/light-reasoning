@@ -258,7 +258,7 @@ def main() -> int:
                 "Vulnerable to rainbow tables and fast GPU brute-force.",
                 2.0,
             )
-            session.reindex_concepts()
+            session.retrieval.reindex_concepts()
 
             planted_needles: set[int] = set()
             wal_planted = False
@@ -330,7 +330,7 @@ def main() -> int:
                         prep = session.prepare_turn(user_msg)
                         tier_latencies.append(prep.fast_path_ms)
                         zone1_digests.add(prefix_digest(prep.prompt))
-                        if prep.zone_counts.get("total_tokens", 0) > session.assembler.budget.input_tokens:
+                        if prep.zone_counts.get("total_tokens", 0) > session.retrieval.assembler.budget.input_tokens:
                             budget_violations += 1
 
                     session._record_turn("USER", user_msg, "univ-2-5m")
@@ -342,7 +342,7 @@ def main() -> int:
                 while session.pipeline.pending_tasks() > 0 and time.monotonic() < deadline:
                     time.sleep(0.1)
                 drain_ms = (time.perf_counter() - drain_t0) * 1000.0
-                session.reindex_concepts()
+                session.retrieval.reindex_concepts()
                 tier_ingest_s = time.perf_counter() - tier_t0
 
                 if session.pipeline.last_error():

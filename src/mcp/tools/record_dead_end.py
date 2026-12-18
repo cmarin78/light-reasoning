@@ -113,6 +113,7 @@ def record_dead_end(
     triggers = _extract_triggers(clean_name, clean_rationale, trigger_keywords)
 
     if session is not None:
+        retrieval = getattr(session, "retrieval", None)
         try:
             # 1. Ensure the dead-end concept exists in KùzuDB in state FAILED_DEAD_END
             if hasattr(session, "graph"):
@@ -137,23 +138,17 @@ def record_dead_end(
                         )
                         session.graph.link_concepts(trig_slug, concept_id, weight=1.0)
                         session.graph.link_concepts(concept_id, trig_slug, weight=1.0)
-                        if (
-                            getattr(session, "embedder", None) is not None
-                            and getattr(session, "vector_index", None) is not None
-                        ):
-                            session.vector_index.add(
-                                trig_slug, session.embedder.embed(trigger)
+                        if retrieval is not None:
+                            session.retrieval.vector_index.add(
+                                trig_slug, session.retrieval.embedder.embed(trigger)
                             )
 
             # 3. Add embedding to USearch vector index with triggers included
-            if (
-                getattr(session, "embedder", None) is not None
-                and getattr(session, "vector_index", None) is not None
-            ):
+            if retrieval is not None:
                 triggers_text = " ".join(triggers)
                 embed_text = f"{clean_name} {triggers_text}: {clean_rationale}"
-                vector = session.embedder.embed(embed_text)
-                session.vector_index.add(concept_id, vector)
+                vector = session.retrieval.embedder.embed(embed_text)
+                session.retrieval.vector_index.add(concept_id, vector)
 
             # 4. Propagate to multiverse dead-end tables (cross-universe transfer)
             if hasattr(session, "multiverse"):

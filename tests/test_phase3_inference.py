@@ -586,7 +586,7 @@ def test_session_counts_only_the_questions_of_the_user(workdir: str = "") -> Non
             f"only the user turns must carry an ordinal, got {indexed}",
         )
 
-        text, _tokens, _dropped = session.assembler.render_buffer(buffer, 10_000)
+        text, _tokens, _dropped = session.retrieval.assembler.render_buffer(buffer, 10_000)
         questions = _questions_by_ordinal(text)
         check(
             questions == {1: "primera pregunta", 2: "segunda pregunta", 3: "tercera pregunta"},

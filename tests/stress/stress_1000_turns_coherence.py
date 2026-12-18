@@ -217,7 +217,7 @@ def main() -> int:
             offline_simulation=False,
             embedder=embedder,
         ) as session:
-            print(f"Active Reranker: {session.reranker.backend} | Budget: {session.assembler.budget.total_tokens} tokens (input <= {session.assembler.budget.input_tokens})")
+            print(f"Active Reranker: {session.retrieval.reranker.backend} | Budget: {session.retrieval.assembler.budget.total_tokens} tokens (input <= {session.retrieval.assembler.budget.input_tokens})")
 
             # Plant one cross-universe dead-end to verify precision after N turns
             session.multiverse.start_session("univ-deadend-src", "DeadEnd Source")
@@ -248,7 +248,7 @@ def main() -> int:
                         "VALIDATED",
                     )
                     session.graph.link_universe_contains("univ-stress", "Concept", needle["concept_id"])
-                    session.reindex_concepts()
+                    session.retrieval.reindex_concepts()
                 else:
                     topic, detail = FILLER_TOPICS[turn % len(FILLER_TOPICS)]
                     user_msg = (
@@ -268,7 +268,7 @@ def main() -> int:
                     total_in = prepared.zone_counts.get("total_tokens", 0)
                     if total_in > max_input_tokens:
                         max_input_tokens = total_in
-                    if total_in > session.assembler.budget.input_tokens:
+                    if total_in > session.retrieval.assembler.budget.input_tokens:
                         budget_violations += 1
 
                 session._record_turn("USER", user_msg, "univ-stress")
@@ -285,7 +285,7 @@ def main() -> int:
             deadline = time.monotonic() + 20.0
             while session.pipeline.pending_tasks() > 0 and time.monotonic() < deadline:
                 time.sleep(0.1)
-            session.reindex_concepts()
+            session.retrieval.reindex_concepts()
 
             ingest_elapsed = time.perf_counter() - t_start
             stats = session.get_session_stats()
@@ -295,7 +295,7 @@ def main() -> int:
             print(f"\n--- Phase 1: {total_turns:,}-Turn Pipeline & Memory Invariants ---")
             print(f"Elapsed ({total_turns:,} turns + eviction + graph): {ingest_elapsed:.2f}s")
             print(f"Zone 1 Prefix Digests (must be 1):       {len(zone1_digests)}")
-            print(f"Max Assembled Input Tokens:              {max_input_tokens} / {session.assembler.budget.input_tokens} (violations: {budget_violations})")
+            print(f"Max Assembled Input Tokens:              {max_input_tokens} / {session.retrieval.assembler.budget.input_tokens} (violations: {budget_violations})")
             print(f"Evicted Turns from Zone 3:               {stats['evicted_turns']} (active in buffer: {stats['buffered_turns']} turns, {stats['buffer_tokens']} tokens)")
             print(f"Oldest turn still in Zone 3 buffer:      {oldest_in_buffer!r}")
             print(f"KùzuDB Concepts / Events / Audits:       {stats['concepts']} concepts | {stats['episodic_events']} events | {stats['pipeline_audits']} symbolic audits")

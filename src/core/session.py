@@ -18,41 +18,42 @@ happens in the background.
 
 from __future__ import annotations
 
-from datetime import datetime
 import hashlib
-import json
 import os
 import re
 import time
 import unicodedata
 import urllib.error
 import urllib.request
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Final, Protocol, Sequence
+from datetime import datetime
+from typing import Any, Final, Protocol
 
 import numpy as np
 
 from inference.client import InferenceClient, SimulatedTransport
-from inference.context_assembler import ContextAssembler
 from multiverse.engine import MultiverseEngine
 from pipeline.async_worker import AsyncExtractionPipeline
 from pipeline.eviction_monitor import DEFAULT_ZONE3_TOKEN_LIMIT, EvictionMonitor
 from pipeline.triple_extractor import TripleExtractor
-from retrieval.reranker import CognitiveReranker, lexical_score
+from retrieval.reranker import lexical_score
+from retrieval.stack import CROSS_ENCODER_MIN_LOGIT, RetrievalStack
+from retrieval.text import STOPWORDS as _STOPWORDS
+from retrieval.text import TOKEN_PATTERN as _TOKEN_PATTERN
 from storage.episodic_log import EpisodicWAL
 from storage.kuzu_graph import KuzuGraphEngine
 from storage.ports import GraphStore
 from storage.procedural_memory import ProceduralMemoryEngine
-from storage.vector_index import VectorIndex
 
 __all__ = [
+    "SYSTEM_MANIFEST",
     "BaseEmbedder",
     "ChatSession",
     "FastEmbedder",
     "LocalHashEmbedder",
     "OnnxEmbedder",
     "PreparedTurn",
-    "SYSTEM_MANIFEST",
     "build_embedder",
 ]
 
@@ -105,15 +106,9 @@ RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.25
 #: genuine EN/ES concept matches (>= 0.67).
 NEURAL_RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.65
 
-#: Minimum ONNX Cross-Encoder logit required to retain a candidate concept.
-#: Unrelated pairs cluster around -11.0 to -11.4; true EN/ES concept matches
-#: score >= -8.5.
-CROSS_ENCODER_MIN_LOGIT: Final[float] = -9.5
-
 #: Default generation length of a reply (2048 tokens allows full scripts/explanations).
 DEFAULT_MAX_TOKENS: Final[int] = 2048
 
-_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
 _ENTITY_SUBQUERY_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\b(?:[A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑáéíóúñ0-9]*(?:-[A-Za-zÁÉÍÓÚÑáéíóúñ0-9]+)+|"
     r"[A-ZÁÉÍÓÚÑ][a-zA-Záéíóúñ0-9]+(?:\s+[A-ZÁÉÍÓÚÑ][a-zA-Záéíóúñ0-9]+)+|"
@@ -150,20 +145,6 @@ def _extract_entity_subqueries(text: str, max_subqueries: int = 4) -> list[str]:
         if len(subqueries) >= max_subqueries:
             break
     return subqueries
-
-#: Common Spanish and English stop-words that produce spurious hash overlaps.
-_STOPWORDS: Final[frozenset[str]] = frozenset({
-    "a", "an", "the", "in", "on", "at", "by", "for", "with", "about", "against",
-    "between", "into", "through", "during", "before", "after", "above", "below",
-    "to", "from", "up", "down", "of", "off", "over", "under", "again", "further",
-    "then", "once", "here", "there", "when", "where", "why", "how", "all", "any",
-    "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor",
-    "not", "only", "own", "same", "so", "than", "too", "very", "s", "t", "can",
-    "will", "just", "don", "should", "now", "de", "la", "el", "en", "un", "una",
-    "unos", "unas", "con", "por", "para", "como", "que", "los", "las", "y", "o",
-    "pero", "si", "su", "sus", "al", "del", "lo", "me", "te", "se", "nos", "mi",
-    "tu", "es", "son", "fue", "era", "das", "dame", "quiero",
-})
 
 
 class BaseEmbedder(Protocol):
@@ -262,7 +243,7 @@ class FastEmbedder:
         return array
 
 
-_ONNX_EMBEDDER_CACHE: dict[tuple[str, int], "OnnxEmbedder"] = {}
+_ONNX_EMBEDDER_CACHE: dict[tuple[str, int], OnnxEmbedder] = {}
 
 
 class OnnxEmbedder:
@@ -472,44 +453,41 @@ class ChatSession:
         self.offline_simulation = offline_simulation
 
         if embedder is not None:
-            self.embedder: BaseEmbedder = embedder
+            selected_embedder: BaseEmbedder = embedder
         elif offline_simulation:
-            self.embedder = LocalHashEmbedder()
+            selected_embedder = LocalHashEmbedder()
         else:
-            self.embedder = build_embedder("auto")
-        self._retrieval_min_similarity: float = (
+            selected_embedder = build_embedder("auto")
+        min_similarity = (
             NEURAL_RETRIEVAL_MIN_SIMILARITY
-            if isinstance(self.embedder, (OnnxEmbedder, FastEmbedder))
+            if isinstance(selected_embedder, (OnnxEmbedder, FastEmbedder))
             else RETRIEVAL_MIN_SIMILARITY
         )
-        self._embedder_tag: str = (
-            f"onnx:{self.embedder.model_name}"
-            if isinstance(self.embedder, OnnxEmbedder)
-            else f"fast:{self.embedder.model_name}"
-            if isinstance(self.embedder, FastEmbedder)
-            else f"local:{type(self.embedder).__name__}"
+        embedder_tag = (
+            f"onnx:{selected_embedder.model_name}"
+            if isinstance(selected_embedder, OnnxEmbedder)
+            else f"fast:{selected_embedder.model_name}"
+            if isinstance(selected_embedder, FastEmbedder)
+            else f"local:{type(selected_embedder).__name__}"
         )
-        self.reranker = CognitiveReranker()
         self.graph: GraphStore = KuzuGraphEngine(db_path)
-        self.vector_index = VectorIndex(dimensions=EMBEDDING_DIMENSIONS, capacity=100_000)
-        self._vector_index_path = f"{os.path.abspath(db_path)}.usearch"
-        self._embedder_tag_path = f"{self._vector_index_path}.embedder"
-        if os.path.isfile(self._vector_index_path) and os.path.isfile(self._embedder_tag_path):
-            try:
-                saved_tag = open(self._embedder_tag_path, "r", encoding="utf-8").read().strip()
-                if saved_tag == self._embedder_tag:
-                    self.vector_index.load(self._vector_index_path)
-            except Exception:
-                pass
+        self.retrieval = RetrievalStack(
+            db_path,
+            graph=self.graph,
+            embedder=selected_embedder,
+            dimensions=EMBEDDING_DIMENSIONS,
+            min_similarity=min_similarity,
+            embedder_tag=embedder_tag,
+            lexical_guard=isinstance(selected_embedder, LocalHashEmbedder),
+        )
         self.wal = EpisodicWAL(wal_path)
-        self.multiverse = MultiverseEngine(self.graph, self.vector_index)
+        self.multiverse = MultiverseEngine(self.graph, self.retrieval.vector_index)
         self.procedural = ProceduralMemoryEngine(
             self.graph,
-            embedder=self.embedder,
-            index_path=f"{self._vector_index_path}.heuristics",
+            embedder=self.retrieval.embedder,
+            index_path=f"{self.retrieval.index_path}.heuristics",
         )
         self.eviction = EvictionMonitor(token_limit=DEFAULT_ZONE3_TOKEN_LIMIT)
-        self.assembler = ContextAssembler()
         worker_url = (
             None
             if offline_simulation
@@ -533,8 +511,7 @@ class ChatSession:
         # assistant turns never consume an ordinal.
         self._question_counts: dict[str, int] = {}
         self.multiverse.start_session(universe_id, f"Session {universe_id}")
-        self._indexed_concepts = 0
-        self.reindex_concepts()
+        self.retrieval.sync_index()
 
         self.client = self._build_client()
         self.turn_count = 0
@@ -653,35 +630,6 @@ class ChatSession:
     # ------------------------------------------------------------------
     # Vector index maintenance
     # ------------------------------------------------------------------
-    def reindex_concepts(self) -> int:
-        """Embed the concepts of the graph into the vector index."""
-        rows = self.graph.fetch_query(
-            "MATCH (c:Concept) RETURN c.id, c.name, c.domain"
-        )
-        indexed = 0
-        for row in rows:
-            concept_id = str(row[0])
-            if concept_id in self.vector_index:
-                continue
-            text = f"{row[1]} {row[2]}"
-            self.vector_index.add(concept_id, self.embedder.embed(text))
-            indexed += 1
-        self._indexed_concepts = len(self.vector_index)
-        if indexed > 0:
-            self._save_vector_index()
-        return indexed
-
-    def _save_vector_index(self) -> None:
-        """Persist the HNSW vector index and its embedder space tag to disk."""
-        if len(self.vector_index) == 0:
-            return
-        try:
-            self.vector_index.save(self._vector_index_path)
-            with open(self._embedder_tag_path, "w", encoding="utf-8") as handle:
-                handle.write(self._embedder_tag)
-        except Exception:
-            pass
-
     def audit_invariants(self, universe_id: str | None = None) -> list[dict[str, Any]]:
         """Run deterministic symbolic forward-chaining rules over the graph."""
         results = self.multiverse.audit_invariants(universe_id=universe_id)
@@ -696,97 +644,9 @@ class ChatSession:
             for res in results
         ]
 
-    def _sync_index(self) -> None:
-        """Index the concepts created since the last synchronisation."""
-        total = self.graph.count_rows("Concept")
-        if total == self._indexed_concepts:
-            return
-        self.reindex_concepts()
-
     # ------------------------------------------------------------------
     # Reranking (CPU cross-encoder)
     # ------------------------------------------------------------------
-    def _rerank_concepts(
-        self,
-        query: str,
-        candidates: list[tuple[str, float]],
-        subqueries: Sequence[str] = (),
-    ) -> list[tuple[str, float]]:
-        """Re-score the retrieved concepts against the question and prune hash collisions."""
-        if not candidates:
-            return []
-        ids = [key for key, _ in candidates]
-        texts: dict[str, str] = {}
-        names_only: dict[str, str] = {}
-        try:
-            rows = self.graph.fetch_query(
-                "MATCH (c:Concept) WHERE c.id IN $ids RETURN c.id, c.name, c.domain",
-                {"ids": ids},
-            )
-            texts = {
-                str(row[0]): f"{row[1]} {row[2]} {row[0]}".strip() for row in rows
-            }
-            names_only = {
-                str(row[0]): f"{row[1]} {row[0]}".strip() for row in rows
-            }
-        except Exception:  # pragma: no cover - the graph is optional here
-            texts = {}
-            names_only = {}
-
-        # When using LocalHashEmbedder, verify lexical/stem overlap to eliminate
-        # accidental birthday-paradox hash collisions (e.g., "tailscale" vs "serializacion").
-        if isinstance(self.embedder, LocalHashEmbedder):
-            norm_q = "".join(
-                c
-                for c in unicodedata.normalize("NFKD", query)
-                if not unicodedata.combining(c)
-            ).lower()
-            q_tokens = {
-                t for t in _TOKEN_PATTERN.findall(norm_q) if len(t) > 1 and t not in _STOPWORDS
-            }
-            q_stems = {t[:5] for t in q_tokens if len(t) >= 5}
-            verified: list[tuple[str, float]] = []
-            for key, score in candidates:
-                raw_label = names_only.get(key, key)
-                norm_c = "".join(
-                    c
-                    for c in unicodedata.normalize("NFKD", raw_label)
-                    if not unicodedata.combining(c)
-                ).lower()
-                c_tokens = {
-                    t
-                    for part in _TOKEN_PATTERN.findall(norm_c)
-                    for t in part.split("_")
-                    if len(t) > 1 and t not in _STOPWORDS
-                }
-                c_stems = {t[:5] for t in c_tokens if len(t) >= 5}
-                if (q_tokens & c_tokens) or (q_stems & c_stems):
-                    verified.append((key, score))
-            candidates = verified
-            if not candidates:
-                return []
-
-        documents = [texts.get(key, key) for key, _ in candidates]
-        if self.reranker.is_cross_encoder:
-            best_scores = list(self.reranker.score(query, documents))
-            for subq in subqueries:
-                sub_scores = self.reranker.score(subq, documents)
-                for idx, sc in enumerate(sub_scores):
-                    if sc > best_scores[idx]:
-                        best_scores[idx] = sc
-            kept = [
-                (candidates[idx], best_scores[idx])
-                for idx in range(len(candidates))
-                if best_scores[idx] >= CROSS_ENCODER_MIN_LOGIT
-            ]
-            kept.sort(key=lambda item: -item[1])
-            return [cand for cand, _ in kept]
-
-        if len(candidates) <= 1:
-            return candidates
-        order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
-        return [candidates[index] for index in order]
-
     def _hydrate_epoch_summaries(
         self,
         universe_id: str,
@@ -906,13 +766,12 @@ class ChatSession:
             return f"{prefix}{content[start:end]}{suffix}"
 
         snippets = [_clip_window(str(hit["content"])) for hit in candidates]
-        if self.reranker.is_cross_encoder:
-            best_scores = list(self.reranker.score(query, snippets))
+        if self.retrieval.reranker.is_cross_encoder:
+            best_scores = list(self.retrieval.reranker.score(query, snippets))
             for subq in subqueries:
-                sub_scores = self.reranker.score(subq, snippets)
+                sub_scores = self.retrieval.reranker.score(subq, snippets)
                 for i, sc in enumerate(sub_scores):
-                    if sc > best_scores[i]:
-                        best_scores[i] = sc
+                    best_scores[i] = max(best_scores[i], sc)
             scored = [
                 (candidates[i], snippets[i], best_scores[i])
                 for i in range(len(candidates))
@@ -945,36 +804,6 @@ class ChatSession:
             )
         return hydrated
 
-    def _rerank_turns(
-        self,
-        query: str,
-        turns: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Keep the rolling-buffer turns within the <50ms fast-path SLA.
-
-        When the buffer holds <= 50 turns, preserves complete chronological
-        history. Above 50 turns, retains the 30 most recent turns for
-        conversational continuity and selects the 20 most relevant earlier
-        buffer turns via the sub-millisecond lexical scorer (avoiding running
-        the neural Cross-Encoder over hundreds of rolling turns per query).
-        """
-        if len(turns) <= 1:
-            return turns
-        ordered = sorted(turns, key=lambda turn: int(turn.get("timestamp", 0)))
-        if len(ordered) <= 50:
-            return ordered
-        recent = ordered[-30:]
-        older = ordered[:-30]
-        older_docs = [str(turn.get("content", "")) for turn in older]
-        scores = lexical_score(query, older_docs)
-        top_older_idx = sorted(
-            range(len(older)),
-            key=lambda idx: (-scores[idx], idx),
-        )[:20]
-        selected = [older[idx] for idx in top_older_idx] + recent
-        selected.sort(key=lambda turn: int(turn.get("timestamp", 0)))
-        return selected
-
     # ------------------------------------------------------------------
     # Fast path
     # ------------------------------------------------------------------
@@ -991,34 +820,17 @@ class ChatSession:
         monitor = self.monitor_for(target)
         started = time.perf_counter()
 
-        embedding = self.embedder.embed(user_text)
         retrieval_started = time.perf_counter()
-        merged_hits: dict[str, float] = {}
-        for key, score in self.vector_index.search(embedding, top_k=RETRIEVAL_TOP_K):
-            if score > merged_hits.get(key, -1.0):
-                merged_hits[key] = float(score)
-
-        # Multi-entity retrieval: when a question mentions multiple distinct entities
-        # (e.g. cross-span synthesis), search each entity sub-query so a single
+        # Multi-entity retrieval: when a question mentions several distinct
+        # entities, the stack searches each entity sub-query so a single
         # averaged sentence embedding cannot drown out secondary entities.
         subqueries = _extract_entity_subqueries(user_text)
-        for subq in subqueries:
-            sub_emb = self.embedder.embed(subq)
-            for key, score in self.vector_index.search(sub_emb, top_k=5):
-                if score > merged_hits.get(key, -1.0):
-                    merged_hits[key] = float(score)
-
-        retrieved = sorted(
-            (
-                (key, score)
-                for key, score in merged_hits.items()
-                if score >= self._retrieval_min_similarity
-            ),
-            key=lambda item: -item[1],
+        retrieved = self.retrieval.retrieve(
+            user_text, top_k=RETRIEVAL_TOP_K, subqueries=subqueries
         )
         # The cross-encoder re-scores the retrieved concepts against the
         # question (and extracted entity sub-queries) and prunes spurious nodes.
-        ranked = self._rerank_concepts(user_text, retrieved, subqueries=subqueries)
+        ranked = self.retrieval.rerank_concepts(user_text, retrieved, subqueries=subqueries)
         seed_scores = {key: score for key, score in ranked}
         retrieval_ms = (time.perf_counter() - retrieval_started) * 1000.0
 
@@ -1040,7 +852,7 @@ class ChatSession:
         transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
 
         context_started = time.perf_counter()
-        buffer_turns = self._rerank_turns(user_text, monitor.get_active_buffer())
+        buffer_turns = self.retrieval.rerank_turns(user_text, monitor.get_active_buffer())
         hydrated_wal = self._hydrate_evicted_wal_snippets(
             target, user_text, subqueries, buffer_turns, max_snippets=3
         )
@@ -1085,7 +897,7 @@ class ChatSession:
                 f"El año {now_dt.year} es el presente absoluto.]\n{user_text}"
             )
 
-        prompt = self.assembler.assemble_context(
+        prompt = self.retrieval.assembler.assemble_context(
             SYSTEM_MANIFEST,
             activated + warning_rows + extra_context,
             buffer_turns,
@@ -1093,7 +905,7 @@ class ChatSession:
             procedural_heuristics=procedural_heuristics,
             procedural_experiences=procedural_experiences,
         )
-        zone_counts = self.assembler.validate_budget(prompt, strict=False)
+        zone_counts = self.retrieval.assembler.validate_budget(prompt, strict=False)
         context_ms = (time.perf_counter() - context_started) * 1000.0
 
         fast_path_ms = (time.perf_counter() - started) * 1000.0
@@ -1138,7 +950,7 @@ class ChatSession:
         target = prepared.universe_id or self.universe_id
         self._record_turn("USER", prepared.user_text, target)
         self._record_turn("ASSISTANT", reply, target)
-        self._sync_index()
+        self.retrieval.sync_index()
 
     async def stream_raw(
         self,
@@ -1227,7 +1039,7 @@ class ChatSession:
             "buffer_tokens": self.eviction.current_token_count(),
             "buffered_turns": len(self.eviction.get_active_buffer()),
             "evicted_turns": self.eviction.evicted_turns,
-            "indexed_concepts": len(self.vector_index),
+            "indexed_concepts": len(self.retrieval),
             "concepts": self.graph.count_rows("Concept"),
             "correlation_edges": self.graph.count_rows("CORRELATES_WITH"),
             "episodic_events": self.graph.count_rows("EpisodicEvent"),
@@ -1254,12 +1066,12 @@ class ChatSession:
             return
         self._closed = True
         self.pipeline.shutdown(wait=True)
-        self._save_vector_index()
+        self.retrieval.save()
         self.procedural.save_heuristic_index()
         self.wal.close()
         self.graph.close()
 
-    def __enter__(self) -> "ChatSession":
+    def __enter__(self) -> ChatSession:
         return self
 
     def __exit__(self, *_exc_info: object) -> None:
