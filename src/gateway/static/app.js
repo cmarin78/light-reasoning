@@ -1275,25 +1275,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     }
   }
 
-  async function refreshClusterStatus() {
-    try {
-      const resp = await fetch("/api/cluster/status");
-      if (!resp.ok) return;
-      const data = await resp.json();
-      if (el.pillGpu && data.gpu_master) {
-        const dot = el.pillGpu.querySelector(".dot");
-        if (dot) dot.className = "dot " + (data.gpu_master.online ? "ok" : "err");
-      }
-      if (el.pillCpu && data.cpu_pool) {
-        const dot = el.pillCpu.querySelector(".dot");
-        const anyBusy = data.cpu_pool.slots && data.cpu_pool.slots.some(function (s) { return s.is_processing; });
-        if (dot) dot.className = "dot " + (anyBusy ? "working" : (data.cpu_pool.online ? "ok" : "err"));
-      }
-    } catch (e) {
-      /* ignore */
-    }
-  }
-  setInterval(refreshClusterStatus, 8000);
+  setInterval(statusRefresher.refreshClusterStatus, 8000);
 
   async function send(text) {
     if (state.streaming || (!text.trim() && !state.pendingAttachments.length)) return;
@@ -1638,9 +1620,9 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   statusRefresher.refreshHealth();
   statusRefresher.refreshUniverses();
   statusRefresher.refreshStats();
-  refreshClusterStatus();
+  statusRefresher.refreshClusterStatus();
   setInterval(statusRefresher.refreshHealth, 15000);
   setInterval(statusRefresher.refreshStats, 10000);
-  setInterval(refreshClusterStatus, 8000);
+  setInterval(statusRefresher.refreshClusterStatus, 8000);
   el.prompt.focus();
 })();

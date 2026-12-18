@@ -40,5 +40,24 @@ export function createStatusRefresher({ el, renderUniverses }) {
     }
   }
 
-  return { refreshHealth, refreshUniverses, refreshStats };
+async function refreshClusterStatus() {
+  try {
+    const resp = await fetch("/api/cluster/status");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (el.pillGpu && data.gpu_master) {
+      const dot = el.pillGpu.querySelector(".dot");
+      if (dot) dot.className = "dot " + (data.gpu_master.online ? "ok" : "err");
+    }
+    if (el.pillCpu && data.cpu_pool) {
+      const dot = el.pillCpu.querySelector(".dot");
+      const anyBusy = data.cpu_pool.slots && data.cpu_pool.slots.some(function (s) { return s.is_processing; });
+      if (dot) dot.className = "dot " + (anyBusy ? "working" : (data.cpu_pool.online ? "ok" : "err"));
+    }
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+  return { refreshClusterStatus, refreshHealth, refreshUniverses, refreshStats };
 }

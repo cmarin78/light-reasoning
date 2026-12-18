@@ -342,3 +342,9 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   reads the analyser, forwards the volume only while listening/speaking and
   continuous) and the DOM-stub harness on both entries. 467 passed, `mypy`
   clean, `ael` 0 findings.
+- **L40** T14 (next increment): `refreshClusterStatus` joined the status
+  module (`createStatusRefresher` now returns it too), so all gateway status
+  polling lives in one place; app.js keeps the interval wiring. Verified with
+  `node --check`, an inline Node assertion under a fetch stub (offline GPU dot,
+  busy and idle CPU dots) and the DOM-stub harness on both entries. 467 passed,
+  `mypy` clean, `ael` 0 findings.
