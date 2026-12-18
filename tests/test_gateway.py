@@ -434,6 +434,7 @@ def test_static_assets_are_served() -> None:
         "modules/conversation.js",
         "modules/display.js",
         "modules/emerging.js",
+        "modules/goal-stream.js",
         "modules/markdown.js",
         "modules/message-actions.js",
         "modules/message-meta.js",

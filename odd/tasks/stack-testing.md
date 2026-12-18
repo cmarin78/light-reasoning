@@ -472,3 +472,11 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   callback, callback wired when present) and the DOM-stub harness on both
   entries. 467 tests: 466 passed; the reranker latency check is
   load-sensitive. `mypy` clean, `ael` 0 findings.
+- **L54** T14 (next increment, 212 lines - the biggest): `modules/goal-stream.js`
+  owns `streamGoalTurn` behind `createGoalStream({composer, marked,
+  saveThreads, state, streamView})`; app.js instantiates it and forwards the
+  goal command. The gateway asset test covers it. Verified with `node --check`,
+  an inline Node assertion on the usage path (message rendered and persisted,
+  no streaming touched) and the DOM-stub harness on both entries. 467 tests:
+  466 passed; the reranker latency check is load-sensitive. `mypy` clean,
+  `ael` 0 findings.
