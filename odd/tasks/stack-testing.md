@@ -279,3 +279,11 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   autoGrow, plain text hides it) and the DOM-stub harness on both entries.
   467 tests: 466 passed (the reranker latency check is load-sensitive).
   `mypy` clean, `ael` 0 findings.
+- **L33** T14 (next increment): `modules/status.js` owns the gateway status
+  pills (`refreshHealth`, `refreshUniverses`, `refreshStats`) behind
+  `createStatusRefresher({el, renderUniverses})`; app.js only instantiates it
+  and forwards the boot and interval calls. The gateway asset test covers it.
+  Verified with `node --check`, inline Node assertions under a fetch stub
+  (online/offline pill, model name, universe list, stat counters) and the
+  DOM-stub harness on both entries. 467 tests: 466 passed; the live gateway
+  health latency check is load-sensitive. `mypy` clean, `ael` 0 findings.

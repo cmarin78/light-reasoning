@@ -5,6 +5,7 @@ import { detectLoop } from "./modules/streaming.js";
 import { createAttachmentController } from "./modules/attachments.js";
 import { copyToClipboard } from "./modules/clipboard.js";
 import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
+import { createStatusRefresher } from "./modules/status.js";
 import { renderDeadEnds, renderTelemetry } from "./modules/message-meta.js";
 import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads, normalizeMessage, saveStoredThreads, syncThreadToServer, threadTitle } from "./modules/threads.js";
 
@@ -900,7 +901,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       setUniverse(universe);
     } catch (error) {
       setUniverse(universe);
-      refreshUniverses();
+      statusRefresher.refreshUniverses();
     }
   });
 
@@ -966,44 +967,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   });
 
   /* ---------------------------------------------------------------- health */
-  async function refreshHealth() {
-    try {
-      const response = await fetch("/health", { headers: { Accept: "application/json" } });
-      if (!response.ok) throw new Error("health check failed");
-      const payload = await response.json();
-      el.gwStatus.className = "pill online";
-      el.gwStatus.innerHTML = '<i class="dot"></i>ONLINE';
-      if (payload.model) el.gwModel.textContent = payload.model;
-    } catch (error) {
-      el.gwStatus.className = "pill offline";
-      el.gwStatus.innerHTML = '<i class="dot"></i>OFFLINE';
-    }
-  }
-
-  async function refreshUniverses() {
-    try {
-      const response = await fetch("/api/universes", { headers: { Accept: "application/json" } });
-      if (!response.ok) return;
-      const payload = await response.json();
-      renderUniverses(payload.universes || []);
-    } catch (error) {
-      /* the sidebar keeps the last known list */
-    }
-  }
-
-  async function refreshStats() {
-    try {
-      const response = await fetch("/api/graph/stats", { headers: { Accept: "application/json" } });
-      if (!response.ok) return;
-      const payload = await response.json();
-      el.statConcepts.textContent = payload.concepts ?? "—";
-      el.statEdges.textContent = payload.correlation_edges ?? "—";
-      el.statEvents.textContent = payload.episodic_events ?? "—";
-      el.statDecisions.textContent = payload.decisions ?? "—";
-    } catch (error) {
-      /* stats are advisory */
-    }
-  }
+  const statusRefresher = createStatusRefresher({ el, renderUniverses });
 
   /* ---------------------------------------------------------------- chat */
   function scheduleRender(content) {
@@ -1148,8 +1112,8 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       renderMath(content);
       enhanceCodeBlocks(content);
       scrollToBottom(false);
-      refreshStats();
-      refreshUniverses();
+      statusRefresher.refreshStats();
+      statusRefresher.refreshUniverses();
     }
   }
 
@@ -1897,12 +1861,12 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   renderThreads();
   renderConversation();
   syncThreadsFromServer();
-  refreshHealth();
-  refreshUniverses();
-  refreshStats();
+  statusRefresher.refreshHealth();
+  statusRefresher.refreshUniverses();
+  statusRefresher.refreshStats();
   refreshClusterStatus();
-  setInterval(refreshHealth, 15000);
-  setInterval(refreshStats, 10000);
+  setInterval(statusRefresher.refreshHealth, 15000);
+  setInterval(statusRefresher.refreshStats, 10000);
   setInterval(refreshClusterStatus, 8000);
   el.prompt.focus();
 })();
