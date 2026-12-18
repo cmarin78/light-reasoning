@@ -430,6 +430,7 @@ def test_static_assets_are_served() -> None:
         "modules/attachments.js",
         "modules/clipboard.js",
         "modules/command-cards.js",
+        "modules/composer.js",
         "modules/emerging.js",
         "modules/markdown.js",
         "modules/message-meta.js",

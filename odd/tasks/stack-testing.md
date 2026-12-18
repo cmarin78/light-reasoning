@@ -348,3 +348,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   `node --check`, an inline Node assertion under a fetch stub (offline GPU dot,
   busy and idle CPU dots) and the DOM-stub harness on both entries. 467 passed,
   `mypy` clean, `ael` 0 findings.
+- **L41** T14 (next increment): `modules/composer.js` owns the composer state
+  (`createComposer({state, el})` returning `autoGrow` and `setStreaming`, with
+  the send/stop icons); app.js passes it to the slash menu and the attachment
+  controller too. The gateway asset test covers it. Verified with
+  `node --check`, inline Node assertions (input height capped at 210px,
+  streaming pill and stop icon, original icon restored) and the DOM-stub
+  harness - which caught a bare `autoGrow` reference that `node --check` cannot
+  see; it was fixed before committing. 467 passed, `mypy` clean, `ael` 0
+  findings.

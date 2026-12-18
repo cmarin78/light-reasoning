@@ -5,6 +5,7 @@ import { detectLoop } from "./modules/streaming.js";
 import { createAttachmentController } from "./modules/attachments.js";
 import { copyToClipboard } from "./modules/clipboard.js";
 import { createCommandCards } from "./modules/command-cards.js";
+import { createComposer } from "./modules/composer.js";
 import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
 import { createStatusRefresher } from "./modules/status.js";
 import { createStreamView } from "./modules/stream-view.js";
@@ -68,10 +69,6 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     pillGpu: document.getElementById("pill-gpu"),
     pillCpu: document.getElementById("pill-cpu"),
   };
-
-  const STOP_ICON =
-    '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
-  const SEND_ICON = el.sendBtn.innerHTML;
 
   const USER_AVATAR =
     '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
@@ -202,7 +199,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     threadList.renderThreads();
     renderConversation();
     el.prompt.value = "";
-    autoGrow();
+    composer.autoGrow();
     el.prompt.focus();
     return thread;
   }
@@ -529,20 +526,8 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     streamView.scrollToBottom(true);
   }
 
-  function setStreaming(streaming) {
-    state.streaming = streaming;
-    el.sendBtn.disabled = false;
-    el.sendBtn.classList.toggle("stop", streaming);
-    el.sendBtn.innerHTML = streaming ? STOP_ICON : SEND_ICON;
-    el.connStatus.innerHTML = streaming
-      ? '<i class="dot"></i>STREAMING'
-      : '<i class="dot"></i>READY';
-    el.connStatus.className = streaming ? "pill" : "pill online";
-  }
+  const composer = createComposer({ state, el });
 
-  /* ---------------------------------------------------------------- loop guard */
-  // Precise consecutive repetition detector: flags true autoregressive loops
-  // without tripping on structured tables or JSON arrays with repetitive schema keys.
   function renderToolCall(container, payload) {
     const tool = String(payload.tool || "tool");
     const block = document.createElement("div");
@@ -757,7 +742,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     el,
     escapeHtml,
     formatBytes,
-    autoGrow,
+    autoGrow: composer.autoGrow,
   });
 
   el.attachBtn.addEventListener("click", function () {
@@ -820,7 +805,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     }
 
     node.classList.add("streaming");
-    setStreaming(true);
+    composer.setStreaming(true);
     streamView.scrollToBottom(true);
 
     const controller = new AbortController();
@@ -907,7 +892,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     } finally {
       node.classList.remove("streaming");
       state.controller = null;
-      setStreaming(false);
+      composer.setStreaming(false);
       assistant.content = content.dataset.raw || "";
       thread.updated_at = Date.now();
       saveThreads();
@@ -1054,7 +1039,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     prompt: el.prompt,
     commands: SLASH_COMMANDS,
     escapeHtml,
-    autoGrow,
+    autoGrow: composer.autoGrow,
   });
 
   const commandCards = createCommandCards({
@@ -1075,7 +1060,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     }
 
     node.classList.add("streaming");
-    setStreaming(true);
+    composer.setStreaming(true);
     streamView.scrollToBottom(true);
 
     const controller = new AbortController();
@@ -1269,7 +1254,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       }
     } finally {
       node.classList.remove("streaming");
-      setStreaming(false);
+      composer.setStreaming(false);
       assistant.content = "🎯 **Objetivo ejecutado:** `" + objective + "` (Ver tarjeta de telemetría arriba)";
       saveThreads();
     }
@@ -1342,7 +1327,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     el.threadView.appendChild(node);
 
     el.prompt.value = "";
-    autoGrow();
+    composer.autoGrow();
     slashMenu.hide();
 
     const trimmedCmd = text.trim();
@@ -1432,13 +1417,8 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   }
 
   /* ---------------------------------------------------------------- input */
-  function autoGrow() {
-    el.prompt.style.height = "auto";
-    el.prompt.style.height = Math.min(el.prompt.scrollHeight, 210) + "px";
-  }
-
   el.prompt.addEventListener("input", function () {
-    autoGrow();
+    composer.autoGrow();
     slashMenu.update();
   });
   el.prompt.addEventListener("keydown", function (event) {
@@ -1488,7 +1468,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   Array.prototype.forEach.call(el.chips.children, function (chip) {
     chip.addEventListener("click", function () {
       el.prompt.value = chip.textContent;
-      autoGrow();
+      composer.autoGrow();
       send(chip.textContent);
     });
   });
@@ -1566,13 +1546,13 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
           const data = await resp.json();
           if (data && data.text) {
             el.prompt.value = (el.prompt.value ? el.prompt.value + " " : "") + data.text;
-            autoGrow();
+            composer.autoGrow();
             el.prompt.focus();
           }
         } catch (err) {
           console.error("Transcription error:", err);
         } finally {
-          setStreaming(false);
+          composer.setStreaming(false);
         }
       };
 
