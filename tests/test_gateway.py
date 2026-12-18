@@ -428,6 +428,7 @@ def test_static_assets_are_served() -> None:
         "voice.js",
         "modules/display.js",
         "modules/attachments.js",
+        "modules/clipboard.js",
         "modules/emerging.js",
         "modules/markdown.js",
         "modules/rendering.js",

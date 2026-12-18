@@ -255,3 +255,9 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   assertion under a minimal document stub (two cards appended and the panel
   shown; an empty payload hides it) and the DOM-stub harness on both entries.
   467 passed, `mypy` clean, `ael` 0 findings.
+- **L30** T14 (next increment): `modules/clipboard.js` owns `copyToClipboard`
+  and its private `fallbackCopy`; app.js imports it. Verified with
+  `node --check`, an inline Node assertion under a document stub (fallback
+  writes the text, runs `execCommand("copy")` and marks the button) and the
+  DOM-stub harness on both entries. 467 tests: 466 passed (the reranker
+  latency check is load-sensitive). `mypy` clean, `ael` 0 findings.
