@@ -46,6 +46,7 @@ from retrieval.stack import CROSS_ENCODER_MIN_LOGIT, RetrievalStack
 from retrieval.text import STOPWORDS as _STOPWORDS
 from retrieval.text import TOKEN_PATTERN as _TOKEN_PATTERN
 from storage.episodic_log import EpisodicWAL
+from storage.graph.constants import TERMINAL_CONCEPT_STATES
 from storage.kuzu_graph import KuzuGraphEngine
 from storage.ports import GraphStore
 from storage.procedural_memory import ProceduralMemoryEngine
@@ -538,7 +539,7 @@ class ChatSession:
         # assistant turns never consume an ordinal.
         self._question_counts: dict[str, int] = {}
         self.multiverse.start_session(universe_id, f"Session {universe_id}")
-        self.retrieval.sync_index()
+        self.sync_vector_index()
 
         self.client = self._build_client()
         self.turn_count = 0
@@ -675,6 +676,65 @@ class ChatSession:
     # ------------------------------------------------------------------
     # Vector index maintenance
     # ------------------------------------------------------------------
+    def prune_vector_index(self) -> int:
+        """Drop dead concepts from the HNSW index and persist the result.
+
+        The index only grows through ``reindex_concepts``: a concept that is
+        invalidated, superseded or deleted from the graph would keep
+        occupying the top-k of every search and could still seed activation.
+        A concept stays indexed only while it exists in the graph, is not in a
+        terminal state and its bi-temporal window is still open. Keys that are
+        already absent from the index are skipped safely.
+
+        Returns the number of vectors removed.
+        """
+        index = self.retrieval.vector_index
+        now = int(time.time() * 1000)
+        try:
+            rows = self.graph.fetch_query(
+                "MATCH (c:Concept) "
+                "RETURN c.id, c.state, coalesce(c.valid_until, 0)"
+            )
+        except Exception:  # noqa: BLE001 - a closed graph must not break the turn
+            return 0
+
+        live: set[str] = set()
+        for row in rows:
+            concept_id = str(row[0])
+            state = str(row[1]) if row[1] is not None else ""
+            valid_until = int(row[2]) if row[2] is not None else 0
+            if state in TERMINAL_CONCEPT_STATES:
+                continue
+            if valid_until and valid_until <= now:
+                continue
+            live.add(concept_id)
+
+        # VectorIndex exposes no key iterator; the string-key mapping is the
+        # only way to find keys that are no longer backed by a live concept.
+        with index._lock:  # noqa: SLF001 - read under the index's own lock
+            indexed = list(index._key_to_id)
+        removed = 0
+        for key in indexed:
+            if key not in live and index.remove(key):
+                removed += 1
+        if removed:
+            # The stack tracks how many concepts it believes are indexed;
+            # after pruning it must match the graph total or ``sync_index``
+            # would re-add every dead concept on the next turn.
+            self.retrieval._indexed_concepts = len(rows)  # noqa: SLF001
+            if len(index):
+                self.retrieval.save()
+            else:
+                # ``RetrievalStack.save`` skips an empty index, which would
+                # leave the stale key mapping on disk.
+                index.save(self.retrieval.index_path)
+        return removed
+
+    def sync_vector_index(self) -> None:
+        """Index new concepts, then prune the dead vectors they leave behind."""
+        self.retrieval.sync_index()
+        self.prune_vector_index()
+
     def audit_invariants(self, universe_id: str | None = None) -> list[dict[str, Any]]:
         """Run deterministic symbolic forward-chaining rules over the graph."""
         results = self.multiverse.audit_invariants(universe_id=universe_id)
@@ -1034,7 +1094,7 @@ class ChatSession:
         target = prepared.universe_id or self.universe_id
         self._record_turn("USER", prepared.user_text, target)
         self._record_turn("ASSISTANT", reply, target)
-        self.retrieval.sync_index()
+        self.sync_vector_index()
 
     async def stream_raw(
         self,

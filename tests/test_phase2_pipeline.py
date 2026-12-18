@@ -861,3 +861,39 @@ def test_prepare_turn_records_a_stage_over_its_limit(
 
     assert "activation" in prepared.degraded_stages
     assert prepared.prompt
+
+
+# ----------------------------------------------------------------------
+# Vector index pruning (P3.4)
+# ----------------------------------------------------------------------
+def test_vector_index_prunes_dead_concepts(tmp_path: Path) -> None:
+    """Invalidated, superseded and orphaned concepts must leave the HNSW index."""
+    with _budget_session(tmp_path, "vector-prune") as session:
+        graph = session.graph
+        graph.upsert_concepts_bulk(
+            [
+                {"id": "c_live", "name": "alpha", "domain": "t", "state": "HYPOTHESIS"},
+                {"id": "c_superseded", "name": "alpha", "domain": "t", "state": "HYPOTHESIS"},
+                {"id": "c_invalidated", "name": "alpha", "domain": "t", "state": "HYPOTHESIS"},
+            ]
+        )
+        embed = session.retrieval.embedder.embed
+        index = session.retrieval.vector_index
+        for concept_id in ("c_live", "c_superseded", "c_invalidated", "c_orphan"):
+            index.add(concept_id, embed("alpha"))
+        graph.set_concept_state("c_superseded", "SUPERSEDED")
+        cast(KuzuGraphEngine, graph).invalidate_concept("c_invalidated")
+
+        session.sync_vector_index()
+
+        assert {key for key, _ in index.search(embed("alpha"), top_k=10)} == {"c_live"}
+        # A key that is already absent (or was never indexed) is harmless.
+        assert index.remove("c_invalidated") is False
+
+        # The persisted index and its key mapping stay consistent.
+        reloaded = VectorIndex(dimensions=index.dimensions, capacity=100)
+        reloaded.load(session.retrieval.index_path)
+        assert "c_live" in reloaded
+        assert "c_superseded" not in reloaded
+        assert "c_invalidated" not in reloaded
+        assert "c_orphan" not in reloaded

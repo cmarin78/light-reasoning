@@ -269,6 +269,13 @@ class InnerDialogueEngine:
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 
+        # 6. Consolidation cleanup: the fork was a scratchpad, so it is pruned
+        #    once the debate is distilled. Only the ephemeral universe this
+        #    engine created is ever deleted; the canonical parent and any
+        #    universe still referenced by persisted decisions survive.
+        if ephemeral_id != parent:
+            self._prune_ephemeral_universe(ephemeral_id)
+
         return DialecticReport(
             problem=problem,
             parent_universe_id=parent,
@@ -283,6 +290,41 @@ class InnerDialogueEngine:
 
     # Backward-compatible alias
     conduct_debate = conduct_dialogue
+
+    def _prune_ephemeral_universe(self, ephemeral_id: str) -> bool:
+        """Delete the dialectic scratchpad universe after consolidation.
+
+        Follows the MCTS branch-pruning pattern (``delete_universe``) but is
+        stricter about ownership: only the ``univ-dialectic-`` fork created by
+        this engine is a candidate, the canonical/winner universe is never
+        touched, and a universe that still holds a decision not produced by
+        the fork snapshot is kept. Returns whether the universe was deleted.
+        """
+        if not ephemeral_id.startswith("univ-dialectic-"):
+            return False
+        graph = getattr(self.session, "graph", None)
+        if graph is None:
+            return False
+        delete_universe = getattr(graph, "delete_universe", None)
+        if delete_universe is None:
+            return False
+        try:
+            decisions = graph.fetch_decisions(ephemeral_id)
+        except Exception:  # noqa: BLE001 - unreadable decisions mean "keep"
+            return False
+        # ``UniverseBranch.fork`` copies the parent decisions under
+        # ``{child}~{origin}`` ids. Those copies die with the fork; anything
+        # else is a persisted decision that references the universe.
+        snapshot_prefix = f"{ephemeral_id}~"
+        if any(
+            not str(decision.get("id", "")).startswith(snapshot_prefix)
+            for decision in decisions
+        ):
+            return False
+        try:
+            return bool(delete_universe(ephemeral_id))
+        except Exception:  # noqa: BLE001 - a fork that resists pruning is not fatal
+            return False
 
     def _record(self, turn: InnerTurn, universe_id: str) -> None:
         """Record turn into the ephemeral scratchpad universe."""
