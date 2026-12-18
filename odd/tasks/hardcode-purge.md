@@ -48,15 +48,15 @@ so it works the same wherever it is installed and whoever uses it. Branch
 
 ### P2 - prompt architecture
 
-- [ ] **T12** Prompt fragments module; one copy of the anti-deflection/anti-stall guidance.
-- [ ] **T13** Manifest composed from fragments; no extraction contract in Zone 1.
-- [ ] **T14** Generic goal fallback directive instead of the math-book template.
+- [x] **T12** Prompt fragments module; one copy of the anti-deflection/anti-stall guidance.
+- [x] **T13** Manifest composed from fragments; no extraction contract in Zone 1.
+- [x] **T14** Generic goal fallback directive instead of the math-book template.
 
 ### P3 - grounding
 
 - [x] **T16** No asyncio special case in the stdlib grounder.
-- [ ] **T17** Generic year stripping in the search query.
-- [ ] **T18** Audit success-reporting fallbacks without evidence.
+- [x] **T17** Generic year stripping in the search query.
+- [~] **T18** Audit success-reporting fallbacks without evidence (audit done; 4 findings reported, pending fix).
 - [x] **T19** No silent bare excepts (`reasoning/engine.py`, `routes/chat.py`,
       `cli/prompt.py`).
 
@@ -64,7 +64,7 @@ so it works the same wherever it is installed and whoever uses it. Branch
 
 - [x] **T20** `context_assembler.py`: remove the unused constant and dead
       helper, correct the 60k/52k docstrings to 32k.
-- [ ] **T21** Named thresholds in `guards.py`.
+- [x] **T21** Named thresholds in `guards.py`.
 - [x] **T22** Permanent invariant tests (no person/hardware/year in prompts,
       no absolute paths, fragments, `SYNAP_TZ`).
 
@@ -157,3 +157,22 @@ so it works the same wherever it is installed and whoever uses it. Branch
     `workspace/indexing/ingestion.py`, `gateway/routes/workspace.py`,
     `reasoning/goal_orchestrator.py:889` (`success=verification.passed`),
     `gateway/routes/chat.py:189` (propagates `res.success`).
+- **L9** P2 evidence: `inference/prompt_fragments.py` holds the single definitions of the
+  shared guidance, imported by `core/session.py`, `gateway/react.py`,
+  `gateway/guards.py`, `inference/client.py` and `reasoning/mcts_planner.py`;
+  `SYSTEM_MANIFEST` is the concatenation of named fragments and the extraction
+  contract left Zone 1; goal refinement directives follow the plan profile;
+  the search year filter is a calendar-year regex; guard thresholds are named.
+  `storage/procedural_memory.py` keeps its wording because AEL
+  `layered_architecture` forbids storage -> inference. 7 fragment tests.
+- **L10** P3/P4 evidence: the stdlib grounder uses a `MODULE_ALTERNATIVES`
+  registry; silent bare excepts now catch specific errors and log;
+  `context_assembler.py` dropped `TOTAL_CONTEXT_TOKENS` and `_fit_rows` and its
+  60k/52k docstrings now say 32k; `tests/test_prompt_invariants.py` pins the
+  prompt, path and timezone invariants.
+- **L11** T18 audit: four success reports without evidence remain,
+  `mcp/tools/record_dead_end.py:194`, `reasoning/curiosity_engine.py:352`,
+  `mcp/tools/spawn_subagent.py:226` and `mcp/tools/deep_reasoning.py:102`;
+  and `reasoning/goal/planning.py` still hardcodes one model name. Follow-ups.
+- **L12** Final verification: `mypy` clean on 201 files, `ael check --strict`
+  0 findings, full suite 582 passed, 6 deselected.
