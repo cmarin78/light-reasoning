@@ -97,3 +97,17 @@ def test_ungrounded_url_claims_need_a_grounding_tool() -> None:
     assert not _has_ungrounded_url_claims(answer, {"web_search"})
     assert not _has_ungrounded_url_claims(answer, {"verify_source"})
     assert not _has_ungrounded_url_claims("sin enlaces", set())
+
+
+def test_system_prompt_echo_is_detected() -> None:
+    """The protocol is recognised by its markers and by verbatim shingles."""
+    from core.session import SYSTEM_MANIFEST
+    from gateway.guards import _leaks_system_prompt
+
+    assert _leaks_system_prompt(SYSTEM_MANIFEST[:600], SYSTEM_MANIFEST)
+    words = SYSTEM_MANIFEST.split()
+    echoed = "Claro, te explico. " + " ".join(words[20:40])
+    assert _leaks_system_prompt(echoed, SYSTEM_MANIFEST)
+    assert not _leaks_system_prompt(
+        "Una explicación normal sobre grafos y vectores.", SYSTEM_MANIFEST
+    )

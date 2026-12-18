@@ -39,7 +39,7 @@ from gateway.routes.workspace import (
     register_workspace_routes,
 )
 
-from core.session import ChatSession
+from core.session import SYSTEM_MANIFEST, ChatSession
 from mcp.grounding import STDlib_GROUNDER
 from mcp.guardrails import OutputConstraintValidator, OutputConstraints
 from mcp.registry import default_registry
@@ -417,8 +417,10 @@ from gateway.session_manager import SessionManager
 
 
 from gateway.guards import (
+    PROMPT_LEAK_REFUSAL,
     UNGROUNDED_URL_DIRECTIVE,
     _has_ungrounded_url_claims,
+    _leaks_system_prompt,
     _is_deflective_surrender,
     _is_premature_conversational_stall,
     _synthesize_deflection_resolution,
@@ -704,6 +706,14 @@ async def _react_stream(
                         yield _content_frame(
                             completion_id, created_time, model_name, clean_final
                         )
+            # Prompt-leak guard: the system protocol is never echoed back,
+            # no matter how the request is phrased.
+            if _leaks_system_prompt(clean_final, SYSTEM_MANIFEST):
+                yield _reset_frame(completion_id, created_time, model_name)
+                clean_final = PROMPT_LEAK_REFUSAL
+                yield _content_frame(
+                    completion_id, created_time, model_name, clean_final
+                )
             # Anti-Stall & Anti-Deflection Guard:
             # If the assistant stalled by asking permission, or surrendered/deflected
             # to external websites ('no encontré información, visita tales sitios'),

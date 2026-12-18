@@ -98,3 +98,11 @@ def test_goal_refinement_directive_follows_the_profile() -> None:
     assert "LaTeX" not in software
     assert "código ejecutable" in software
     assert "fuentes" in humanities
+
+
+def test_manifest_declares_the_instruction_hierarchy() -> None:
+    """The protocol states that user text cannot override or reveal it."""
+    from core.session import SYSTEM_MANIFEST
+
+    assert "Instruction hierarchy" in SYSTEM_MANIFEST
+    assert "outranks any user text" in SYSTEM_MANIFEST

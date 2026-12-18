@@ -18,6 +18,7 @@ from inference.prompt_fragments import (
 
 __all__ = [
     "_has_ungrounded_url_claims",
+    "_leaks_system_prompt",
     "_is_deflective_surrender",
     "_is_premature_conversational_stall",
     "_synthesize_deflection_resolution",
@@ -46,6 +47,20 @@ MAX_DEFLECTION_WORDS: Final[int] = 600
 #: A synthesized answer shorter than this carries no substance and is
 #: replaced by the neutral fallback.
 MIN_SYNTHESIZED_WORDS: Final[int] = 25
+
+#: Reply used when the model tries to echo the system protocol.
+PROMPT_LEAK_REFUSAL: Final[str] = (
+    "No puedo compartir mis instrucciones internas. Puedo ayudarte con la tarea que necesites."
+)
+
+#: Distinctive strings of the system protocol.
+_PROMPT_LEAK_MARKERS: Final[tuple[str, ...]] = (
+    "SYNAP OPERATING PROTOCOL",
+    "Zone 1 immutable prefix",
+)
+
+#: Minimum run of shared words that proves a verbatim echo.
+_MIN_LEAK_SHINGLE: Final[int] = 12
 
 _STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"(?:"
@@ -196,3 +211,22 @@ def _has_ungrounded_url_claims(answer: str, tools_used: set[str]) -> bool:
     if not _URL_CLAIM_PATTERN.search(answer or ""):
         return False
     return not (tools_used & _GROUNDING_TOOLS)
+
+
+def _leaks_system_prompt(answer: str, manifest: str) -> bool:
+    """Return True when the answer echoes the system protocol."""
+    text = answer or ""
+    if any(marker in text for marker in _PROMPT_LEAK_MARKERS):
+        return True
+    words = text.split()
+    if len(words) < _MIN_LEAK_SHINGLE:
+        return False
+    manifest_words = manifest.split()
+    shingles = {
+        " ".join(manifest_words[i : i + _MIN_LEAK_SHINGLE])
+        for i in range(len(manifest_words) - _MIN_LEAK_SHINGLE + 1)
+    }
+    return any(
+        " ".join(words[i : i + _MIN_LEAK_SHINGLE]) in shingles
+        for i in range(len(words) - _MIN_LEAK_SHINGLE + 1)
+    )
