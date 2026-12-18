@@ -41,8 +41,9 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
 - [x] **T3 Quality evaluations**
   - [x] T3.1 Both `tests/quality/` scripts are live-model evaluations
     (hallucination rate, retrieval precision) driven by the same gateway.
-  - [x] T3.2 Blocked with the same evidence: no model endpoint is listening;
-    they were not run rather than run against nothing.
+  - [x] T3.2 Re-run with the live stack (`synap start all`): hallucination
+    eval PASS (2 cases, 0 violations, rate 0.0 vs max 0.02); retrieval
+    precision PASS (precision 0.67, recall 1.0, 0 dead-end leaks).
 - [x] **T4 Delivery**
   - [x] T4.1 Final gate: 393 passed, 17 skipped, 76.62% coverage; `mypy`
     clean on 179 files; `ael check --strict` 0 findings.
@@ -54,3 +55,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
 
 - **L1** User request, verbatim: "prepara una serie de tareas y subtareas para
   los 4 puntos y ve ejecutandolas en orden"
+
+- **L2** The stack was started by the user (`synap start all`): gateway 8000,
+  GPU master 8081 and CPU worker 8082 answer `/health`.
+- **L3** Live 5-turn conversation stress: 32.93 tok/s, TTFT 5378 ms, prefix
+  cache hit 100%, 1277 concepts, 74 episodic events, needle recall 1/4.
+- **L4** 5-turn coherence stress: prefix-cache invariance, 32k budget,
+  needle recall 6/6, anti-hallucination trap and dead-end precision all PASS.
+- **L5** `test_live_repo_audit.py` launched against the live stack; its result
+  is reported when it finishes.
