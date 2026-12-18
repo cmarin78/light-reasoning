@@ -188,6 +188,83 @@ def test_web_search_filters_broken_sources_end_to_end() -> None:
             assert result["results"][0]["verified"] is True
 
 
+def test_authority_tier_classification() -> None:
+    """Official docs, forges, community and unknown hosts are told apart structurally."""
+    from mcp.tools.web_search import _authority_tier
+
+    assert _authority_tier("https://docs.python.org/3/library/asyncio.html") == "official"
+    assert _authority_tier("https://www.python.org/doc/") == "official"
+    assert _authority_tier("https://developer.mozilla.org/en-US/docs/Web") == "official"
+    assert _authority_tier("https://www.python.org/downloads/latest/") == "official"
+    assert _authority_tier("https://github.com/python/cpython") == "primary"
+    assert _authority_tier("https://pypi.org/project/foo/") == "primary"
+    assert _authority_tier("https://www.reddit.com/r/python/comments/x") == "community"
+    assert _authority_tier("https://example.com/blog/post") == "unknown"
+    assert _authority_tier("") == "unknown"
+
+
+def test_freshness_label_never_invents_recency() -> None:
+    """A missing, unparsable or future date is unknown; real dates are aged."""
+    from datetime import date
+
+    from mcp.tools.web_search import _freshness_label, _parse_publication_date
+
+    now = date(2026, 12, 18)
+    assert _freshness_label("", now) == "unknown"
+    assert _freshness_label("not-a-date", now) == "unknown"
+    assert _freshness_label("2027-01-01", now) == "unknown"
+    assert _freshness_label("2026-01-01", now) == "fresh"
+    assert _freshness_label("2022-01-01", now) == "aging"
+    assert _freshness_label("2001-01-01", now) == "stale"
+    assert _parse_publication_date("2024-05-06T10:00:00Z") == date(2024, 5, 6)
+    assert _parse_publication_date("Wed, 02 Oct 2024 13:00:00 GMT") == date(2024, 10, 2)
+
+
+def test_web_search_ranks_official_first_and_annotates_sources() -> None:
+    """Official documentation outranks a community post and every field is surfaced."""
+    searxng_payload = {
+        "results": [
+            {
+                "title": "Python version",
+                "url": "https://www.reddit.com/r/python/comments/abc/version",
+                "content": "Python version discussion",
+                "engine": "google",
+                "publishedDate": "2001-01-01T00:00:00",
+            },
+            {
+                "title": "Python version",
+                "url": "https://docs.python.org/3/",
+                "content": "Python version discussion",
+                "engine": "google",
+            },
+        ]
+    }
+
+    mock_searxng_resp = MagicMock()
+    mock_searxng_resp.read.return_value = json.dumps(searxng_payload).encode("utf-8")
+    mock_searxng_resp.__enter__.return_value = mock_searxng_resp
+
+    def mock_verify_url(url: str, timeout: float = 2.5) -> dict[str, Any]:
+        return {"url": url, "alive": True, "status_code": 200, "reason": "ok"}
+
+    with patch("urllib.request.urlopen", return_value=mock_searxng_resp):
+        with patch("mcp.tools.web_search.verify_source_url", side_effect=mock_verify_url):
+            result = web_search("python version", max_results=5, verify_sources=True)
+
+    assert result["status"] == "success"
+    assert result["results"][0]["url"] == "https://docs.python.org/3/"
+    official = result["results"][0]
+    assert official["domain"] == "docs.python.org"
+    assert official["source_authority"] == "official"
+    assert official["published_date"] == "unknown"
+    assert official["freshness"] == "unknown"
+
+    community = next(r for r in result["results"] if "reddit" in r["url"])
+    assert community["source_authority"] == "community"
+    assert community["published_date"].startswith("2001-01-01")
+    assert community["freshness"] == "stale"
+
+
 def test_verify_source_mcp_tool_execution() -> None:
     """verify_source tool is registered in MCPRegistry and returns status."""
     res_valid = default_registry.execute(

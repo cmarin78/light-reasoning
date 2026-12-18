@@ -100,6 +100,14 @@ def test_goal_refinement_directive_follows_the_profile() -> None:
     assert "fuentes" in humanities
 
 
+def test_web_search_guidance_prefers_authoritative_recent_sources() -> None:
+    """The evidence guidance demands authority, date checking and staleness disclosure."""
+    guidance = fragments.WEB_SEARCH_EVIDENCE_GUIDANCE
+    assert fragments.SOURCE_AUTHORITY_GUIDANCE in guidance
+    for term in ("fuentes oficiales", "fecha", "desactualizada"):
+        assert term in guidance, term
+
+
 def test_manifest_declares_the_instruction_hierarchy() -> None:
     """The protocol states that user text cannot override or reveal it."""
     from core.session import SYSTEM_MANIFEST

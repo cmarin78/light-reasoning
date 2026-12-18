@@ -13,6 +13,8 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date as _date
+from email.utils import parsedate_to_datetime
 from typing import Any, Final
 
 from retrieval.reranker import CognitiveReranker
@@ -58,6 +60,196 @@ _GENERIC_URL_TOKENS: Final[frozenset[str]] = frozenset({
     "aqui", "here", "sitio", "web", "page", "pagina", "repo", "repository",
     "repositorio", "que", "como", "para", "con", "por", "una", "del", "los", "las",
 })
+
+
+#: SearXNG result fields that may carry a publication date, in priority order.
+#: A payload without any of them has an unknown date: it is never invented.
+_PUBLICATION_DATE_KEYS: Final[tuple[str, ...]] = (
+    "publishedDate",
+    "published_date",
+    "pubdate",
+    "date",
+)
+
+#: Forges, package registries and hosted docs: the upstream/primary source.
+_PRIMARY_SOURCE_HOSTS: Final[frozenset[str]] = frozenset({
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "codeberg.org",
+    "pypi.org",
+    "npmjs.com",
+    "crates.io",
+    "hub.docker.com",
+    "ghcr.io",
+    "readthedocs.io",
+})
+
+#: Aggregators and social platforms: useful context, weak for version facts.
+_COMMUNITY_HOSTS: Final[frozenset[str]] = frozenset({
+    "reddit.com",
+    "medium.com",
+    "quora.com",
+    "stackoverflow.com",
+    "stackexchange.com",
+    "dev.to",
+    "youtube.com",
+    "youtu.be",
+    "blogspot.com",
+    "linkedin.com",
+    "facebook.com",
+    "x.com",
+    "twitter.com",
+})
+
+#: Ranking bonus per authority tier, applied on top of the rerank score.
+AUTHORITY_RANK_BONUS: Final[dict[str, float]] = {
+    "official": 0.30,
+    "primary": 0.20,
+    "community": -0.10,
+    "unknown": 0.0,
+}
+
+#: Ranking bonus per freshness label. Unknown is neutral: never guessed.
+FRESHNESS_RANK_BONUS: Final[dict[str, float]] = {
+    "fresh": 0.15,
+    "aging": 0.0,
+    "unknown": 0.0,
+    "stale": -0.20,
+}
+
+#: Age thresholds (in days) that separate fresh, aging and stale evidence.
+_FRESH_MAX_DAYS: Final[int] = 730
+_AGING_MAX_DAYS: Final[int] = 1825
+
+
+def _host_matches(host: str, domains: frozenset[str]) -> bool:
+    """Return True when ``host`` is one of ``domains`` or a subdomain of one."""
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def _authority_tier(url: str) -> str:
+    """Classify a result URL as official, primary, community or unknown.
+
+    The classification is purely structural (host and path), so it stays
+    deterministic and needs no hardcoded per-project list that would go stale.
+    """
+    parsed = urllib.parse.urlparse(url.strip().lower())
+    host = parsed.netloc.split(":")[0]
+    path = parsed.path
+    if not host:
+        return "unknown"
+    if _host_matches(host, _COMMUNITY_HOSTS):
+        return "community"
+    if _host_matches(host, _PRIMARY_SOURCE_HOSTS):
+        return "primary"
+    if (
+        host.startswith(("docs.", "doc.", "developer."))
+        or host.endswith(".gov")
+        or ".gov." in host
+        or host.endswith(".edu")
+        or ".edu." in host
+        or host.endswith(".mil")
+        or path.startswith(
+            (
+                "/doc",
+                "/docs",
+                "/documentation",
+                "/reference",
+                "/api",
+                "/download",
+                "/release",
+                "/version",
+                "/whatsnew",
+            )
+        )
+        or "/docs/" in path
+        or "/documentation/" in path
+    ):
+        return "official"
+    return "unknown"
+
+
+def _first_publication_date(item: dict[str, Any]) -> str:
+    """Return the first publication date the payload provides, or ``""``."""
+    for key in _PUBLICATION_DATE_KEYS:
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _parse_publication_date(value: str) -> _date | None:
+    """Parse an ISO-8601 or RFC-2822 date token, returning ``None`` if unusable."""
+    token = value.strip()
+    if not token:
+        return None
+    iso = re.match(r"^(\d{4})-(\d{2})-(\d{2})", token)
+    if iso:
+        try:
+            return _date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+        except ValueError:
+            return None
+    try:
+        return parsedate_to_datetime(token).date()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _freshness_label(published: str, now: _date) -> str:
+    """Label a publication date as fresh, aging, stale or unknown.
+
+    A missing, unparsable or future date is ``unknown``: the payload is never
+    trusted to invent recency it does not prove.
+    """
+    parsed = _parse_publication_date(published)
+    if parsed is None:
+        return "unknown"
+    age_days = (now - parsed).days
+    if age_days < 0:
+        return "unknown"
+    if age_days <= _FRESH_MAX_DAYS:
+        return "fresh"
+    if age_days <= _AGING_MAX_DAYS:
+        return "aging"
+    return "stale"
+
+
+def _annotate_source(candidate: dict[str, Any], now: _date) -> None:
+    """Surface domain, authority, publication date and freshness on a result.
+
+    ``_published`` is the internal raw date carried from the payload; it is
+    replaced by the public ``published_date`` (``"unknown"`` when absent).
+    """
+    url = str(candidate.get("url", "")).strip()
+    published = str(candidate.pop("_published", "") or "").strip()
+    candidate["domain"] = urllib.parse.urlparse(url).netloc.lower()
+    candidate["source_authority"] = _authority_tier(url)
+    candidate["published_date"] = published or "unknown"
+    candidate["freshness"] = _freshness_label(published, now)
+
+
+def _source_priority_bonus(candidate: dict[str, Any]) -> float:
+    """Return the authority plus freshness ranking bonus of an annotated result."""
+    return AUTHORITY_RANK_BONUS.get(
+        str(candidate.get("source_authority", "unknown")), 0.0
+    ) + FRESHNESS_RANK_BONUS.get(str(candidate.get("freshness", "unknown")), 0.0)
+
+
+def _pool_item(item: dict[str, Any], rank: int) -> dict[str, Any]:
+    """Normalise one SearXNG result into a candidate pool item.
+
+    Title, URL, snippet, engine and the upstream rank are kept, and the
+    publication date is preserved verbatim when the payload provides one.
+    """
+    return {
+        "title": str(item.get("title", "")).strip(),
+        "url": str(item.get("url", "")).strip(),
+        "snippet": str(item.get("content", "")).strip(),
+        "engine": str(item.get("engine", "")).strip(),
+        "_published": _first_publication_date(item),
+        "_upstream_rank": rank,
+    }
 
 
 def _create_ipv4_connection(
@@ -352,15 +544,10 @@ def web_search(
             raw = response.read().decode("utf-8")
             data = json.loads(raw)
             raw_results = data.get("results", [])
-            pool: list[dict[str, Any]] = []
-            for rank_idx, item in enumerate(raw_results[:pool_size]):
-                pool.append({
-                    "title": str(item.get("title", "")).strip(),
-                    "url": str(item.get("url", "")).strip(),
-                    "snippet": str(item.get("content", "")).strip(),
-                    "engine": str(item.get("engine", "")).strip(),
-                    "_upstream_rank": rank_idx,
-                })
+            pool: list[dict[str, Any]] = [
+                _pool_item(item, rank_idx)
+                for rank_idx, item in enumerate(raw_results[:pool_size])
+            ]
             if not pool:
                 # 1. Distill noise words & years and retry SearXNG once
                 noise_words = {
@@ -385,14 +572,12 @@ def web_search(
                         with urllib.request.urlopen(dist_req, timeout=timeout) as dist_resp:
                             dist_raw = dist_resp.read().decode("utf-8")
                             dist_data = json.loads(dist_raw)
-                            for rank_idx, item in enumerate(dist_data.get("results", [])[:pool_size]):
-                                pool.append({
-                                    "title": str(item.get("title", "")).strip(),
-                                    "url": str(item.get("url", "")).strip(),
-                                    "snippet": str(item.get("content", "")).strip(),
-                                    "engine": str(item.get("engine", "")).strip(),
-                                    "_upstream_rank": rank_idx,
-                                })
+                            pool.extend(
+                                _pool_item(item, rank_idx)
+                                for rank_idx, item in enumerate(
+                                    dist_data.get("results", [])[:pool_size]
+                                )
+                            )
                     except Exception as dist_exc:
                         logger.debug("Distilled search retry failed: %s", dist_exc)
 
@@ -440,6 +625,7 @@ def web_search(
             )
             q_subject = _norm_subject_tokens(clean_query)
             wants_github = "github" in clean_query.lower()
+            today = _date.today()
             for candidate in scored_all:
                 r_score = float(candidate.get("rerank_score", 0.0))
                 u_rank = int(candidate.pop("_upstream_rank", 0))
@@ -447,7 +633,8 @@ def web_search(
                 parsed_c = urllib.parse.urlparse(str(candidate.get("url", "")).lower())
                 c_host = parsed_c.netloc
                 c_path = parsed_c.path.rstrip("/")
-                bonus = 0.0
+                _annotate_source(candidate, today)
+                bonus = _source_priority_bonus(candidate)
                 if q_subject:
                     if any(t in c_host for t in q_subject) and not wants_github:
                         bonus += 0.25

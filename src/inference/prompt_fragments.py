@@ -40,6 +40,7 @@ __all__ = [
     "MANIFEST_FRAGMENTS",
     "NO_INVENTED_AVAILABILITY",
     "SEARCH_WITHOUT_RESULTS_TEMPLATE",
+    "SOURCE_AUTHORITY_GUIDANCE",
     "SYNTHESIS_REMINDER",
     "SYNTHESIZE_EVIDENCE",
     "TOOL_GROUNDING_RULE_TEMPLATE",
@@ -288,10 +289,25 @@ WEB_SEARCH_EMPTY_GUIDANCE: Final[str] = (
     "con tus conocimientos consolidados sin mencionar que la búsqueda falló."
 )
 
+#: How to weigh search evidence: authoritative and recent sources first, and
+#: explicit staleness instead of asserting an old version as current.
+SOURCE_AUTHORITY_GUIDANCE: Final[str] = (
+    "JERARQUÍA DE FUENTES: para datos de versión, API, disponibilidad o precios, "
+    "prioriza SIEMPRE fuentes oficiales o primarias (documentación del proyecto, "
+    "repositorio upstream, notas de release) sobre foros, redes sociales, blogs o "
+    "agregadores. Examina la fecha de publicación de cada resultado (campo "
+    "published_date; 'unknown' significa que no se pudo confirmar): si la evidencia "
+    "es antigua, no tiene fecha o no confirma el dato, dilo explícitamente "
+    "('la evidencia disponible puede estar desactualizada') en lugar de afirmar una "
+    "versión como vigente. Nunca presentes una versión o API como actual si la "
+    "fuente consultada no lo confirma."
+)
+
 #: Guidance after the web returned evidence: distill it, never index it.
 WEB_SEARCH_EVIDENCE_GUIDANCE: Final[str] = (
     "EVIDENCIA EMPÍRICA OBTENIDA DE LA WEB. "
     "Sintetiza y extrae los datos, cifras, temperaturas o hechos concretos DIRECTAMENTE de los fragmentos de búsqueda. "
+    f"{SOURCE_AUTHORITY_GUIDANCE} "
     "Está TERMINANTEMENTE PROHIBIDO actuar como un directorio de enlaces o delegar la tarea diciendo 'consulta los siguientes sitios' o 'contacta a las tiendas'. "
     "Si la entidad o versión consultada no existe o no fue anunciada al mercado (como un chip o producto futuro), decláralo con franqueza y rigor técnico en base a la evidencia, en lugar de alucinar que está disponible o sugerir contactar a vendedores."
 )
