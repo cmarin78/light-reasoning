@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -201,6 +202,66 @@ def _make_heavy_turn(turn_idx: int) -> tuple[str, str]:
     return user_msg, asst_msg
 
 
+# ---------------------------------------------------------------------------
+# SLA gates and extraction density (pure: unit-tested without the live stack)
+# ---------------------------------------------------------------------------
+
+#: Hard promises the stack makes about itself at any scale.
+FAST_PATH_P95_SLA_MS = 50.0
+GENERATION_TOKENS_PER_SEC_SLA = 20.0
+WARM_TTFT_SLA_MS = 800.0
+
+#: ``(gate, metric key, limit, comparison)`` in report order. Every comparison
+#: is inclusive: a value exactly on the limit still honours the promise.
+SLA_GATES: tuple[tuple[str, str, float, str], ...] = (
+    ("fast_path_p95", "fast_path_p95_ms", FAST_PATH_P95_SLA_MS, "<="),
+    ("generation_throughput", "gpu_speed_tps", GENERATION_TOKENS_PER_SEC_SLA, ">="),
+    ("warm_ttft", "gpu_ttft_warm_ms", WARM_TTFT_SLA_MS, "<="),
+)
+
+
+def evaluate_slas(metrics: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Evaluate the stack SLAs against one metrics record.
+
+    Pure: reads only ``metrics`` and returns one result per gate, so it runs
+    without the live stack. A gate fails when its metric is missing,
+    non-numeric or beyond the promise (fail closed: an unmeasured promise is
+    not a kept one).
+    """
+    results: list[dict[str, Any]] = []
+    for gate, metric, limit, comparison in SLA_GATES:
+        raw = metrics.get(metric)
+        value: float | None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            value = float(raw)
+        else:
+            value = None
+        passed = value is not None and (value <= limit if comparison == "<=" else value >= limit)
+        results.append(
+            {
+                "gate": gate,
+                "metric": metric,
+                "value": value,
+                "limit": limit,
+                "comparison": comparison,
+                "passed": passed,
+            }
+        )
+    return results
+
+
+def slas_passed(results: Sequence[Mapping[str, Any]]) -> bool:
+    """True only when every gate result passed."""
+    return all(bool(result["passed"]) for result in results)
+
+
+def extraction_density(concepts: int, evicted_turns: int) -> float:
+    """Concepts kept per evicted turn; ``0.0`` when nothing was evicted."""
+    if evicted_turns <= 0:
+        return 0.0
+    return concepts / evicted_turns
+
+
 async def _ask_gpu(session: ChatSession, query: str, max_tokens: int = 120) -> tuple[str, Any, Any]:
     prepared = session.prepare_turn(query)
     chunks: list[str] = []
@@ -229,6 +290,7 @@ def main() -> int:
 
     tier_reports: list[dict[str, Any]] = []
     global_anomalies: list[str] = []
+    sla_failures: list[str] = []
     cpu_3b_extractions: list[dict[str, Any]] = []
 
     # Keep background filler pipeline in fast heuristic mode while explicitly routing
@@ -414,6 +476,7 @@ def main() -> int:
                 vram_now = _gpu_vram_mb()
                 rss_now = _rss_mb()
                 disk_now = _dir_size_mb(tmpdir)
+                density = extraction_density(st["concepts"], st["evicted_turns"])
 
                 tier_entry = {
                     "tier": tier_label,
@@ -433,6 +496,9 @@ def main() -> int:
                     "disk_mb": round(disk_now, 2),
                     "kuzu_concepts": st["concepts"],
                     "kuzu_events": st["episodic_events"],
+                    "pipeline_processed": st["pipeline_processed"],
+                    "pipeline_pending": st["pipeline_pending"],
+                    "concepts_per_evicted_turn": round(density, 4),
                     "pipeline_failed": st["pipeline_failed"],
                     "symbolic_audits": st["pipeline_audits"],
                     "epochs_count": session.wal.count_epoch_summaries("univ-2-5m"),
@@ -445,12 +511,27 @@ def main() -> int:
                     "anti_hallucination_pass": ok_trap,
                     "dead_end_precision_pass": ok_de,
                 }
+                sla_results = evaluate_slas(tier_entry)
+                tier_entry["sla"] = sla_results
+                tier_entry["sla_passed"] = slas_passed(sla_results)
+                sla_failures.extend(
+                    f"{tier_label}:{result['gate']}"
+                    for result in sla_results
+                    if not result["passed"]
+                )
                 tier_reports.append(tier_entry)
 
+                sla_line = " | ".join(
+                    f"{result['gate']}={'PASS' if result['passed'] else 'FAIL'}"
+                    for result in sla_results
+                )
                 print(
                     f"\n=== CHECKPOINT {tier_label:>4s} ({cumulative_tokens:,} tok | {st['evicted_turns']} evicted) ===\n"
                     f"  Ingest: {tier_ingest_s:.1f}s (drain {drain_ms:.0f}ms) | Fast-path p50/p95/p99: {p50:.1f}/{p95:.1f}/{p99:.1f} ms\n"
                     f"  GPU:    warm TTFT={warm_ttft:.0f}ms | {gen_tps:.1f} tok/s | VRAM={vram_now} MiB | RSS={rss_now:.0f} MiB | Disk={disk_now:.1f} MiB\n"
+                    f"  Extract: {st['concepts']} concepts / {st['evicted_turns']} evicted turns = {density:.4f} | "
+                    f"pipeline_processed={st['pipeline_processed']} pending={st['pipeline_pending']}\n"
+                    f"  SLA:    {sla_line} (p95<={FAST_PATH_P95_SLA_MS:g}ms, gen>={GENERATION_TOKENS_PER_SEC_SLA:g}tok/s, warmTTFT<={WARM_TTFT_SLA_MS:g}ms)\n"
                     f"  Memory: 5K={'PASS' if ok_5k else 'FAIL'} | Latest({n_lat['label']})={'PASS' if ok_lat else 'FAIL'} | "
                     f"WAL_Verbatim={'PASS' if ok_wal else 'FAIL'} | Synth={ok_synth} | MacroArc={'PASS' if ok_arc else 'FAIL'} | "
                     f"Trap={ok_trap} | DeadEnd={ok_de} | FailedBatches={st['pipeline_failed']}"
@@ -463,6 +544,8 @@ def main() -> int:
                 "budget_violations": budget_violations,
                 "vram_start_mb": vram_start,
                 "vram_end_mb": _gpu_vram_mb(),
+                "sla_passed": not sla_failures,
+                "sla_failures": sla_failures,
                 "cpu_3b_extractions": cpu_3b_extractions,
                 "tiers": tier_reports,
                 "anomalies": global_anomalies,
@@ -471,7 +554,20 @@ def main() -> int:
             REPORT_PATH.write_text(json.dumps(final_payload, indent=2), encoding="utf-8")
             print(f"\n=== BENCHMARK COMPLETE in {total_elapsed:.1f}s | Report saved to {REPORT_PATH} ===")
             print(f"Zone 1 digests: {len(zone1_digests)} | Budget violations: {budget_violations} | Anomalies: {len(global_anomalies)}")
-            return 0 if (len(zone1_digests) == 1 and budget_violations == 0 and not global_anomalies) else 1
+            if sla_failures:
+                print(f"SLA GATES FAILED: {', '.join(sla_failures)}")
+            else:
+                print("SLA gates: all PASS")
+            return (
+                0
+                if (
+                    len(zone1_digests) == 1
+                    and budget_violations == 0
+                    and not global_anomalies
+                    and not sla_failures
+                )
+                else 1
+            )
 
 
 if __name__ == "__main__":
