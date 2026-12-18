@@ -7,27 +7,28 @@ import json
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from collections.abc import Callable
+from enum import Enum
+from typing import Any, Protocol, TypeAlias
 
-import typer
 import rich.box
+import typer
 from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from core.session import ChatSession
 from cli.agents import launch_hermes_tui, launch_omp
 from cli.display import (
     get_console,
     print_banner,
     print_metrics,
     render_markdown_stream,
-    render_warning_banner,
-    render_tool_call_start,
     render_tool_call_result,
+    render_tool_call_start,
     render_turn_telemetry,
+    render_warning_banner,
 )
 from cli.prompt import (
     create_interactive_prompt_session,
@@ -43,6 +44,7 @@ from cli.runtime import (
     _gateway_json,
     _use_gateway,
 )
+from core.session import ChatSession
 from reasoning.goal_orchestrator import (
     GoalExecutionResult,
     GoalOrchestrator,
@@ -462,6 +464,760 @@ def _run_gateway_single_turn(
     _stream_gateway_turn(message, universe_id, console, gateway_url, deep_exploration)
 
 
+# ----------------------------------------------------------------------
+# REPL slash commands
+# ----------------------------------------------------------------------
+
+
+class CommandOutcome(str, Enum):
+    """What the REPL must do after one input line."""
+
+    MESSAGE = "message"  # not a command: send it to the model
+    HANDLED = "handled"  # a command ran: read the next line
+    EXIT = "exit"  # leave the REPL
+
+
+CommandHandler: TypeAlias = Callable[[str, Console], CommandOutcome]
+
+
+class SlashCommandRouter:
+    """The single dispatch table of the interactive REPLs.
+
+    Both the gateway-backed and the in-process REPL share this grammar
+    (``/name args``). Each one registers only the commands it supports, so
+    a command can no longer exist in one loop and silently drift from the
+    other: the registered sets are explicit and testable.
+    """
+
+    def __init__(self) -> None:
+        self._handlers: dict[str, CommandHandler] = {}
+        self._exact: dict[str, CommandHandler] = {}
+        self._aliases: dict[str, str] = {}
+
+    def register(self, name: str, handler: CommandHandler, *aliases: str) -> None:
+        """Register a command and its aliases."""
+        self._handlers[name] = handler
+        for alias in aliases:
+            self._aliases[alias] = name
+
+    def register_exact(self, text: str, handler: CommandHandler) -> None:
+        """Register a command matched on the whole line (e.g. ``/exit --drop``)."""
+        self._exact[text] = handler
+
+    @property
+    def commands(self) -> tuple[str, ...]:
+        """Return the registered command names, sorted."""
+        return tuple(sorted(self._handlers))
+
+    def dispatch(self, user_input: str, console: Console) -> CommandOutcome:
+        """Route one input line.
+
+        Anything that is not a registered command stays a message for the
+        model, which preserves the historical fall-through behavior.
+        """
+        if not user_input.startswith("/"):
+            return CommandOutcome.MESSAGE
+        exact = self._exact.get(user_input)
+        if exact is not None:
+            return exact("", console)
+        name, _, args = user_input.partition(" ")
+        handler = self._handlers.get(self._aliases.get(name, name))
+        if handler is None:
+            return CommandOutcome.MESSAGE
+        return handler(args.strip(), console)
+
+
+# -- shared handlers ---------------------------------------------------
+
+
+def _handle_help(_args: str, console: Console) -> CommandOutcome:
+    print_command_help(console)
+    return CommandOutcome.HANDLED
+
+
+def _handle_clear(_args: str, console: Console) -> CommandOutcome:
+    console.clear()
+    return CommandOutcome.HANDLED
+
+
+def _handle_abort(_args: str, console: Console) -> CommandOutcome:
+    console.print(
+        Text(
+            "\n  ⚠ Sesión abortada sin consolidación post-mortem. Trayectoria descartada.\n",
+            style="bold yellow",
+        )
+    )
+    return CommandOutcome.EXIT
+
+
+def _handle_host_command(args: str, console: Console) -> CommandOutcome:
+    if not args:
+        console.print(
+            Text(
+                "\n  usage: /command <diagnóstico-cli>\n"
+                "  ejemplos: /command git status  ·  /command df -h  ·  /command free -m  ·  /command nvidia-smi\n",
+                style="bold yellow",
+            )
+        )
+        return CommandOutcome.HANDLED
+    _execute_host_command(args, console)
+    return CommandOutcome.HANDLED
+
+
+def _make_exit_handler(consolidate: Callable[[Console], None]) -> CommandHandler:
+    def handle(_args: str, console: Console) -> CommandOutcome:
+        consolidate(console)
+        return CommandOutcome.EXIT
+
+    return handle
+
+
+def _make_reflect_handler(consolidate: Callable[[Console], None]) -> CommandHandler:
+    def handle(_args: str, console: Console) -> CommandOutcome:
+        consolidate(console)
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+def _make_think_handler(
+    run_deep: Callable[[str, Console], None],
+) -> CommandHandler:
+    def handle(args: str, console: Console) -> CommandOutcome:
+        if not args:
+            console.print(
+                Text(
+                    "\n  usage: /think <problema u objetivo para explorar profundamente>\n"
+                    "  ejemplo: /think ¿cuál es la mejor arquitectura de base de datos para Synap?\n",
+                    style="bold yellow",
+                )
+            )
+            return CommandOutcome.HANDLED
+        run_deep(args, console)
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+def _make_purge_handler(
+    purge: Callable[[str], tuple[str, int, str]],
+) -> CommandHandler:
+    """Build the ``/purge`` handler.
+
+    ``purge(target)`` returns ``(kind, count, universe_id)`` where kind is
+    ``"turns"`` for the last exchange or ``"heuristics"`` for a query.
+    """
+
+    def handle(args: str, console: Console) -> CommandOutcome:
+        kind, count, universe_id = purge(args)
+        if kind == "turns":
+            message = (
+                f"\n  ✓ Purgado el último intercambio ({count} turnos) "
+                f"del buffer activo de '{universe_id}'.\n"
+            )
+        else:
+            message = (
+                f"\n  ✓ Purgadas {count} heurística(s) que coincidían con "
+                f"'{args}' de KùzuDB y USearch HNSW.\n"
+            )
+        console.print(Text(message, style="bold green"))
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+def _make_reject_handler(reject: Callable[[str], int]) -> CommandHandler:
+    """Build the ``/reject`` handler; ``reject(reason)`` returns removed turns."""
+
+    def handle(args: str, console: Console) -> CommandOutcome:
+        reason = args or "Respuesta rechazada explícitamente por el usuario"
+        removed = reject(reason)
+        console.print(
+            Text(
+                f"\n  ✓ Registrado callejón sin salida (FAILED_DEAD_END) con penalización: '{reason}'.\n"
+                f"  ✓ Último intercambio ({removed} turnos) purgado del buffer para no repetir el error.\n",
+                style="bold green",
+            )
+        )
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+def _make_stats_handler(fetch: Callable[[], Any]) -> CommandHandler:
+    def handle(_args: str, console: Console) -> CommandOutcome:
+        console.print()
+        console.print_json(json.dumps(fetch() or {}, default=str))
+        console.print()
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+def _goal_context_text(plan: GoalPlan) -> str:
+    file_names = ", ".join(task.filename for task in plan.tasks)
+    return (
+        f"[Objetivo completado: '{plan.topic}'. "
+        f"Directorio de trabajo activo: {plan.target_dir}. "
+        f"Archivos generados: {file_names}]"
+    )
+
+
+def _make_goal_handler(
+    execute: Callable[[str, Console], tuple[GoalPlan, GoalExecutionResult] | None],
+    record_context: Callable[[str], None],
+) -> CommandHandler:
+    def handle(args: str, console: Console) -> CommandOutcome:
+        if not args:
+            console.print(Text("\n  usage: /goal <objective>\n", style="bold yellow"))
+            return CommandOutcome.HANDLED
+        executed = execute(args, console)
+        if executed is not None:
+            plan, result = executed
+            if result.success and plan.target_dir:
+                try:
+                    from workspace.indexer import default_workspace_indexer
+
+                    default_workspace_indexer.index_workspace(plan.target_dir)
+                except Exception:
+                    pass
+                try:
+                    record_context(_goal_context_text(plan))
+                except Exception:
+                    pass
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+# -- curiosity ---------------------------------------------------------
+
+
+class CuriosityBackend(Protocol):
+    """The curiosity surface the ``/curiosity`` command needs."""
+
+    def harvest(self) -> int:
+        """Harvest new cues and return how many were stored."""
+        ...
+
+    def explore(self, cue_id: str) -> dict[str, Any]:
+        """Explore one cue (or the next pending one) and return a report."""
+        ...
+
+    def cues(self) -> list[dict[str, Any]]:
+        """Return the known curiosity seeds."""
+        ...
+
+
+class GatewayCuriosityBackend:
+    """Curiosity over the running gateway API."""
+
+    def __init__(self, gateway_url: str, universe_id: Callable[[], str]) -> None:
+        self._gateway_url = gateway_url
+        self._universe_id = universe_id
+
+    def harvest(self) -> int:
+        res = _gateway_json(
+            "/api/curiosity/harvest",
+            method="POST",
+            data={"universe_id": self._universe_id()},
+            url=self._gateway_url,
+        )
+        return int(res.get("harvested_count", 0)) if isinstance(res, dict) else 0
+
+    def explore(self, cue_id: str) -> dict[str, Any]:
+        res = _gateway_json(
+            "/api/curiosity/explore",
+            method="POST",
+            data={"cue_id": cue_id} if cue_id else {},
+            url=self._gateway_url,
+        )
+        payload = res if isinstance(res, dict) else {}
+        if payload.get("status") == "ok":
+            return {
+                "ok": True,
+                "topic": payload.get("topic"),
+                "concept_id": payload.get("concept_id"),
+                "heuristic_id": payload.get("heuristic_id"),
+                "elapsed_ms": payload.get("elapsed_ms", 0.0),
+            }
+        message = str(
+            payload.get("message")
+            or payload.get("error")
+            or "No se pudo explorar la semilla"
+        )
+        return {"ok": False, "error": message}
+
+    def cues(self) -> list[dict[str, Any]]:
+        res = _gateway_json("/api/curiosity/cues", method="GET", url=self._gateway_url)
+        return list(res.get("cues") or []) if isinstance(res, dict) else []
+
+
+class SessionCuriosityBackend:
+    """Curiosity over the in-process session graph and procedural memory."""
+
+    def __init__(self, session: ChatSession) -> None:
+        self._session = session
+
+    def _engine(self) -> Any:
+        from reasoning.curiosity_engine import CuriosityEngine
+
+        return CuriosityEngine(self._session.graph, self._session.procedural)
+
+    def harvest(self) -> int:
+        turns = self._session.monitor_for(
+            self._session.universe_id
+        ).get_active_buffer()
+        cues = self._engine().harvest_cues_from_turns(
+            turns, universe_id=self._session.universe_id
+        )
+        return len(cues)
+
+    def explore(self, cue_id: str) -> dict[str, Any]:
+        engine = self._engine()
+        report = (
+            engine.explore_cue(cue_id) if cue_id else engine.explore_next_pending_cue()
+        )
+        if report is not None and report.success:
+            return {
+                "ok": True,
+                "topic": report.topic,
+                "concept_id": report.concept_id,
+                "heuristic_id": report.heuristic_id,
+                "elapsed_ms": report.elapsed_ms,
+            }
+        error = (
+            report.error
+            if report is not None
+            else "No hay semillas pendientes para explorar."
+        )
+        return {"ok": False, "error": error}
+
+    def cues(self) -> list[dict[str, Any]]:
+        return list(self._session.graph.fetch_curiosity_cues(limit=20))
+
+
+def _make_curiosity_handler(backend: CuriosityBackend) -> CommandHandler:
+    def handle(args: str, console: Console) -> CommandOutcome:
+        subcmd, _, rest = args.partition(" ")
+        subcmd = subcmd.lower() or "status"
+        if subcmd == "harvest":
+            harvested = backend.harvest()
+            console.print(
+                Text(
+                    f"\n  ✓ Cosechadas {harvested} nueva(s) semilla(s) de curiosidad a partir de brechas técnicas.\n",
+                    style="bold green" if harvested > 0 else "dim",
+                )
+            )
+        elif subcmd == "explore":
+            cue_id = rest.strip()
+            console.print(
+                Text(
+                    "\n  🔍 Explorando autónomamente en CPU Pool (:8082) y SearXNG...",
+                    style="bold cyan",
+                )
+            )
+            report = backend.explore(cue_id)
+            if report.get("ok"):
+                elapsed = float(report.get("elapsed_ms", 0.0) or 0.0)
+                console.print(
+                    Text(
+                        f"\n  ✓ Exploración completada: '{report.get('topic')}'\n"
+                        f"  ✓ Concepto destilado: {report.get('concept_id')} en KùzuDB\n"
+                        f"  ✓ Heurística procedural indexada: {report.get('heuristic_id')} ({elapsed:.0f}ms)\n",
+                        style="bold green",
+                    )
+                )
+            else:
+                console.print(
+                    Text(
+                        f"\n  ℹ {report.get('error', 'No se pudo explorar la semilla')}\n",
+                        style="yellow",
+                    )
+                )
+        else:
+            cues = backend.cues()
+            if not cues:
+                console.print(
+                    Text(
+                        "\n  ℹ No hay semillas de curiosidad registradas. Usa '/curiosity harvest' para cosechar brechas.\n",
+                        style="dim",
+                    )
+                )
+            else:
+                console.print(
+                    Text(
+                        f"\n  === Semillas de Curiosidad Epistémica ({len(cues)}) ===",
+                        style="bold cyan",
+                    )
+                )
+                for cue in cues[:10]:
+                    state_style = (
+                        "bold green"
+                        if cue.get("state") == "RESOLVED"
+                        else "bold yellow"
+                    )
+                    console.print(
+                        Text(
+                            f"  • [{cue.get('state')}] {cue.get('topic')} (prioridad: {cue.get('priority', 0.0):.2f}, dominio: {cue.get('domain')})\n"
+                            f"    Razón: {cue.get('rationale')}\n",
+                            style=state_style,
+                        )
+                    )
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+# -- mode-specific handlers -------------------------------------------
+
+
+def _make_gateway_fork_handler(
+    set_universe: Callable[[str], None],
+) -> CommandHandler:
+    def handle(args: str, console: Console) -> CommandOutcome:
+        parts = args.split()
+        if not parts:
+            console.print(Text("\n  usage: /fork <new-universe-id>\n", style="bold red"))
+            return CommandOutcome.HANDLED
+        set_universe(parts[0])
+        console.print(
+            Text(
+                f"\n  ✓ switched active universe to '{parts[0]}'\n",
+                style="bold green",
+            )
+        )
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+def _make_local_fork_handler(session: ChatSession) -> CommandHandler:
+    def handle(args: str, console: Console) -> CommandOutcome:
+        parts = args.split()
+        if not parts:
+            console.print(
+                Text("\n  usage: /fork <new-universe-id> [name]\n", style="bold red")
+            )
+            return CommandOutcome.HANDLED
+        new_id = parts[0]
+        new_name = parts[1] if len(parts) > 1 else f"Session {new_id}"
+        try:
+            session.fork_universe(new_id, new_name)
+        except ValueError as error:
+            console.print(Text(f"\n  {error}\n", style="bold red"))
+            return CommandOutcome.HANDLED
+        console.print(Text(f"\n  ✓ forked into universe {new_id}\n", style="bold green"))
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+def _make_dialectic_handler(
+    gateway_url: str,
+    get_universe: Callable[[], str],
+) -> CommandHandler:
+    def handle(args: str, console: Console) -> CommandOutcome:
+        if not args:
+            console.print(
+                Text(
+                    "\n  usage: /dialectic <problema o propuesta técnica para debatir internamente>\n",
+                    style="bold yellow",
+                )
+            )
+            return CommandOutcome.HANDLED
+        console.print(
+            Text(
+                f"\n  🧠 Iniciando debate dialéctico interno en universo efímero sobre: '{args}'...",
+                style="bold magenta",
+            )
+        )
+        res = _gateway_json(
+            "/api/dialectic/debate",
+            method="POST",
+            data={"problem": args, "universe_id": get_universe()},
+            url=gateway_url,
+        )
+        payload = res if isinstance(res, dict) else {}
+        for turn in payload.get("turns") or []:
+            role = str(turn.get("role", ""))
+            content = str(turn.get("content", ""))
+            verdict = str(turn.get("verdict", ""))
+            style = (
+                "bold green"
+                if role == "PROPOSER"
+                else ("bold red" if role == "SKEPTIC" else "bold cyan")
+            )
+            console.print(Text(f"\n  [{role} · {verdict}]:", style=style))
+            console.print(Text(f"  {content}\n"))
+        if payload.get("dead_end_identified"):
+            console.print(
+                Text(
+                    f"  ⚠️ Callejón sin salida detectado y registrado: {payload.get('dead_end_identified')}\n",
+                    style="bold red",
+                )
+            )
+        elapsed_ms = float(payload.get("elapsed_ms", 0.0) or 0.0)
+        console.print(
+            Text(
+                f"  ✓ Resolución destilada ({elapsed_ms:.0f}ms):\n  {payload.get('distilled_resolution')}\n",
+                style="bold yellow",
+            )
+        )
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+def _make_dream_handler(gateway_url: str) -> CommandHandler:
+    def handle(args: str, console: Console) -> CommandOutcome:
+        subcmd = args.lower() or "status"
+        if subcmd == "cycle":
+            console.print(
+                Text(
+                    "\n  🌙 Forzando ciclo autónomo de ensueño cognitivo...",
+                    style="bold cyan",
+                )
+            )
+            res = _gateway_json("/api/dream/cycle", method="POST", url=gateway_url)
+            payload = res if isinstance(res, dict) else {}
+            if payload.get("status") == "ok":
+                topic_str = (
+                    f" sobre '{payload.get('topic')}'" if payload.get("topic") else ""
+                )
+                elapsed = float(payload.get("elapsed_ms", 0.0) or 0.0)
+                console.print(
+                    Text(
+                        f"\n  ✓ Ciclo completado{topic_str} en {elapsed:.0f}ms.\n",
+                        style="bold green",
+                    )
+                )
+            else:
+                console.print(
+                    Text(
+                        f"\n  ℹ {payload.get('message', 'Ciclo omitido')}\n",
+                        style="yellow",
+                    )
+                )
+        else:
+            res = _gateway_json("/api/dream/status", method="GET", url=gateway_url)
+            payload = res if isinstance(res, dict) else {}
+            console.print(
+                Text(
+                    f"\n  === Estado del Autonomous Dream Loop ===\n"
+                    f"  • Estado: {payload.get('status')}\n"
+                    f"  • En reposo (idle): {payload.get('is_idle')} ({payload.get('idle_seconds')}s sin tráfico)\n"
+                    f"  • Umbral de reposo: {payload.get('idle_threshold_sec')}s\n"
+                    f"  • Ciclos completados: {payload.get('cycles_completed')}\n",
+                    style="bold cyan",
+                )
+            )
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+def _make_warnings_handler(session: ChatSession) -> CommandHandler:
+    def handle(_args: str, console: Console) -> CommandOutcome:
+        console.print()
+        prepared = session.last_prepared
+        if prepared is None:
+            console.print(Text("no turn has been executed yet", style="dim"))
+        else:
+            render_warning_banner(prepared.warnings, console)
+        console.print()
+        return CommandOutcome.HANDLED
+
+    return handle
+
+
+# -- mode-specific side effects ---------------------------------------
+
+
+def _purge_via_gateway(
+    target: str, gateway_url: str, universe_id: str
+) -> tuple[str, int, str]:
+    if not target or target == ":last":
+        res = _gateway_json(
+            f"/api/universes/{universe_id}/rollback",
+            method="POST",
+            url=gateway_url,
+        )
+        removed = int(res.get("removed_turns", 0)) if isinstance(res, dict) else 0
+        return "turns", removed, universe_id
+    res = _gateway_json(
+        "/api/experiences/purge",
+        method="POST",
+        data={"query": target},
+        url=gateway_url,
+    )
+    count = int(res.get("purged_count", 0)) if isinstance(res, dict) else 0
+    return "heuristics", count, universe_id
+
+
+def _purge_in_session(session: ChatSession, target: str) -> tuple[str, int, str]:
+    if not target or target == ":last":
+        removed = session.rollback_last_exchange(session.universe_id)
+        return "turns", len(removed), session.universe_id
+    return "heuristics", session.procedural.purge_heuristics(target), session.universe_id
+
+
+def _reject_via_gateway(reason: str, gateway_url: str, universe_id: str) -> int:
+    res = _gateway_json(
+        f"/api/universes/{universe_id}/reject",
+        method="POST",
+        data={"reason": reason},
+        url=gateway_url,
+    )
+    return int(res.get("removed_turns", 0)) if isinstance(res, dict) else 0
+
+
+def _reject_in_session(session: ChatSession, reason: str) -> int:
+    removed = session.rollback_last_exchange(session.universe_id)
+    session.record_dead_end(reason, session.universe_id)
+    return len(removed)
+
+
+# -- router builders ---------------------------------------------------
+
+
+def _build_gateway_command_router(
+    gateway_url: str,
+    get_universe: Callable[[], str],
+    set_universe: Callable[[str], None],
+) -> SlashCommandRouter:
+    """Register the commands of the gateway-backed REPL."""
+    router = SlashCommandRouter()
+    router.register("/help", _handle_help, "/?")
+    router.register("/clear", _handle_clear)
+    router.register("/command", _handle_host_command)
+    router.register("/abort", _handle_abort)
+    router.register_exact("/exit --drop", _handle_abort)
+    router.register_exact("/quit --drop", _handle_abort)
+    router.register(
+        "/exit",
+        _make_exit_handler(
+            lambda console: _consolidate_via_gateway(
+                get_universe(), console, gateway_url
+            )
+        ),
+        "/quit",
+    )
+    router.register(
+        "/reflect",
+        _make_reflect_handler(
+            lambda console: _consolidate_via_gateway(
+                get_universe(), console, gateway_url
+            )
+        ),
+    )
+    router.register(
+        "/purge",
+        _make_purge_handler(
+            lambda target: _purge_via_gateway(target, gateway_url, get_universe())
+        ),
+    )
+    router.register(
+        "/reject",
+        _make_reject_handler(
+            lambda reason: _reject_via_gateway(reason, gateway_url, get_universe())
+        ),
+    )
+    router.register(
+        "/curiosity",
+        _make_curiosity_handler(GatewayCuriosityBackend(gateway_url, get_universe)),
+    )
+    router.register(
+        "/dialectic", _make_dialectic_handler(gateway_url, get_universe)
+    )
+    router.register("/dream", _make_dream_handler(gateway_url))
+    router.register(
+        "/think",
+        _make_think_handler(
+            lambda query, console: _stream_gateway_turn(
+                query, get_universe(), console, gateway_url, deep_exploration=True
+            )
+        ),
+    )
+    router.register("/fork", _make_gateway_fork_handler(set_universe))
+    router.register(
+        "/stats",
+        _make_stats_handler(lambda: _gateway_json("/api/universes", url=gateway_url)),
+    )
+    router.register(
+        "/goal",
+        _make_goal_handler(
+            lambda objective, console: _execute_goal_command(
+                objective, console, gateway_url=gateway_url
+            ),
+            lambda text: _gateway_json(
+                f"/api/universes/{get_universe()}/context",
+                method="POST",
+                data={"text": text, "role": "SYSTEM"},
+                url=gateway_url,
+            ),
+        ),
+    )
+    return router
+
+
+def _build_local_command_router(session: ChatSession) -> SlashCommandRouter:
+    """Register the commands of the in-process REPL."""
+    router = SlashCommandRouter()
+    router.register("/help", _handle_help, "/?")
+    router.register("/clear", _handle_clear)
+    router.register("/command", _handle_host_command)
+    router.register("/abort", _handle_abort)
+    router.register_exact("/exit --drop", _handle_abort)
+    router.register_exact("/quit --drop", _handle_abort)
+    router.register(
+        "/exit",
+        _make_exit_handler(lambda console: _consolidate_session(session, console)),
+        "/quit",
+    )
+    router.register(
+        "/reflect",
+        _make_reflect_handler(lambda console: _consolidate_session(session, console)),
+    )
+    router.register(
+        "/purge",
+        _make_purge_handler(lambda target: _purge_in_session(session, target)),
+    )
+    router.register(
+        "/reject",
+        _make_reject_handler(lambda reason: _reject_in_session(session, reason)),
+    )
+    router.register(
+        "/curiosity",
+        _make_curiosity_handler(SessionCuriosityBackend(session)),
+    )
+    router.register(
+        "/think",
+        _make_think_handler(
+            lambda query, console: _run_single_turn(
+                session, query, console, deep_exploration=True
+            )
+        ),
+    )
+    router.register("/fork", _make_local_fork_handler(session))
+    router.register(
+        "/stats", _make_stats_handler(lambda: session.get_session_stats())
+    )
+    router.register("/warnings", _make_warnings_handler(session))
+    router.register(
+        "/goal",
+        _make_goal_handler(
+            lambda objective, console: _execute_goal_command(
+                objective, console, master_url=session.server_url
+            ),
+            lambda text: session.record_turn(
+                "SYSTEM", text, session.universe_id
+            ),
+        ),
+    )
+    return router
+
+
 def _run_gateway_repl(
     universe_id: str,
     console: Console,
@@ -475,265 +1231,30 @@ def _run_gateway_repl(
         )
     )
     current_universe = universe_id
+
+    def get_universe() -> str:
+        return current_universe
+
+    def set_universe(new_id: str) -> None:
+        nonlocal current_universe
+        current_universe = new_id
+
+    router = _build_gateway_command_router(gateway_url, get_universe, set_universe)
     prompt_session = create_interactive_prompt_session()
     while True:
         try:
-            user_input = read_user_input(prompt_session, console, universe_id=current_universe)
+            user_input = read_user_input(
+                prompt_session, console, universe_id=current_universe
+            )
         except (EOFError, KeyboardInterrupt):
             console.print()
             return
         if not user_input:
             continue
-        if user_input in {"/exit", "/quit"}:
-            # The session that ends is a completed trajectory: its lessons are
-            # consolidated before the gateway keeps the session.
-            _consolidate_via_gateway(current_universe, console, gateway_url)
+        outcome = router.dispatch(user_input, console)
+        if outcome is CommandOutcome.EXIT:
             return
-        if user_input in {"/abort", "/exit --drop", "/quit --drop"}:
-            console.print(
-                Text(
-                    "\n  ⚠ Sesión abortada sin consolidación post-mortem. Trayectoria descartada.\n",
-                    style="bold yellow",
-                )
-            )
-            return
-        if user_input.startswith("/purge"):
-            parts = user_input.split(maxsplit=1)
-            target_arg = parts[1].strip() if len(parts) > 1 else ""
-            if not target_arg or target_arg == ":last":
-                res = _gateway_json(
-                    f"/api/universes/{current_universe}/rollback",
-                    method="POST",
-                    url=gateway_url,
-                )
-                removed = res.get("removed_turns", 0) if isinstance(res, dict) else 0
-                console.print(
-                    Text(
-                        f"\n  ✓ Purgado el último intercambio ({removed} turnos) del buffer activo de '{current_universe}'.\n",
-                        style="bold green",
-                    )
-                )
-            else:
-                res = _gateway_json(
-                    "/api/experiences/purge",
-                    method="POST",
-                    data={"query": target_arg},
-                    url=gateway_url,
-                )
-                count = res.get("purged_count", 0) if isinstance(res, dict) else 0
-                console.print(
-                    Text(
-                        f"\n  ✓ Purgadas {count} heurística(s) que coincidían con '{target_arg}' de KùzuDB y USearch HNSW.\n",
-                        style="bold green",
-                    )
-                )
-            continue
-        if user_input.startswith("/reject"):
-            parts = user_input.split(maxsplit=1)
-            reason = parts[1].strip() if len(parts) > 1 else "Respuesta rechazada explícitamente por el usuario"
-            res = _gateway_json(
-                f"/api/universes/{current_universe}/reject",
-                method="POST",
-                data={"reason": reason},
-                url=gateway_url,
-            )
-            console.print(
-                Text(
-                    f"\n  ✓ Registrado callejón sin salida (FAILED_DEAD_END) con penalización: '{reason}'.\n"
-                    f"  ✓ Último intercambio purgado del buffer para no repetir el error.\n",
-                    style="bold green",
-                )
-            )
-            continue
-        if user_input.startswith("/curiosity"):
-            parts = user_input.split(maxsplit=2)
-            subcmd = parts[1].lower() if len(parts) > 1 else "status"
-            if subcmd == "harvest":
-                res = _gateway_json(
-                    "/api/curiosity/harvest",
-                    method="POST",
-                    data={"universe_id": current_universe},
-                    url=gateway_url,
-                )
-                harvested = int(res.get("harvested_count", 0))
-                console.print(
-                    Text(
-                        f"\n  ✓ Cosechadas {harvested} nueva(s) semilla(s) de curiosidad a partir de brechas técnicas.\n",
-                        style="bold green" if harvested > 0 else "dim",
-                    )
-                )
-            elif subcmd == "explore":
-                cue_id = parts[2].strip() if len(parts) > 2 else ""
-                console.print(Text("\n  🔍 Explorando autónomamente en CPU Pool (:8082) y SearXNG...", style="bold cyan"))
-                res = _gateway_json(
-                    "/api/curiosity/explore",
-                    method="POST",
-                    data={"cue_id": cue_id} if cue_id else {},
-                    url=gateway_url,
-                )
-                if res.get("status") == "ok":
-                    elapsed = float(res.get("elapsed_ms", 0.0))
-                    console.print(
-                        Text(
-                            f"\n  ✓ Exploración completada: '{res.get('topic')}'\n"
-                            f"  ✓ Concepto destilado: {res.get('concept_id')} en KùzuDB\n"
-                            f"  ✓ Heurística procedural indexada: {res.get('heuristic_id')} ({elapsed:.0f}ms)\n",
-                            style="bold green",
-                        )
-                    )
-                else:
-                    msg = str(res.get("message") or res.get("error") or "No se pudo explorar la semilla")
-                    console.print(Text(f"\n  ℹ {msg}\n", style="yellow"))
-            else:
-                res = _gateway_json("/api/curiosity/cues", method="GET", url=gateway_url)
-                cues = res.get("cues") or []
-                if not cues:
-                    console.print(Text("\n  ℹ No hay semillas de curiosidad registradas. Usa '/curiosity harvest' para cosechar brechas.\n", style="dim"))
-                else:
-                    console.print(Text(f"\n  === Semillas de Curiosidad Epistémica ({len(cues)}) ===", style="bold cyan"))
-                    for cue in cues[:10]:
-                        state_style = "bold green" if cue.get("state") == "RESOLVED" else "bold yellow"
-                        console.print(
-                            Text(
-                                f"  • [{cue.get('state')}] {cue.get('topic')} (prioridad: {cue.get('priority', 0.0):.2f}, dominio: {cue.get('domain')})\n"
-                                f"    Razón: {cue.get('rationale')}\n",
-                                style=state_style,
-                            )
-                        )
-            continue
-        if user_input.startswith("/dialectic"):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                console.print(Text("\n  usage: /dialectic <problema o propuesta técnica para debatir internamente>\n", style="bold yellow"))
-                continue
-            prob = parts[1].strip()
-            console.print(Text(f"\n  🧠 Iniciando debate dialéctico interno en universo efímero sobre: '{prob}'...", style="bold magenta"))
-            res = _gateway_json(
-                "/api/dialectic/debate",
-                method="POST",
-                data={"problem": prob, "universe_id": current_universe},
-                url=gateway_url,
-            )
-            turns = res.get("turns") or []
-            for t in turns:
-                role = str(t.get("role", ""))
-                content = str(t.get("content", ""))
-                verdict = str(t.get("verdict", ""))
-                style = "bold green" if role == "PROPOSER" else ("bold red" if role == "SKEPTIC" else "bold cyan")
-                console.print(Text(f"\n  [{role} · {verdict}]:", style=style))
-                console.print(Text(f"  {content}\n"))
-            if res.get("dead_end_identified"):
-                console.print(Text(f"  ⚠️ Callejón sin salida detectado y registrado: {res.get('dead_end_identified')}\n", style="bold red"))
-            elapsed_ms = float(res.get("elapsed_ms", 0.0))
-            console.print(Text(f"  ✓ Resolución destilada ({elapsed_ms:.0f}ms):\n  {res.get('distilled_resolution')}\n", style="bold yellow"))
-            continue
-        if user_input.startswith("/dream"):
-            parts = user_input.split(maxsplit=1)
-            subcmd = parts[1].lower() if len(parts) > 1 else "status"
-            if subcmd == "cycle":
-                console.print(Text("\n  🌙 Forzando ciclo autónomo de ensueño cognitivo...", style="bold cyan"))
-                res = _gateway_json("/api/dream/cycle", method="POST", url=gateway_url)
-                if res.get("status") == "ok":
-                    topic_str = f" sobre '{res.get('topic')}'" if res.get("topic") else ""
-                    elapsed_d = float(res.get("elapsed_ms", 0.0))
-                    console.print(Text(f"\n  ✓ Ciclo completado{topic_str} en {elapsed_d:.0f}ms.\n", style="bold green"))
-                else:
-                    console.print(Text(f"\n  ℹ {res.get('message', 'Ciclo omitido')}\n", style="yellow"))
-            else:
-                res = _gateway_json("/api/dream/status", method="GET", url=gateway_url)
-                console.print(
-                    Text(
-                        f"\n  === Estado del Autonomous Dream Loop ===\n"
-                        f"  • Estado: {res.get('status')}\n"
-                        f"  • En reposo (idle): {res.get('is_idle')} ({res.get('idle_seconds')}s sin tráfico)\n"
-                        f"  • Umbral de reposo: {res.get('idle_threshold_sec')}s\n"
-                        f"  • Ciclos completados: {res.get('cycles_completed')}\n",
-                        style="bold cyan",
-                    )
-                )
-            continue
-        if user_input == "/reflect":
-            _consolidate_via_gateway(current_universe, console, gateway_url)
-            continue
-        if user_input in {"/help", "/?"}:
-            print_command_help(console)
-            continue
-        if user_input == "/clear":
-            console.clear()
-            continue
-        if user_input.startswith(("/think:deep", "/think")):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                console.print(
-                    Text(
-                        "\n  usage: /think <problema u objetivo para explorar profundamente>\n"
-                        "  ejemplo: /think ¿cuál es la mejor arquitectura de base de datos para Synap?\n",
-                        style="bold yellow",
-                    )
-                )
-                continue
-            query = parts[1].strip()
-            _stream_gateway_turn(query, current_universe, console, gateway_url, deep_exploration=True)
-            continue
-        if user_input.startswith("/command"):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                console.print(
-                    Text(
-                        "\n  usage: /command <diagnóstico-cli>\n"
-                        "  ejemplos: /command git status  ·  /command df -h  ·  /command free -m  ·  /command nvidia-smi\n",
-                        style="bold yellow",
-                    )
-                )
-                continue
-            cmd = parts[1].strip()
-            _execute_host_command(cmd, console)
-            continue
-        if user_input.startswith("/fork"):
-            parts = user_input.split()
-            if len(parts) < 2:
-                console.print(Text("\n  usage: /fork <new-universe-id>\n", style="bold red"))
-                continue
-            current_universe = parts[1]
-            console.print(Text(f"\n  ✓ switched active universe to '{current_universe}'\n", style="bold green"))
-            continue
-        if user_input == "/stats":
-            console.print()
-            payload = _gateway_json("/api/universes", url=gateway_url)
-            console.print_json(json.dumps(payload or {}, default=str))
-            console.print()
-            continue
-        if user_input.startswith("/goal"):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) < 2:
-                console.print(Text("\n  usage: /goal <objective>\n", style="bold yellow"))
-                continue
-            objective = parts[1].strip()
-            goal_res = _execute_goal_command(objective, console, gateway_url=gateway_url)
-            if goal_res is not None:
-                plan, result = goal_res
-                if result.success and plan.target_dir:
-                    try:
-                        from workspace.indexer import default_workspace_indexer
-
-                        default_workspace_indexer.index_workspace(plan.target_dir)
-                    except Exception:
-                        pass
-                    try:
-                        file_names = ", ".join(t.filename for t in plan.tasks)
-                        ctx_text = (
-                            f"[Objetivo completado: '{plan.topic}'. "
-                            f"Directorio de trabajo activo: {plan.target_dir}. "
-                            f"Archivos generados: {file_names}]"
-                        )
-                        _gateway_json(
-                            f"/api/universes/{current_universe}/context",
-                            method="POST",
-                            data={"text": ctx_text, "role": "SYSTEM"},
-                            url=gateway_url,
-                        )
-                    except Exception:
-                        pass
+        if outcome is CommandOutcome.HANDLED:
             continue
         _stream_gateway_turn(user_input, current_universe, console, gateway_url)
 
@@ -980,200 +1501,22 @@ def _run_repl(session: ChatSession, console: Console) -> None:
             style="dim",
         )
     )
+    router = _build_local_command_router(session)
     prompt_session = create_interactive_prompt_session()
     while True:
         try:
-            user_input = read_user_input(prompt_session, console, universe_id=session.universe_id)
+            user_input = read_user_input(
+                prompt_session, console, universe_id=session.universe_id
+            )
         except (EOFError, KeyboardInterrupt):
             console.print()
             return
         if not user_input:
             continue
-        if user_input in {"/exit", "/quit"}:
-            # The session that ends is a completed trajectory: its lessons are
-            # consolidated into the procedural memory before closing.
-            _consolidate_session(session, console)
+        outcome = router.dispatch(user_input, console)
+        if outcome is CommandOutcome.EXIT:
             return
-        if user_input in {"/abort", "/exit --drop", "/quit --drop"}:
-            console.print(
-                Text(
-                    "\n  ⚠ Sesión abortada sin consolidación post-mortem. Trayectoria descartada.\n",
-                    style="bold yellow",
-                )
-            )
-            return
-        if user_input.startswith("/purge"):
-            parts = user_input.split(maxsplit=1)
-            target_arg = parts[1].strip() if len(parts) > 1 else ""
-            if not target_arg or target_arg == ":last":
-                removed = session.rollback_last_exchange(session.universe_id)
-                console.print(
-                    Text(
-                        f"\n  ✓ Purgado el último intercambio ({len(removed)} turnos) del buffer activo de '{session.universe_id}'.\n",
-                        style="bold green",
-                    )
-                )
-            else:
-                count = session.procedural.purge_heuristics(target_arg)
-                console.print(
-                    Text(
-                        f"\n  ✓ Purgadas {count} heurística(s) que coincidían con '{target_arg}' de KùzuDB y USearch HNSW.\n",
-                        style="bold green",
-                    )
-                )
-            continue
-        if user_input.startswith("/reject"):
-            parts = user_input.split(maxsplit=1)
-            reason = parts[1].strip() if len(parts) > 1 else "Respuesta rechazada explícitamente por el usuario"
-            removed = session.rollback_last_exchange(session.universe_id)
-            session.record_dead_end(reason, session.universe_id)
-            console.print(
-                Text(
-                    f"\n  ✓ Registrado callejón sin salida (FAILED_DEAD_END) con penalización: '{reason}'.\n"
-                    f"  ✓ Último intercambio ({len(removed)} turnos) purgado del buffer para no repetir el error.\n",
-                    style="bold green",
-                )
-            )
-            continue
-        if user_input.startswith("/curiosity"):
-            parts = user_input.split(maxsplit=2)
-            subcmd = parts[1].lower() if len(parts) > 1 else "status"
-            from reasoning.curiosity_engine import CuriosityEngine
-            curiosity = CuriosityEngine(session.graph, session.procedural)
-            if subcmd == "harvest":
-                monitor = session.monitor_for(session.universe_id)
-                turns = monitor.get_active_buffer()
-                cues = curiosity.harvest_cues_from_turns(turns, universe_id=session.universe_id)
-                console.print(
-                    Text(
-                        f"\n  ✓ Cosechadas {len(cues)} nueva(s) semilla(s) de curiosidad a partir de brechas técnicas.\n",
-                        style="bold green" if len(cues) > 0 else "dim",
-                    )
-                )
-            elif subcmd == "explore":
-                cue_id = parts[2].strip() if len(parts) > 2 else ""
-                console.print(Text("\n  🔍 Explorando autónomamente en CPU Pool (:8082) y SearXNG...", style="bold cyan"))
-                report = curiosity.explore_cue(cue_id) if cue_id else curiosity.explore_next_pending_cue()
-                if report and report.success:
-                    console.print(
-                        Text(
-                            f"\n  ✓ Exploración completada: '{report.topic}'\n"
-                            f"  ✓ Concepto destilado: {report.concept_id} en KùzuDB\n"
-                            f"  ✓ Heurística procedural indexada: {report.heuristic_id} ({report.elapsed_ms:.0f}ms)\n",
-                            style="bold green",
-                        )
-                    )
-                else:
-                    err = report.error if report else "No hay semillas pendientes para explorar."
-                    console.print(Text(f"\n  ℹ {err}\n", style="yellow"))
-            else:
-                cues = session.graph.fetch_curiosity_cues(limit=20)
-                if not cues:
-                    console.print(Text("\n  ℹ No hay semillas de curiosidad registradas. Usa '/curiosity harvest' para cosechar brechas.\n", style="dim"))
-                else:
-                    console.print(Text(f"\n  === Semillas de Curiosidad Epistémica ({len(cues)}) ===", style="bold cyan"))
-                    for cue in cues[:10]:
-                        state_style = "bold green" if cue.get("state") == "RESOLVED" else "bold yellow"
-                        console.print(
-                            Text(
-                                f"  • [{cue.get('state')}] {cue.get('topic')} (prioridad: {cue.get('priority', 0.0):.2f}, dominio: {cue.get('domain')})\n"
-                                f"    Razón: {cue.get('rationale')}\n",
-                                style=state_style,
-                            )
-                        )
-            continue
-        if user_input == "/reflect":
-            _consolidate_session(session, console)
-            continue
-        if user_input in {"/help", "/?"}:
-            print_command_help(console)
-            continue
-        if user_input == "/clear":
-            console.clear()
-            continue
-        if user_input.startswith(("/think:deep", "/think")):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                console.print(
-                    Text(
-                        "\n  usage: /think <problema u objetivo para explorar profundamente>\n"
-                        "  ejemplo: /think ¿cuál es la mejor arquitectura de base de datos para Synap?\n",
-                        style="bold yellow",
-                    )
-                )
-                continue
-            query = parts[1].strip()
-            _run_single_turn(session, query, console, deep_exploration=True)
-            continue
-        if user_input.startswith("/command"):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                console.print(
-                    Text(
-                        "\n  usage: /command <diagnóstico-cli>\n"
-                        "  ejemplos: /command git status  ·  /command df -h  ·  /command free -m  ·  /command nvidia-smi\n",
-                        style="bold yellow",
-                    )
-                )
-                continue
-            cmd = parts[1].strip()
-            _execute_host_command(cmd, console)
-            continue
-        if user_input.startswith("/fork"):
-            parts = user_input.split()
-            if len(parts) < 2:
-                console.print(Text("\n  usage: /fork <new-universe-id> [name]\n", style="bold red"))
-                continue
-            new_id = parts[1]
-            new_name = parts[2] if len(parts) > 2 else f"Session {new_id}"
-            try:
-                session.fork_universe(new_id, new_name)
-            except ValueError as error:
-                console.print(Text(f"\n  {error}\n", style="bold red"))
-                continue
-            console.print(Text(f"\n  ✓ forked into universe {new_id}\n", style="bold green"))
-            continue
-        if user_input == "/stats":
-            console.print()
-            console.print_json(json.dumps(session.get_session_stats(), default=str))
-            console.print()
-            continue
-        if user_input == "/warnings":
-            console.print()
-            prepared = session.last_prepared
-            if prepared is None:
-                console.print(Text("no turn has been executed yet", style="dim"))
-            else:
-                render_warning_banner(prepared.warnings, console)
-            console.print()
-            continue
-        if user_input.startswith("/goal"):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) < 2:
-                console.print(Text("\n  usage: /goal <objective>\n", style="bold yellow"))
-                continue
-            objective = parts[1].strip()
-            goal_res = _execute_goal_command(objective, console, master_url=session.server_url)
-            if goal_res is not None:
-                plan, result = goal_res
-                if result.success and plan.target_dir:
-                    try:
-                        from workspace.indexer import default_workspace_indexer
-
-                        default_workspace_indexer.index_workspace(plan.target_dir)
-                    except Exception:
-                        pass
-                    try:
-                        file_names = ", ".join(t.filename for t in plan.tasks)
-                        session.record_turn(
-                            "SYSTEM",
-                            f"[Objetivo completado: '{plan.topic}'. "
-                            f"Directorio de trabajo activo: {plan.target_dir}. "
-                            f"Archivos generados: {file_names}]",
-                            session.universe_id,
-                        )
-                    except Exception:
-                        pass
+        if outcome is CommandOutcome.HANDLED:
             continue
         _run_single_turn(session, user_input, console)
 

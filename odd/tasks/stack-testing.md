@@ -76,3 +76,8 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   `tests/test_inner_dialogue.py` pins the new contract. Full suite after it:
   all green except the load-flaky `test_reranker.py::test_latency_budget`, which
   passes alone in 0.12 s while the live stack saturates the CPU.
+- **L8** T13: both REPL loops now share one `SlashCommandRouter`; each
+  registers its own commands explicitly. The drift is pinned by tests:
+  gateway-only `/dialectic` and `/dream`, local-only `/warnings`. 11 new tests
+  in `tests/test_cli_command_router.py`; the full suite is 422 passed, `mypy`
+  clean and `ael check --strict` with 0 findings.
