@@ -1,7 +1,7 @@
 import { normalizeForSpeech, splitSpeechChunks } from "./modules/speech.js";
 import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emerging.js";
 import { escapeHtml } from "./modules/markdown.js";
-import { loadSelectedVoice, saveSelectedVoice, speechLanguage } from "./modules/voice-settings.js";
+import { loadSelectedVoice, loadVoices, saveSelectedVoice, speechLanguage } from "./modules/voice-settings.js";
 import { createAudioSession } from "./modules/audio-session.js";
 import { createVisionScanner } from "./modules/vision-scanner.js";
 import { createOrbRenderer } from "./modules/orb-renderer.js";
@@ -50,26 +50,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
 
 
   // Load Voices from Gateway
-  async function loadVoices() {
-    try {
-      const resp = await fetch("/api/audio/voices");
-      const data = await resp.json();
-      if (data && data.voices && data.voices.length) {
-        const preferred = loadSelectedVoice() || data.default || "af_heart";
-        voiceSelect.innerHTML = "";
-        data.voices.forEach(v => {
-          const opt = document.createElement("option");
-          opt.value = v;
-          opt.textContent = "Voz: " + v;
-          if (v === preferred) opt.selected = true;
-          voiceSelect.appendChild(opt);
-        });
-      }
-    } catch (e) {
-      console.warn("Could not load voices", e);
-    }
-  }
-  loadVoices();
+  loadVoices(voiceSelect);
   voiceSelect.addEventListener("change", () => saveSelectedVoice(voiceSelect.value));
 
   // State Transition Manager

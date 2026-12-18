@@ -397,3 +397,9 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   interval cleared) and the DOM-stub harness on both entries. 467 tests:
   466 passed; the reranker latency check is load-sensitive. `mypy` clean,
   `ael` 0 findings.
+- **L46** T14 (next increment): `loadVoices(select)` joined
+  `modules/voice-settings.js` (it reads the persisted voice, the server
+  default and builds the options); voice.js only keeps the call and the change
+  listener. Verified with `node --check`, inline Node assertions (select
+  cleared, options built, the persisted voice wins over the default) and the
+  DOM-stub harness on both entries. 467 passed, `mypy` clean, `ael` 0 findings.

@@ -17,3 +17,22 @@ export function loadSelectedVoice() {
 export function saveSelectedVoice(voice) {
   localStorage.setItem(VOICE_KEY, voice);
 }
+
+export async function loadVoices(select) {
+  try {
+    const resp = await fetch("/api/audio/voices");
+    const data = await resp.json();
+    if (!data || !data.voices || !data.voices.length) return;
+    const preferred = loadSelectedVoice() || data.default || "af_heart";
+    select.innerHTML = "";
+    data.voices.forEach((voice) => {
+      const option = document.createElement("option");
+      option.value = voice;
+      option.textContent = "Voz: " + voice;
+      if (voice === preferred) option.selected = true;
+      select.appendChild(option);
+    });
+  } catch (e) {
+    console.warn("Could not load voices", e);
+  }
+}
