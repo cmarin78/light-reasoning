@@ -897,3 +897,159 @@ def test_vector_index_prunes_dead_concepts(tmp_path: Path) -> None:
         assert "c_superseded" not in reloaded
         assert "c_invalidated" not in reloaded
         assert "c_orphan" not in reloaded
+
+
+# ----------------------------------------------------------------------
+# Lossless extraction at production scale
+# ----------------------------------------------------------------------
+#: Evicted turns seeded per batch: a realistic rolling-buffer spill.
+_LOSSLESS_TURNS = 50
+
+#: Documented per-turn bound of the background extraction (PROJECT_CHARTER.md,
+#: README.md, docs/development/roadmap_and_milestones.md and
+#: docs/architecture/06_phase2_pipeline_implementation.md).
+_PER_TURN_BUDGET_MS = 1500
+
+
+class _StubExtractor(TripleExtractor):
+    """Deterministic extractor: one concept per turn plus a chain of edges.
+
+    It replaces the LLM/heuristic extraction so the pipeline test measures only
+    the pipeline itself (WAL, graph writes, unit of work) and stays offline.
+    """
+
+    def __init__(self, *, fail: bool = False) -> None:
+        super().__init__()
+        self.fail = fail
+        self.calls = 0
+
+    def extract(self, text: str, universe_id: str) -> dict[str, Any]:
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("stub extraction failure")
+        lines = [line for line in text.splitlines() if line.strip()]
+        concepts = [
+            {
+                "id": f"topic_{index}",
+                "name": f"topic {index}",
+                "domain": "stub",
+                "state": "HYPOTHESIS",
+                "penalty_weight": 0.0,
+            }
+            for index in range(len(lines))
+        ]
+        relations = [
+            {
+                "source_id": f"topic_{index}",
+                "target_id": f"topic_{index + 1}",
+                "relation_type": "CORRELATES_WITH",
+                "weight": 0.5,
+            }
+            for index in range(len(lines) - 1)
+        ]
+        return {
+            "task_id": f"stub-{universe_id}",
+            "concepts": concepts,
+            "decisions": [],
+            "relations": relations,
+        }
+
+
+def _seed_turns(count: int) -> list[dict[str, Any]]:
+    """Build ``count`` distinguishable evicted turns."""
+    return [
+        {
+            "id": f"turn-{index}",
+            "role": "USER",
+            "content": f"stub turn {index}",
+            "timestamp": index,
+        }
+        for index in range(count)
+    ]
+
+
+def _pipeline_for(
+    graph: KuzuGraphEngine, wal: EpisodicWAL, extractor: _StubExtractor
+) -> AsyncExtractionPipeline:
+    """A single-worker pipeline with the periodic jobs pushed out of the way."""
+    return AsyncExtractionPipeline(
+        graph,
+        wal,
+        max_workers=1,
+        decay_interval_batches=1000,
+        audit_interval_batches=1000,
+        extractor=extractor,
+    )
+
+
+def test_extraction_is_lossless_at_production_scale(
+    graph: KuzuGraphEngine, wal: EpisodicWAL
+) -> None:
+    """50 evicted turns become concepts and edges within the per-turn budget."""
+    graph.upsert_universe("u-lossless", "lossless", "main", {})
+    pipeline = _pipeline_for(graph, wal, _StubExtractor())
+    pipeline.start()
+    try:
+        pipeline.enqueue_evicted_turns("u-lossless", _seed_turns(_LOSSLESS_TURNS))
+        _drain(pipeline)
+        stats = pipeline.stats()
+    finally:
+        pipeline.shutdown(wait=True)
+
+    check(stats["batches_processed"] == 1, "the batch must be processed")
+    check(stats["batches_failed"] == 0, "no batch may fail")
+    check(stats["turns_processed"] == _LOSSLESS_TURNS, "every turn must be counted")
+    check(
+        stats["concepts_ingested"] == _LOSSLESS_TURNS,
+        "every turn must become a concept",
+    )
+    check(
+        stats["relations_ingested"] == _LOSSLESS_TURNS - 1,
+        "the chained relations must all become edges",
+    )
+    check(
+        len(graph.fetch_ids("Concept")) == _LOSSLESS_TURNS,
+        "the concept set must grow by one per turn",
+    )
+    check(
+        len(graph.fetch_correlation_edges("u-lossless")) == _LOSSLESS_TURNS - 1,
+        "the edge set must grow by the extracted relations",
+    )
+    check(
+        len(wal.fetch_turns("u-lossless", limit=_LOSSLESS_TURNS * 2)) == _LOSSLESS_TURNS,
+        "the raw turns must be written to the WAL",
+    )
+    check(
+        stats["max_turn_latency_ms"] < _PER_TURN_BUDGET_MS,
+        f"per-turn processing took {stats['max_turn_latency_ms']} ms "
+        f"(budget {_PER_TURN_BUDGET_MS} ms)",
+    )
+
+
+def test_extraction_failure_keeps_the_wal(
+    graph: KuzuGraphEngine, wal: EpisodicWAL
+) -> None:
+    """A failing extractor rolls the graph back but never loses the raw turns."""
+    graph.upsert_universe("u-loss", "loss", "main", {})
+    extractor = _StubExtractor(fail=True)
+    pipeline = _pipeline_for(graph, wal, extractor)
+    pipeline.start()
+    try:
+        pipeline.enqueue_evicted_turns("u-loss", _seed_turns(_LOSSLESS_TURNS))
+        _drain(pipeline)
+        stats = pipeline.stats()
+    finally:
+        pipeline.shutdown(wait=True)
+
+    check(extractor.calls >= 2, "the failed batch must be retried once")
+    check(stats["batches_failed"] == 1, "the failure must be counted")
+    check(stats["batches_processed"] == 0, "a failed batch is never processed")
+    check(graph.fetch_ids("Concept") == [], "the graph writes must be rolled back")
+    check(
+        graph.fetch_ids("EpisodicEvent", universe_id="u-loss") == [],
+        "the episodic events must be rolled back with the batch",
+    )
+    check(
+        len(wal.fetch_turns("u-loss", limit=_LOSSLESS_TURNS * 2)) == _LOSSLESS_TURNS,
+        "the WAL must keep every raw turn for the idempotent retry",
+    )

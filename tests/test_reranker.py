@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import statistics
 import sys
 import time
 import urllib.parse
@@ -159,6 +160,53 @@ def test_latency_budget() -> None:
     check(average < 20.0, f"the average latency was {average:.2f} ms (budget 20 ms)")
 
 
+#: The production call site is unbounded (docs/audit/01: "latency budgets are
+#: asserted on the wrong scale"), so the budget is restated at the scale of a
+#: real retrieval pool.
+PRODUCTION_CANDIDATES: Final[int] = 1000
+
+#: Per-candidate budget derived from ``test_latency_budget``: its 30 ms worst
+#: case over 10 candidates is 3.0 ms per candidate. The same expectation
+#: extrapolated to the production pool is 3,000 ms -- not a looser number.
+PER_CANDIDATE_BUDGET_MS: Final[float] = 30.0 / 10.0
+PRODUCTION_BUDGET_MS: Final[float] = PRODUCTION_CANDIDATES * PER_CANDIDATE_BUDGET_MS
+
+
+def _production_pool() -> list[str]:
+    """Build 1,000 synthetic candidates: on-topic snippets mixed with filler."""
+    snippets = [EXACT_SNIPPET, PARTIAL_SNIPPET, GENERIC_SNIPPET, *FILLER_SNIPPETS]
+    return [f"{snippets[index % len(snippets)]} #{index}" for index in range(PRODUCTION_CANDIDATES)]
+
+
+@pytest.mark.load_sensitive
+def test_production_scale_latency_budget() -> None:
+    """1,000 candidates must stay inside the extrapolated 10-candidate budget.
+
+    The small-pool budget is 30 ms worst / 20 ms average over ten candidates,
+    i.e. 3.0 ms worst and 2.0 ms average per candidate. At the production
+    scale of 1,000 candidates that is 3,000 ms worst / 2,000 ms average. The
+    median of five runs is asserted so one scheduler hiccup does not mask a
+    real regression; the samples are reported in the failure message.
+    """
+    reranker = CognitiveReranker()
+    documents = _production_pool()
+    # Warm-up (the first call may pay the model load in the ONNX backend).
+    reranker.rerank(QUERY, documents[:10], top_k=3)
+    samples: list[float] = []
+    for _ in range(5):
+        ranked, elapsed_ms = reranker.rerank_timed(QUERY, documents, top_k=10)
+        check(len(ranked) == 10, "the production pool must still be truncated to top_k")
+        samples.append(elapsed_ms)
+    median = statistics.median(samples)
+    per_candidate = median / PRODUCTION_CANDIDATES
+    check(
+        median < PRODUCTION_BUDGET_MS,
+        f"1,000 candidates took {median:.0f} ms median "
+        f"({per_candidate:.2f} ms/candidate, budget {PER_CANDIDATE_BUDGET_MS:.1f} ms/candidate); "
+        f"samples={[round(sample) for sample in samples]}",
+    )
+
+
 # ----------------------------------------------------------------------
 # web_search integration
 # ----------------------------------------------------------------------
@@ -222,6 +270,7 @@ def main() -> int:
         test_fallback_without_external_dependencies,
         test_fallback_handles_empty_input,
         test_latency_budget,
+        test_production_scale_latency_budget,
         test_web_search_integration,
     )
     for check_call in checks:
