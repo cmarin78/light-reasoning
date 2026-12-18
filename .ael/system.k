@@ -277,7 +277,5 @@ impl.Bind(ref.invariant("dead_ends_are_first_class")) {
 }
 
 impl.Bind(ref.invariant("single_writer_graph")) {
-    unverified = [impl.Gap {
-        reason = "No test exercises concurrent readers and writers on one engine; the suite crashes instead when the goal orchestrator runs after the gateway tests."
-    }]
+    verified_by = [impl.symbol("test_concurrent_readers_never_observe_a_partial_batch")]
 }
