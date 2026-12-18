@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+import json
+from typing import Any, Final, Mapping, Sequence
 
 from .base import GraphPrimitives
 from .bulk import BulkGraphMixin
+
+#: ``Universe`` property that persists the Hebbian co-occurrence baseline.
+#: It lives on the universe node itself so that it is per-universe by
+#: construction and disappears with the universe when it is pruned.
+_HEBBIAN_BASELINE_COLUMN: Final[str] = "hebbian_baseline"
+
+#: Version of the serialized baseline document (a stable JSON envelope).
+_HEBBIAN_BASELINE_VERSION: Final[int] = 1
 
 
 class CorrelationGraphMixin(BulkGraphMixin):
@@ -102,3 +111,97 @@ class CorrelationGraphMixin(BulkGraphMixin):
                 """
             )
         return len(rows)
+
+    # -- Hebbian baseline ----------------------------------------------
+    def load_hebbian_baseline(self, universe_id: str) -> dict[tuple[str, str], int]:
+        """Return the persisted Hebbian baseline of one universe.
+
+        The baseline maps a ``(source_id, target_id)`` correlation pair to the
+        ``co_occurrences`` count observed at the end of the previous decay
+        cycle. A missing, unreadable or corrupt document yields an empty
+        baseline, so the next cycle starts fresh instead of failing.
+        """
+        self._ensure_hebbian_baseline_column()
+        try:
+            rows = self._fetch(
+                f"""
+                MATCH (u:Universe {{id: $universe_id}})
+                RETURN u.{_HEBBIAN_BASELINE_COLUMN}
+                """,
+                {"universe_id": universe_id},
+            )
+        except Exception:
+            return {}
+        if not rows or not rows[0][0]:
+            return {}
+        try:
+            document = json.loads(str(rows[0][0]))
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(document, dict):
+            return {}
+        if document.get("version") != _HEBBIAN_BASELINE_VERSION:
+            return {}
+        entries = document.get("edges")
+        if not isinstance(entries, list):
+            return {}
+        baseline: dict[tuple[str, str], int] = {}
+        for entry in entries:
+            if not isinstance(entry, list) or len(entry) != 3:
+                continue
+            source, target, count = entry
+            if not isinstance(source, str) or not isinstance(target, str):
+                continue
+            try:
+                baseline[(source, target)] = int(count)
+            except (TypeError, ValueError):
+                continue
+        return baseline
+
+    def save_hebbian_baseline(
+        self, universe_id: str, baseline: Mapping[tuple[str, str], int]
+    ) -> None:
+        """Persist the Hebbian baseline of one universe deterministically.
+
+        The entries are sorted by endpoint pair before serialization, so the
+        stored document is byte-stable regardless of the in-memory insertion
+        order of the baseline.
+        """
+        self._ensure_hebbian_baseline_column()
+        document = {
+            "version": _HEBBIAN_BASELINE_VERSION,
+            "edges": [
+                [source, target, int(count)]
+                for (source, target), count in sorted(baseline.items())
+            ],
+        }
+        self._execute(
+            f"""
+            MATCH (u:Universe {{id: $universe_id}})
+            SET u.{_HEBBIAN_BASELINE_COLUMN} = $payload
+            """,
+            {
+                "universe_id": universe_id,
+                "payload": json.dumps(document, sort_keys=True),
+            },
+        )
+
+    def _ensure_hebbian_baseline_column(self) -> None:
+        """Add the baseline column to an existing graph, like other migrations.
+
+        New databases get it on first use and old ones are migrated in place;
+        a failed migration only disables persistence, never the decay cycle.
+        """
+        try:
+            self._fetch(
+                f"MATCH (u:Universe) RETURN u.{_HEBBIAN_BASELINE_COLUMN} LIMIT 1"
+            )
+            return
+        except Exception:
+            pass
+        try:
+            self._execute(
+                f"ALTER TABLE Universe ADD {_HEBBIAN_BASELINE_COLUMN} STRING DEFAULT ''"
+            )
+        except Exception:
+            pass

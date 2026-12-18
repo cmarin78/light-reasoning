@@ -361,6 +361,124 @@ def test_hebbian_decay(graph: KuzuGraphEngine) -> None:
     )
 
 
+def _seed_correlation_pair(
+    graph: KuzuGraphEngine,
+    universe_id: str,
+    source_id: str,
+    target_id: str,
+    weight: float = 0.5,
+) -> None:
+    """Create a universe holding one ``CORRELATES_WITH`` edge."""
+    graph.upsert_universe(universe_id, universe_id, "main", {})
+    graph.upsert_concepts_bulk(
+        [
+            {"id": source_id, "name": source_id, "domain": "t", "state": "HYPOTHESIS"},
+            {"id": target_id, "name": target_id, "domain": "t", "state": "HYPOTHESIS"},
+        ]
+    )
+    graph.link_universe_contains_bulk(universe_id, "Concept", [source_id, target_id])
+    graph.link_concepts_bulk(
+        [{"source_id": source_id, "target_id": target_id, "weight": weight}]
+    )
+
+
+def _correlation_weight(
+    graph: KuzuGraphEngine, universe_id: str, source_id: str, target_id: str
+) -> float:
+    edges = {
+        (str(edge["source_id"]), str(edge["target_id"])): edge
+        for edge in graph.fetch_correlation_edges(universe_id)
+    }
+    return float(edges[(source_id, target_id)]["weight"])
+
+
+def test_hebbian_baseline_is_per_universe(graph: KuzuGraphEngine) -> None:
+    """An interleaved cycle in another universe must not clobber the baseline."""
+    _seed_correlation_pair(graph, "u-alpha", "a_src", "a_dst")
+    _seed_correlation_pair(graph, "u-beta", "b_src", "b_dst")
+    engine = HebbianDecayEngine(graph)
+    now = int(time.time() * 1000)
+
+    engine.decay_cycle("u-alpha", now)
+    engine.decay_cycle("u-beta", now)
+
+    # Co-activate the alpha pair after the beta cycle replaced the (old global)
+    # baseline.
+    graph.link_concepts_bulk([{"source_id": "a_src", "target_id": "a_dst"}])
+    before = _correlation_weight(graph, "u-alpha", "a_src", "a_dst")
+    engine.decay_cycle("u-alpha", now + 1000)
+    after = _correlation_weight(graph, "u-alpha", "a_src", "a_dst")
+
+    check(
+        after > before,
+        "the alpha pair must still earn the Hebbian bonus after a beta cycle",
+    )
+
+
+def test_hebbian_baseline_survives_engine_restart(graph: KuzuGraphEngine) -> None:
+    """A fresh engine (no in-memory state) must reload the saved baseline."""
+    _seed_correlation_pair(graph, "u-restart", "r_src", "r_dst")
+    now = int(time.time() * 1000)
+
+    first = HebbianDecayEngine(graph)
+    first.decay_cycle("u-restart", now)
+    graph.link_concepts_bulk([{"source_id": "r_src", "target_id": "r_dst"}])
+    before = _correlation_weight(graph, "u-restart", "r_src", "r_dst")
+
+    second = HebbianDecayEngine(graph)
+    second.decay_cycle("u-restart", now + 1000)
+    after = _correlation_weight(graph, "u-restart", "r_src", "r_dst")
+
+    check(
+        after > before,
+        "a restarted engine must reload the baseline and reinforce the pair",
+    )
+
+
+def test_hebbian_baseline_roundtrip_is_deterministic(graph: KuzuGraphEngine) -> None:
+    """The stored document is stable regardless of the mapping's order."""
+    graph.upsert_universe("u-roundtrip", "roundtrip", "main", {})
+    graph.save_hebbian_baseline("u-roundtrip", {("b", "c"): 2, ("a", "b"): 1})
+    first = str(
+        graph._fetch(
+            "MATCH (u:Universe {id: $universe_id}) RETURN u.hebbian_baseline",
+            {"universe_id": "u-roundtrip"},
+        )[0][0]
+    )
+    graph.save_hebbian_baseline("u-roundtrip", {("a", "b"): 1, ("b", "c"): 2})
+    second = str(
+        graph._fetch(
+            "MATCH (u:Universe {id: $universe_id}) RETURN u.hebbian_baseline",
+            {"universe_id": "u-roundtrip"},
+        )[0][0]
+    )
+    check(first == second, "the baseline document must be byte-stable")
+    check(
+        graph.load_hebbian_baseline("u-roundtrip") == {("a", "b"): 1, ("b", "c"): 2},
+        "the baseline must round-trip through the graph",
+    )
+
+
+def test_hebbian_baseline_corruption_starts_fresh(graph: KuzuGraphEngine) -> None:
+    """A corrupt persisted baseline is ignored instead of failing the cycle."""
+    _seed_correlation_pair(graph, "u-corrupt", "c_src", "c_dst")
+    now = int(time.time() * 1000)
+    engine = HebbianDecayEngine(graph)
+    engine.decay_cycle("u-corrupt", now)
+
+    graph._execute(
+        "MATCH (u:Universe {id: $universe_id}) SET u.hebbian_baseline = $payload",
+        {"universe_id": "u-corrupt", "payload": "{not valid json"},
+    )
+
+    restarted = HebbianDecayEngine(graph)
+    summary = restarted.decay_cycle("u-corrupt", now + 1000)
+    check(
+        summary["updated_edges"] == 1,
+        "a corrupt baseline must not stop the decay cycle",
+    )
+
+
 # ----------------------------------------------------------------------
 # Async pipeline
 # ----------------------------------------------------------------------
