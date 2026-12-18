@@ -23,7 +23,7 @@ from typing import Any, Final, Mapping
 
 import numpy as np
 
-from storage.kuzu_graph import KuzuGraphEngine
+from storage.ports import GraphStore
 from storage.vector_index import VectorIndex
 
 __all__ = ["CrossUniverseBridge", "CANONICAL_ALIASES", "canonical_key"]
@@ -90,7 +90,7 @@ class CrossUniverseBridge:
 
     def __init__(
         self,
-        kuzu_engine: KuzuGraphEngine,
+        kuzu_engine: GraphStore,
         vector_index: VectorIndex,
         similarity_threshold: float = 0.92,
     ) -> None:

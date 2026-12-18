@@ -33,8 +33,8 @@ from storage.kuzu_graph import (
     STATE_CURIOUS_PENDING,
     STATE_CURIOUS_RESOLVED,
     STATE_VALIDATED,
-    KuzuGraphEngine,
 )
+from storage.ports import GraphStore
 from storage.procedural_memory import ProceduralMemoryEngine
 
 logger = logging.getLogger("synap.reasoning.curiosity")
@@ -112,7 +112,7 @@ class CuriosityEngine:
 
     def __init__(
         self,
-        graph: KuzuGraphEngine,
+        graph: GraphStore,
         procedural: ProceduralMemoryEngine | None = None,
         worker_url: str = DEFAULT_CURIOUS_WORKER_URL,
         model: str = DEFAULT_CURIOUS_MODEL,

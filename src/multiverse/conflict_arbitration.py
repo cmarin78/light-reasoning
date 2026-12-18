@@ -24,7 +24,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Final, Mapping
 
-from storage.kuzu_graph import KuzuGraphEngine
+from storage.ports import GraphStore
 
 __all__ = ["ConflictArbitrator", "EvidenceTier", "ASSERTION_CONTRACT"]
 
@@ -74,7 +74,7 @@ class EvidenceTier(Enum):
 class ConflictArbitrator:
     """Resolves contradictory assertions between universes."""
 
-    def __init__(self, kuzu_engine: KuzuGraphEngine) -> None:
+    def __init__(self, kuzu_engine: GraphStore) -> None:
         self.kuzu_engine = kuzu_engine
 
     # ------------------------------------------------------------------

@@ -41,6 +41,7 @@ from pipeline.triple_extractor import TripleExtractor
 from retrieval.reranker import CognitiveReranker, lexical_score
 from storage.episodic_log import EpisodicWAL
 from storage.kuzu_graph import KuzuGraphEngine
+from storage.ports import GraphStore
 from storage.procedural_memory import ProceduralMemoryEngine
 from storage.vector_index import VectorIndex
 
@@ -489,7 +490,7 @@ class ChatSession:
             else f"local:{type(self.embedder).__name__}"
         )
         self.reranker = CognitiveReranker()
-        self.graph = KuzuGraphEngine(db_path)
+        self.graph: GraphStore = KuzuGraphEngine(db_path)
         self.vector_index = VectorIndex(dimensions=EMBEDDING_DIMENSIONS, capacity=100_000)
         self._vector_index_path = f"{os.path.abspath(db_path)}.usearch"
         self._embedder_tag_path = f"{self._vector_index_path}.embedder"

@@ -11,7 +11,8 @@ import logging
 from collections import defaultdict
 from typing import Any, Final, Mapping, Sequence
 
-from storage.kuzu_graph import STATE_FAILED_DEAD_END, KuzuGraphEngine
+from storage.kuzu_graph import STATE_FAILED_DEAD_END
+from storage.ports import GraphStore
 from reasoning.rules import (
     Fact,
     InferenceResult,
@@ -260,7 +261,7 @@ class DeterministicRuleEngine:
     # KùzuDB Graph Integration
     # ------------------------------------------------------------------
     def sync_from_kuzu(
-        self, kuzu_engine: KuzuGraphEngine, universe_id: str | None = None
+        self, kuzu_engine: GraphStore, universe_id: str | None = None
     ) -> int:
         """Ingest nodes and edges from KùzuDB into working memory as ground facts.
 
@@ -340,7 +341,7 @@ class DeterministicRuleEngine:
         return added
 
     def apply_to_kuzu(
-        self, kuzu_engine: KuzuGraphEngine, universe_id: str | None = None
+        self, kuzu_engine: GraphStore, universe_id: str | None = None
     ) -> list[InferenceResult]:
         """Sync from KùzuDB, run forward chaining, and write back state mutations.
 

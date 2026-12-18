@@ -21,7 +21,7 @@ import math
 import threading
 from typing import Any, Final, Mapping
 
-from storage.kuzu_graph import KuzuGraphEngine
+from storage.ports import GraphStore
 
 __all__ = ["HebbianDecayEngine", "updated_weight", "MS_PER_HOUR"]
 
@@ -61,7 +61,7 @@ class HebbianDecayEngine:
 
     def __init__(
         self,
-        kuzu_engine: KuzuGraphEngine,
+        kuzu_engine: GraphStore,
         default_lambda: float = 0.015,
         alpha: float = 0.12,
         prune_threshold: float = 0.01,

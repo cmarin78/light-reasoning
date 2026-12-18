@@ -29,10 +29,8 @@ from typing import Any, Final, Mapping, Protocol, Sequence
 
 from mcp.tools.record_dead_end import record_dead_end
 from mcp.tools.web_search import web_search
-from storage.kuzu_graph import (
-    STATE_VALIDATED,
-    KuzuGraphEngine,
-)
+from storage.kuzu_graph import STATE_VALIDATED
+from storage.ports import GraphStore
 
 logger = logging.getLogger("synap.reasoning.inner_dialogue")
 
@@ -108,7 +106,11 @@ class MultiverseSessionProtocol(Protocol):
     """Protocol for session objects supporting universe forking and turn recording."""
 
     universe_id: str
-    graph: KuzuGraphEngine
+
+    @property
+    def graph(self) -> GraphStore:
+        """The cognitive graph this session reasons over."""
+        ...
 
     def fork_universe(self, new_universe_id: str, new_name: str) -> str:
         ...

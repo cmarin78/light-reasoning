@@ -81,3 +81,11 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   gateway-only `/dialectic` and `/dream`, local-only `/warnings`. 11 new tests
   in `tests/test_cli_command_router.py`; the full suite is 422 passed, `mypy`
   clean and `ael check --strict` with 0 findings.
+- **L9** T3: `storage.ports.GraphStore` now declares the graph surface the
+  cognitive consumers use, and the multiverse, the extraction pipeline, the
+  session and the reasoning engines depend on that port instead of the concrete
+  `KuzuGraphEngine`. The Kùzu adapter still satisfies it structurally (anchored
+  by `self.graph: GraphStore = KuzuGraphEngine(...)`), and
+  `tests/test_storage_ports.py` fails if the protocol gains a member the
+  adapter lacks. Suite: 423 passed, 77.67% coverage, `mypy` clean, `ael` 0
+  findings.

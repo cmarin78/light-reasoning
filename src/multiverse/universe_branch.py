@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 from typing import Any, Final
 
-from storage.kuzu_graph import KuzuGraphEngine
+from storage.ports import GraphStore
 
 __all__ = ["UniverseBranch", "UNIVERSE_METADATA_KEYS"]
 
@@ -36,7 +36,7 @@ class UniverseBranch:
         name: str,
         parent_universe_id: str | None = None,
         *,
-        engine: KuzuGraphEngine | None = None,
+        engine: GraphStore | None = None,
         created_at: int | None = None,
     ) -> None:
         if not universe_id:
@@ -59,7 +59,7 @@ class UniverseBranch:
     # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
-    def _persist(self, engine: KuzuGraphEngine) -> None:
+    def _persist(self, engine: GraphStore) -> None:
         """Create the ``Universe`` node of this branch."""
         metadata: dict[str, Any] = {"created_at": self.created_at}
         if self.parent_universe_id is not None:

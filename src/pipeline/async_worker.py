@@ -23,7 +23,7 @@ import duckdb
 
 from reasoning.engine import DeterministicRuleEngine
 from storage.episodic_log import EpisodicWAL
-from storage.kuzu_graph import KuzuGraphEngine
+from storage.ports import GraphStore
 
 from .hebbian_decay import HebbianDecayEngine
 from .triple_extractor import TripleExtractor
@@ -64,7 +64,7 @@ class AsyncExtractionPipeline:
 
     def __init__(
         self,
-        kuzu_engine: KuzuGraphEngine,
+        kuzu_engine: GraphStore,
         episodic_wal: EpisodicWAL,
         max_workers: int = DEFAULT_MAX_WORKERS,
         queue_size: int = DEFAULT_QUEUE_SIZE,

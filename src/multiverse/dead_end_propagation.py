@@ -19,7 +19,7 @@ import time
 import unicodedata
 from typing import Any, Final
 
-from storage.kuzu_graph import KuzuGraphEngine
+from storage.ports import GraphStore
 
 __all__ = ["DeadEndPropagator", "DEAD_END_MARKER", "DEAD_END_STATE"]
 
@@ -33,7 +33,7 @@ DEAD_END_MARKER: Final[str] = "⚠️ KNOWN DEAD-END"
 class DeadEndPropagator:
     """Records failures globally and warns other universes about them."""
 
-    def __init__(self, kuzu_engine: KuzuGraphEngine) -> None:
+    def __init__(self, kuzu_engine: GraphStore) -> None:
         self.kuzu_engine = kuzu_engine
 
     # ------------------------------------------------------------------
