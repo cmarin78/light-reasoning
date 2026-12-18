@@ -158,8 +158,10 @@ def register_chat_routes(app: FastAPI, session_manager: SessionManager) -> None:
                         from workspace.indexer import default_workspace_indexer
 
                         default_workspace_indexer.index_workspace(plan.target_dir)
-                    except Exception:
-                        pass
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        logger.warning(
+                            "the workspace index of the goal target failed: %s", exc
+                        )
                     # Post-mortem: the goal that just succeeded is a completed
                     # trajectory, so its lessons are consolidated into the
                     # procedural memory of the engine.
@@ -325,8 +327,10 @@ def register_chat_routes(app: FastAPI, session_manager: SessionManager) -> None:
                     user_id=clean_user.lower().replace(" ", "_"),
                     universe_id=target_universe,
                 )
-            except Exception:
-                pass
+            except (RuntimeError, ValueError, TypeError, KeyError) as exc:
+                # Recognition is an optional side-write: never fail the turn,
+                # but never hide the failure either.
+                logger.debug("could not record user recognition: %s", exc)
 
         if not anonymous:
             # 1. Process and persist any behavioral feedback / mandates given by the user

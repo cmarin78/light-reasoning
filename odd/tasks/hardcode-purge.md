@@ -54,18 +54,18 @@ so it works the same wherever it is installed and whoever uses it. Branch
 
 ### P3 - grounding
 
-- [ ] **T16** No asyncio special case in the stdlib grounder.
+- [x] **T16** No asyncio special case in the stdlib grounder.
 - [ ] **T17** Generic year stripping in the search query.
 - [ ] **T18** Audit success-reporting fallbacks without evidence.
-- [ ] **T19** No silent bare excepts (`reasoning/engine.py`, `routes/chat.py`,
+- [x] **T19** No silent bare excepts (`reasoning/engine.py`, `routes/chat.py`,
       `cli/prompt.py`).
 
 ### P4 - debt and guards
 
-- [ ] **T20** `context_assembler.py`: remove the unused constant and dead
+- [x] **T20** `context_assembler.py`: remove the unused constant and dead
       helper, correct the 60k/52k docstrings to 32k.
 - [ ] **T21** Named thresholds in `guards.py`.
-- [ ] **T22** Permanent invariant tests (no person/hardware/year in prompts,
+- [x] **T22** Permanent invariant tests (no person/hardware/year in prompts,
       no absolute paths, fragments, `SYNAP_TZ`).
 
 ## Log
@@ -116,3 +116,44 @@ so it works the same wherever it is installed and whoever uses it. Branch
     the server/worker/gateway state files use it. The graph and its WAL stay in
     `./data` because the gateway and storage defaults open that exact path;
     `SYNAP_STATE_DIR=./data` restores the old repository-local layout.
+- **L7** T16/T19/T20/T22 evidence:
+  - T16: `MODULE_ALTERNATIVES` maps module -> real alternative APIs;
+    `GroundingFinding.alternatives` is `MODULE_ALTERNATIVES.get(module, "")`,
+    so no branch compares a module name. Behaviour is identical for
+    `asyncio` and falls back to "las APIs reales de <module>" elsewhere.
+  - T19: the five `except Exception: pass` in `sync_from_kuzu` now catch
+    `(RuntimeError, ValueError, TypeError, KeyError, IndexError)` and log at
+    debug; `routes/chat.goal`'s workspace index and recognition write, and
+    `cli/prompt.py`'s prompt-session construction, do the same (recognition at
+    debug, the others at warning/debug) while keeping the deliberate
+    fail-open. Kùzu errors are `RuntimeError` (verified against kuzu 0.11.3).
+  - T20: `TOTAL_CONTEXT_TOKENS` (unreferenced) and `_fit_rows` (uncalled) are
+    deleted; the module docstring and `validate_budget` now say 32k instead of
+    60k/52k.
+  - T22: `tests/test_prompt_invariants.py` (13 cases) pins: no person-name
+    claim and no previously hardcoded name in the manifest/grounding/experience
+    fragments; no hardware designator or GB capacity; no four-digit year; no
+    absolute user path under `src/`; `SYNAP_TZ` drives the anchor offset
+    (`Asia/Tokyo` -> `UTC+09:00`, `UTC` -> `UTC+00:00`, Buenos Aires ->
+    `UTC-03:00`) and an unknown zone falls back instead of raising.
+- **L8** T18 audit (complete, findings reported; none fixed because every
+  offender is outside the delegated edit surfaces):
+  - `mcp/tools/record_dead_end.py:194`: the session-less fallback returns
+    `status: success` although nothing was persisted ("registered" is only a
+    message). `tests/test_mcp.py::test_record_dead_end_tool_standalone` asserts
+    that success, so a fix needs a decision about the API contract.
+  - `reasoning/curiosity_engine.py:352`: `success=True` even when
+    `concept_id` and `heuristic_id` are both `None`; worse, when search
+    evidence exists but the worker synthesis fails, lines 275-290 fabricate a
+    concept/heuristic from the topic and persist the concept as
+    `STATE_VALIDATED`.
+  - `mcp/tools/spawn_subagent.py:226`: reports success with `result=""` when
+    the worker returns no choices/content.
+  - `mcp/tools/deep_reasoning.py:102`: reports success with an empty
+    `solution` when both `content` and `reasoning_content` are empty.
+  - Audited and found evidence-backed (no change needed): `mcp/tools/ocr.py`,
+    `mcp/tools/git_tool.py`, `mcp/tools/host_cli.py`,
+    `mcp/tools/docker_sandbox.py`, `workspace/indexer.py`,
+    `workspace/indexing/ingestion.py`, `gateway/routes/workspace.py`,
+    `reasoning/goal_orchestrator.py:889` (`success=verification.passed`),
+    `gateway/routes/chat.py:189` (propagates `res.success`).

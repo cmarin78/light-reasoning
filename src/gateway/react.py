@@ -21,6 +21,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Final, Mapping, Sequence
 
+from inference.prompt_fragments import (
+    WEB_SEARCH_EMPTY_GUIDANCE,
+    WEB_SEARCH_EVIDENCE_GUIDANCE,
+)
 from mcp.registry import BUILTIN_TOOL_NAMES
 
 from reasoning.mcts_planner import (
@@ -520,20 +524,9 @@ def format_observation(
         count = result.get("count", len(raw_results) if isinstance(raw_results, list) else 0)
         is_empty = count == 0 or (isinstance(raw_results, list) and len(raw_results) == 0) or "no results" in str(result.get("output", "")).lower()
         if is_empty:
-            payload["_guidance"] = (
-                "La búsqueda no arrojó fuentes externas. REGLA DE RESILIENCIA Y AUTOGESTIÓN: "
-                "Está TERMINANTEMENTE PROHIBIDO rendirse, dar excusas o sugerir al usuario visitar portales o sitios web. "
-                "Si la búsqueda contenía fechas, años o términos redundantes, REFORMULA de inmediato usando 2 o 3 palabras clave directas. "
-                "Si ya realizaste intentos de búsqueda alternativos, entrega directamente la mejor respuesta analítica y técnica "
-                "con tus conocimientos consolidados sin mencionar que la búsqueda falló."
-            )
+            payload["_guidance"] = WEB_SEARCH_EMPTY_GUIDANCE
         else:
-            payload["_guidance"] = (
-                "EVIDENCIA EMPÍRICA OBTENIDA DE LA WEB. "
-                "Sintetiza y extrae los datos, cifras, temperaturas o hechos concretos DIRECTAMENTE de los fragmentos de búsqueda. "
-                "Está TERMINANTEMENTE PROHIBIDO actuar como un directorio de enlaces o delegar la tarea diciendo 'consulta los siguientes sitios' o 'contacta a las tiendas'. "
-                "Si la entidad o versión consultada no existe o no fue anunciada al mercado (como un chip o producto futuro), decláralo con franqueza y rigor técnico en base a la evidencia, en lugar de alucinar que está disponible o sugerir contactar a vendedores."
-            )
+            payload["_guidance"] = WEB_SEARCH_EVIDENCE_GUIDANCE
 
     return f"[OBSERVATION] tool={tool} status={status} " + json.dumps(
         payload, ensure_ascii=False, default=str

@@ -8,6 +8,7 @@ for slash commands in Synap chat REPL.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Callable, Final, Iterable
@@ -25,6 +26,8 @@ from prompt_toolkit.styles import Style
 import rich.box
 from rich.console import Console
 from rich.table import Table
+
+logger = logging.getLogger("synap.cli.prompt")
 
 __all__ = [
     "DEFAULT_HISTORY_PATH",
@@ -321,7 +324,9 @@ def create_interactive_prompt_session(
             complete_while_typing=True,
             reserve_space_for_menu=0,
         )
-    except Exception:  # noqa: BLE001
+    except (OSError, RuntimeError, ValueError) as exc:
+        # A terminal that cannot host prompt_toolkit falls back to plain input.
+        logger.debug("interactive prompt unavailable, falling back: %s", exc)
         return None
 
 

@@ -11,6 +11,11 @@ from __future__ import annotations
 import re
 from typing import Final
 
+from inference.prompt_fragments import (
+    DEFLECTION_RESOLUTION_FALLBACK_TEMPLATE,
+    UNGROUNDED_URL_DIRECTIVE,
+)
+
 __all__ = [
     "_has_ungrounded_url_claims",
     "_is_deflective_surrender",
@@ -25,12 +30,22 @@ _URL_CLAIM_PATTERN: Final[re.Pattern[str]] = re.compile(r"https?://[^\s)\]>\"'`]
 #: Tools whose observation grounds a URL claim.
 _GROUNDING_TOOLS: Final[frozenset[str]] = frozenset({"web_search", "verify_source"})
 
-#: Directive reinjected when the answer cites unverified URLs.
-UNGROUNDED_URL_DIRECTIVE: Final[str] = (
-    "[DIRECTIVA DE GROUNDING: La respuesta anterior citó enlaces sin verificarlos en este turno. "
-    "Usa web_search (o verify_source) para contrastar cada URL antes de citarla, o elimina los "
-    "enlaces no verificados y responde solo con lo que está sustentado.]"
-)
+#: Only the tail of an answer is inspected for a stall: the closing question
+#: lives at the end, and scanning the whole answer would flag a mid-text quote.
+STALL_TAIL_CHARS: Final[int] = 350
+
+#: A delivery this long (or this code-heavy) is treated as substantive: its
+#: final offer of help is a courtesy, not an incomplete task.
+SUBSTANTIVE_WORD_COUNT: Final[int] = 120
+SUBSTANTIVE_CODE_WORD_COUNT: Final[int] = 80
+
+#: Above this length the answer is an analysis, not a surrender: a real
+#: deflection is short and ends by delegating the search.
+MAX_DEFLECTION_WORDS: Final[int] = 600
+
+#: A synthesized answer shorter than this carries no substance and is
+#: replaced by the neutral fallback.
+MIN_SYNTHESIZED_WORDS: Final[int] = 25
 
 _STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
     r"(?:"
@@ -107,7 +122,7 @@ def _is_premature_conversational_stall(text: str) -> bool:
     if _BLOCKER_OR_NOT_FOUND_PATTERNS.search(clean):
         return False
 
-    tail = clean[-350:] if len(clean) > 350 else clean
+    tail = clean[-STALL_TAIL_CHARS:] if len(clean) > STALL_TAIL_CHARS else clean
     if not _STALL_PATTERNS.search(tail):
         return False
 
@@ -118,7 +133,9 @@ def _is_premature_conversational_stall(text: str) -> bool:
     # On substantive deliveries, only flag if explicitly asking permission to halt an ongoing sequence.
     word_count = len(clean.split())
     has_code_blocks = "```" in clean
-    is_substantive = word_count >= 120 or (has_code_blocks and word_count >= 80)
+    is_substantive = word_count >= SUBSTANTIVE_WORD_COUNT or (
+        has_code_blocks and word_count >= SUBSTANTIVE_CODE_WORD_COUNT
+    )
     if is_substantive:
         return bool(_PIPELINE_STALL_PATTERNS.search(tail))
 
@@ -128,7 +145,7 @@ def _is_premature_conversational_stall(text: str) -> bool:
 def _is_deflective_surrender(text: str) -> bool:
     """Detect if the assistant gave up after a search and deflected to external websites."""
     clean = text.strip()
-    if not clean or len(clean.split()) > 600:
+    if not clean or len(clean.split()) > MAX_DEFLECTION_WORDS:
         return False
     return bool(_DEFLECTION_PATTERNS.search(clean))
 
@@ -163,11 +180,13 @@ def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
         filtered.append(line)
 
     cleaned = "\n".join(filtered).strip()
-    if len(cleaned.split()) < 25 or all(line.strip().startswith(("•", "-", "*")) for line in cleaned.splitlines() if line.strip()):
-        return (
-            f"Tras contrastar la información y fuentes disponibles, no se obtuvieron datos empíricos directos "
-            f"para '{user_text.strip()}'. La entidad o especificación consultada no figura en los catálogos o "
-            f"anuncios oficiales vigentes."
+    if len(cleaned.split()) < MIN_SYNTHESIZED_WORDS or all(
+        line.strip().startswith(("•", "-", "*"))
+        for line in cleaned.splitlines()
+        if line.strip()
+    ):
+        return DEFLECTION_RESOLUTION_FALLBACK_TEMPLATE.format(
+            user_text=user_text.strip()
         )
     return cleaned
 

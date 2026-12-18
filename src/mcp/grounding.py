@@ -93,8 +93,12 @@ GROUNDING_DIRECTIVE_TEMPLATE: Final[str] = (
     "utilice.]"
 )
 
-#: Alternatives proposed for a fictional symbol, per module family.
-_ASYNC_ALTERNATIVES: Final[str] = "asyncio.gather() o asyncio.TaskGroup()"
+#: Alternatives proposed for a fictional symbol, keyed by module. A module
+#: without an entry falls back to "las APIs reales de <module>" in the
+#: directive, so the grounder never needs a branch per module family.
+MODULE_ALTERNATIVES: Final[dict[str, str]] = {
+    "asyncio": "asyncio.gather() o asyncio.TaskGroup()",
+}
 
 #: Maximum characters scanned in an answer for dotted references.
 MAX_SCAN_CHARS: Final[int] = 4_000
@@ -200,9 +204,7 @@ class StdlibGrounder:
                     module=module,
                     symbol=symbol,
                     exists=exists,
-                    alternatives=(
-                        _ASYNC_ALTERNATIVES if module == "asyncio" else ""
-                    ),
+                    alternatives=MODULE_ALTERNATIVES.get(module, ""),
                 )
             )
             if len(findings) >= limit:

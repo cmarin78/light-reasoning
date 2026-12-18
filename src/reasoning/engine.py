@@ -304,16 +304,18 @@ class DeterministicRuleEngine:
             for row in kuzu_engine.fetch_query(act_query):
                 did, cid, weight = str(row[0]), str(row[1]), float(row[2])
                 self.add_fact(Fact.create("Activates", did, cid, weight=weight))
-        except Exception:
-            pass
+        except (RuntimeError, ValueError, TypeError, KeyError, IndexError) as exc:
+            # Optional enrichment: a missing relation table must not abort the
+            # sync, but the failure stays observable instead of silent.
+            logger.debug("could not ingest ACTIVATES relations: %s", exc)
 
         # 4. Ingest SUPERSEDES
         sup_query = "MATCH (d1:Decision)-[s:SUPERSEDES]->(d2:Decision) RETURN d1.id, d2.id"
         try:
             for row in kuzu_engine.fetch_query(sup_query):
                 self.add_fact(Fact.create("Supersedes", str(row[0]), str(row[1])))
-        except Exception:
-            pass
+        except (RuntimeError, ValueError, TypeError, KeyError, IndexError) as exc:
+            logger.debug("could not ingest SUPERSEDES relations: %s", exc)
 
         # 5. Ingest CORRELATES_WITH
         corr_query = "MATCH (c1:Concept)-[r:CORRELATES_WITH]->(c2:Concept) RETURN c1.id, c2.id, r.weight"
@@ -321,8 +323,8 @@ class DeterministicRuleEngine:
             for row in kuzu_engine.fetch_query(corr_query):
                 c1, c2, w = str(row[0]), str(row[1]), float(row[2])
                 self.add_fact(Fact.create("CorrelatesWith", c1, c2, weight=w))
-        except Exception:
-            pass
+        except (RuntimeError, ValueError, TypeError, KeyError, IndexError) as exc:
+            logger.debug("could not ingest CORRELATES_WITH relations: %s", exc)
 
         # 6. Ingest Procedural Recipes
         try:
@@ -333,8 +335,8 @@ class DeterministicRuleEngine:
             rec_edges = "MATCH (r:Recipe)-[o:OPERATES_ON]->(c:Concept) RETURN r.id, c.id"
             for row in kuzu_engine.fetch_query(rec_edges):
                 self.add_fact(Fact.create("OperatesOn", str(row[0]), str(row[1])))
-        except Exception:
-            pass
+        except (RuntimeError, ValueError, TypeError, KeyError, IndexError) as exc:
+            logger.debug("could not ingest procedural recipes: %s", exc)
 
         added = len(self._working_memory) - initial_count
         logger.debug("Synced %d ground facts from KùzuDB", added)

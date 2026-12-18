@@ -35,6 +35,10 @@ POOL_MULTIPLIER: Final[int] = 3
 MIN_POOL_SIZE: Final[int] = 10
 MAX_POOL_SIZE: Final[int] = 15
 
+#: A four-digit calendar year. Matching the shape instead of listing the
+#: current years keeps the distillation correct as the clock advances.
+_YEAR_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"^(?:19|20)\d{2}$")
+
 #: The cross-encoder is loaded once and shared by every call.
 _RERANKER: Final[CognitiveReranker] = CognitiveReranker()
 
@@ -360,11 +364,16 @@ def web_search(
             if not pool:
                 # 1. Distill noise words & years and retry SearXNG once
                 noise_words = {
-                    "2026", "2025", "2024", "2023", "hoy", "actual", "actualmente",
+                    "hoy", "actual", "actualmente",
                     "como", "cómo", "cuanto", "cuánto", "donde", "dónde", "que", "qué",
                     "en", "el", "la", "los", "las", "un", "una", "de", "del", "por", "para", "con",
                 }
-                words = [w for w in re.split(r"\s+", clean_query) if w.lower().strip("?,.!") not in noise_words]
+
+                def _is_noise(word: str) -> bool:
+                    token = word.lower().strip("?,.!")
+                    return token in noise_words or bool(_YEAR_TOKEN_PATTERN.match(token))
+
+                words = [w for w in re.split(r"\s+", clean_query) if not _is_noise(w)]
                 distilled = " ".join(words).strip()
                 if distilled and distilled.lower() != clean_query.lower() and len(words) >= 2:
                     try:

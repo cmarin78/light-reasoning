@@ -31,6 +31,11 @@ from typing import Any, AsyncGenerator, Final, Mapping, Protocol, Sequence
 from pipeline.eviction_monitor import HeuristicTokenCounter, TokenCounter
 
 from .context_assembler import prefix_digest
+from .prompt_fragments import (
+    GENERAL_KNOWLEDGE_GUIDELINE,
+    SYNTHESIS_REMINDER,
+    TOOL_GROUNDING_RULE_TEMPLATE,
+)
 
 __all__ = [
     "InferenceClient",
@@ -259,12 +264,7 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
     guidelines: list[str] = []
     if search_tool:
         guidelines.append(
-            f"MANDATORY GROUNDING RULE: Whenever the user asks about a software project, open-source alternative, "
-            f"documentation, repository, or installation/deployment steps (including follow-up questions like "
-            f"'y acerca de X?', 'que alternativas hay?', or 'como puedo hacer una prueba de concepto de X?') "
-            f"and its verified URLs or commands are NOT already present in an [OBSERVATION] in this conversation, "
-            f"you MUST call `{search_tool}` FIRST before answering. NEVER guess URLs, GitHub orgs/repos, Docker images, "
-            f"or CLI commands from memory, and NEVER list plain-text bullet items under 'enlaces' without a verified URL."
+            TOOL_GROUNDING_RULE_TEMPLATE.format(search_tool=search_tool)
         )
 
     action_rules: list[str] = []
@@ -283,11 +283,7 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
             + "\n".join(action_rules)
         )
 
-    guidelines.append(
-        "For general knowledge, mathematics, physical laws, or encyclopedic definitions "
-        "(such as algebra, Maxwell equations, gradient vector, biological terms), answer directly "
-        "from internal knowledge without calling tools, unless the user explicitly requests live data, URLs, or web searching."
-    )
+    guidelines.append(GENERAL_KNOWLEDGE_GUIDELINE)
 
     block = (
         "\n[AVAILABLE TOOLS]\n"
@@ -316,12 +312,7 @@ def _inject_tool_catalog(prompt: str, tools: Sequence[Mapping[str, Any]]) -> str
     assistant_tail = "<|im_end|>\n<|im_start|>assistant\n"
     if assistant_tail in injected:
         if _last_turn_is_tool_observation(injected):
-            recency_reminder = (
-                "\n\n[SYNTHESIS REMINDER: Base your answer on the [OBSERVATION] above. "
-                "When listing links, ONLY use exact `[Title](URL)` markdown links whose URL "
-                "is verified in `[OBSERVATION]`. Never invent URLs, repositories, or "
-                "unverified package/CLI registries.]"
-            )
+            recency_reminder = SYNTHESIS_REMINDER
         else:
             recency_parts: list[str] = []
             if write_tool or exec_tool:

@@ -404,6 +404,7 @@ class GoalOrchestrator(PlanningMixin, VerificationMixin):
         """GPU Master audits the current chapter draft and formulates refined directives."""
         words = len(current_content.split())
         deficit = max(0, task.min_words - words)
+        profile = plan.profile()
 
         audit_payload = {
             "model": MAIN_MODEL,
@@ -412,8 +413,10 @@ class GoalOrchestrator(PlanningMixin, VerificationMixin):
                     "role": "system",
                     "content": (
                         "Eres el Auditor y Revisor Académico Principal. Analiza el borrador del capítulo "
-                        "y genera directivas concretas de profundización matemática, demostraciones y ejercicios "
-                        "para que los redactores lo amplíen hasta cumplir con el rigor y extensión requeridos."
+                        f"y genera directivas concretas de profundización para una obra de perfil "
+                        f"«{profile.label}». Las directivas deben pedir el rigor, la evidencia y la "
+                        "extensión que ese perfil exige, para que los redactores amplíen el capítulo "
+                        "hasta cumplir el objetivo."
                     ),
                 },
                 {
@@ -422,7 +425,7 @@ class GoalOrchestrator(PlanningMixin, VerificationMixin):
                         f"Capítulo: '{task.title}' de la obra sobre {plan.topic}.\n"
                         f"Palabras actuales: {words}. Meta requerida: {task.min_words} palabras (déficit: {deficit} palabras).\n\n"
                         f"Borrador actual:\n```markdown\n{current_content[:1500]}...\n```\n\n"
-                        f"Genera directivas de refinamiento pedagógico y matemático concretas para este capítulo."
+                        f"Genera directivas de refinamiento pedagógico concretas para este capítulo."
                     ),
                 },
             ],
@@ -448,11 +451,7 @@ class GoalOrchestrator(PlanningMixin, VerificationMixin):
             pass
 
         if not refined_directive:
-            refined_directive = (
-                f"- Ampliar las demostraciones formales de los teoremas centrales con notación rigurosa en LaTeX.\n"
-                f"- Añadir al menos 4 ejercicios prácticos y teóricos resueltos de forma exhaustiva paso a paso.\n"
-                f"- Incorporar análisis asintótico, interpretaciones geométricas y aplicaciones computacionales en ingeniería."
-            )
+            refined_directive = self._profile_refinement_directive(profile)
 
         worker_prompt = (
             f"Eres un autor académico senior especializado en {plan.topic}.\n"
@@ -462,10 +461,39 @@ class GoalOrchestrator(PlanningMixin, VerificationMixin):
             f"DIRECTIVAS DEL AUDITOR PRINCIPAL (GPU MASTER):\n"
             f"{refined_directive}\n\n"
             f"MISIÓN:\n"
-            f"Redacta el contenido de la sección avanzada con definiciones formales, demostraciones completas "
-            f"y ejercicios resueltos paso a paso con LaTeX. Entrega directamente el texto en formato Markdown."
+            f"Redacta el contenido de la sección avanzada siguiendo el perfil «{profile.label}»: "
+            f"definiciones precisas, desarrollo completo y ejercicios resueltos paso a paso. "
+            f"Entrega directamente el texto en formato Markdown."
         )
         return worker_prompt
+
+    @staticmethod
+    def _profile_refinement_directive(profile: DomainProfile) -> str:
+        """Return the generic expansion directive of a domain profile.
+
+        It replaces the former math-book template: a profile only asks for the
+        evidence its own discipline values, so a software or humanities plan
+        never receives a mathematical formalism it does not belong to.
+        """
+        directives: list[str] = [
+            "- Ampliar el desarrollo con definiciones precisas y ejemplos resueltos paso a paso."
+        ]
+        if profile.requires_math:
+            directives.append(
+                "- Incorporar demostraciones formales con notación rigurosa en LaTeX."
+            )
+        if profile.requires_code:
+            directives.append(
+                "- Añadir código ejecutable con tipos explícitos y pruebas con su salida esperada."
+            )
+        if profile.requires_citations:
+            directives.append(
+                "- Citar fuentes primarias y secundarias verificables."
+            )
+        directives.append(
+            "- Añadir al menos cuatro ejercicios o casos prácticos resueltos de forma exhaustiva."
+        )
+        return "\n".join(directives)
 
     def execute_refinement_task(
         self,
@@ -476,15 +504,16 @@ class GoalOrchestrator(PlanningMixin, VerificationMixin):
     ) -> bool:
         """Execute a refinement task: generate advanced sections and append to chapter."""
         target_url = endpoint_url or self.worker_url
+        profile = plan.profile()
 
         messages = [
             {
                 "role": "system",
                 "content": (
                     "Eres un autor académico senior y revisor de contenido técnico. "
-                    "Tu labor es profundizar, resolver ejercicios avanzados y extender con rigor matemático "
-                    "y notación LaTeX el material educativo existente. Entrega directamente el contenido Markdown "
-                    "sin preámbulos introductorios ni repeticiones."
+                    f"Tu labor es profundizar, resolver ejercicios avanzados y extender el material "
+                    f"existente con el rigor propio del perfil «{profile.label}». "
+                    "Entrega directamente el contenido Markdown sin preámbulos introductorios ni repeticiones."
                 ),
             },
             {"role": "user", "content": refined_prompt},

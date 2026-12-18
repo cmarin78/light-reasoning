@@ -672,7 +672,7 @@ class PlanningMixin:
                 },
                 {
                     "role": "user",
-                    "content": f"Tema: {topic} ({count} capítulos con rigor académico y demostraciones)",
+                    "content": f"Tema: {topic} ({count} capítulos con rigor académico y evidencia verificable)",
                 },
             ],
             "temperature": 0.2,

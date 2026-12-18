@@ -238,6 +238,9 @@ BASELINE_PATTERNS: Final[list[dict[str, Any]]] = [
     },
 ]
 
+#: The anti-stall/anti-deflection wording of these recipes stays local on
+#: purpose: the storage layer must not import ``inference`` (AEL layered
+#: architecture), so it cannot share ``inference.prompt_fragments``.
 BASELINE_RECIPES: Final[list[dict[str, Any]]] = [
     {
         "id": "recipe_autonomous_fs_inspection",
