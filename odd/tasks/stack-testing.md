@@ -386,3 +386,14 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   blob delivery, track stop, playback rewire, denied mic reported) and the
   DOM-stub harness on both entries. 467 tests: 466 passed; the live gateway
   health latency check is load-sensitive. `mypy` clean, `ael` 0 findings.
+- **L45** T14 (next increment, 105 lines): `modules/vision-scanner.js`
+  owns the camera capture, the identify loop and the face registration
+  (`createVisionScanner({video, badge, box, button})` exposing `getStream`,
+  `getActiveUser`, `scan`, `toggleCamera`); voice.js keeps only the readers for
+  the scene capture and the chat header. The gateway asset test covers it.
+  Verified with `node --check`, inline Node assertions under
+  navigator/document/fetch stubs (camera start/stop, badge states,
+  recognized/unknown user, registration only with a name, success alert,
+  interval cleared) and the DOM-stub harness on both entries. 467 tests:
+  466 passed; the reranker latency check is load-sensitive. `mypy` clean,
+  `ael` 0 findings.

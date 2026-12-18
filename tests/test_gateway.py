@@ -447,6 +447,7 @@ def test_static_assets_are_served() -> None:
         "modules/threads.js",
         "modules/tool-render.js",
         "modules/universe-list.js",
+        "modules/vision-scanner.js",
         "modules/voice-settings.js",
     ):
         status, _headers, payload = _request("GET", f"/static/{asset}")

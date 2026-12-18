@@ -3,6 +3,7 @@ import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emer
 import { escapeHtml } from "./modules/markdown.js";
 import { loadSelectedVoice, saveSelectedVoice, speechLanguage } from "./modules/voice-settings.js";
 import { createAudioSession } from "./modules/audio-session.js";
+import { createVisionScanner } from "./modules/vision-scanner.js";
 import { createOrbRenderer } from "./modules/orb-renderer.js";
 
 (function() {
@@ -26,7 +27,6 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
   // State: 'idle' | 'listening' | 'thinking' | 'speaking'
   let currentState = "idle";
   let currentAudio = null;
-  let camStream = null;
 
   const audioSession = createAudioSession({
     onRecordingReady: (blob) => processSpeechInput(blob),
@@ -172,7 +172,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
 
       // 1.5. Multimodal Scene Perception if user asks about what's visible
       const visualKeywords = /(veo|ves|viendo|cámara|pantalla|diagrama|mirá|mira|leé|lee|qué hay|quién está)/i;
-      if (camStream && visualKeywords.test(userText) && webcamVideo.readyState >= 2) {
+      if (vision.getStream() && visualKeywords.test(userText) && webcamVideo.readyState >= 2) {
         try {
           const offCanvas = document.createElement("canvas");
           offCanvas.width = 640;
@@ -202,6 +202,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
         "Content-Type": "application/json",
         "X-Synap-Universe": "univ-default"
       };
+      const activeUserName = vision.getActiveUser();
       if (activeUserName) {
         chatHeaders["X-Synap-User-Name"] = activeUserName;
       }
@@ -382,116 +383,19 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
     }
   });
 
-  // Camera PIP Toggle & Facial Recognition Scanner
-  let activeUserName = null;
-  let lastUnknownFrame = null;
-  let visionScanInterval = null;
-  const webcamBadge = webcamBox.querySelector(".webcam-badge");
-
-  async function scanWebcamFace() {
-    if (!camStream || webcamVideo.readyState < 2) return;
-    try {
-      const offCanvas = document.createElement("canvas");
-      offCanvas.width = 320;
-      offCanvas.height = 240;
-      const ctx = offCanvas.getContext("2d");
-      ctx.drawImage(webcamVideo, 0, 0, 320, 240);
-      const b64 = offCanvas.toDataURL("image/jpeg", 0.7);
-
-      const resp = await fetch("/api/vision/identify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image: b64, threshold: 0.42 })
-      });
-      if (!resp.ok) return;
-      const data = await resp.json();
-
-      if (data.faces && data.faces.length > 0) {
-        const topFace = data.faces[0];
-        if (topFace.identified && topFace.name) {
-          activeUserName = topFace.name;
-          lastUnknownFrame = null;
-          webcamBadge.textContent = `👤 ${topFace.name} (${Math.round(topFace.confidence * 100)}%)`;
-          webcamBadge.className = "webcam-badge recognized";
-          webcamBadge.title = "Usuario reconocido por KùzuDB / USearch";
-        } else {
-          activeUserName = null;
-          lastUnknownFrame = b64;
-          webcamBadge.textContent = "👤 Desconocido (clic)";
-          webcamBadge.className = "webcam-badge unknown";
-          webcamBadge.title = "Clic en la cámara para registrar este rostro";
-        }
-      } else {
-        activeUserName = null;
-        lastUnknownFrame = null;
-        webcamBadge.textContent = "📷 Buscando rostro...";
-        webcamBadge.className = "webcam-badge";
-        webcamBadge.title = "Cámara activa sin rostros detectados";
-      }
-    } catch (err) {
-      console.warn("Vision scanner error:", err);
-    }
-  }
-
-  webcamBox.addEventListener("click", async () => {
-    if (lastUnknownFrame) {
-      const name = prompt("Rostro detectado sin registrar. ¿Cuál es tu nombre para recordarte?");
-      if (name && name.trim()) {
-        try {
-          const resp = await fetch("/api/vision/register", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ name: name.trim(), image: lastUnknownFrame })
-          });
-          const res = await resp.json();
-          if (resp.ok) {
-            alert(`¡Rostro registrado con éxito para "${res.name}"!`);
-            scanWebcamFace();
-          } else {
-            alert("Error al registrar rostro: " + (res.detail || "desconocido"));
-          }
-        } catch (err) {
-          alert("Error de conexión al registrar: " + err.message);
-        }
-      }
-    }
-  });
-
-  camToggleBtn.addEventListener("click", async () => {
-    if (camStream) {
-      if (visionScanInterval) {
-        clearInterval(visionScanInterval);
-        visionScanInterval = null;
-      }
-      camStream.getTracks().forEach(t => t.stop());
-      camStream = null;
-      activeUserName = null;
-      lastUnknownFrame = null;
-      webcamBox.style.display = "none";
-      camToggleBtn.textContent = "📷 Cámara";
-      camToggleBtn.classList.remove("active");
-    } else {
-      try {
-        camStream = await navigator.mediaDevices.getUserMedia({ video: true });
-        webcamVideo.srcObject = camStream;
-        webcamBox.style.display = "block";
-        camToggleBtn.textContent = "📷 Cámara Activa";
-        camToggleBtn.classList.add("active");
-        webcamBadge.textContent = "📷 Iniciando...";
-        webcamBadge.className = "webcam-badge";
-        visionScanInterval = setInterval(scanWebcamFace, 2500);
-        setTimeout(scanWebcamFace, 600);
-      } catch (err) {
-        alert("No se pudo iniciar la cámara: " + err.message);
-      }
-    }
+  // Camera PIP toggle and facial recognition scanner
+  const vision = createVisionScanner({
+    video: webcamVideo,
+    badge: webcamBox.querySelector(".webcam-badge"),
+    box: webcamBox,
+    button: camToggleBtn,
   });
 
   async function triggerProactiveBriefing() {
     setState("thinking");
     captionSynap.textContent = "Preparando briefing proactivo...";
     try {
-      const targetUser = activeUserName || "Cesar";
+      const targetUser = vision.getActiveUser() || "Cesar";
       const resp = await fetch(`/api/presence/briefing?audio=true&user=${encodeURIComponent(targetUser)}`);
       if (!resp.ok) throw new Error("Briefing request failed");
 
