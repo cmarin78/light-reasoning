@@ -74,11 +74,12 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
 
 ### Phase 4 - interactive surfaces
 
-- [ ] **P4.1** Unify the two REPL dispatchers (`cli/commands/chat.py`).
+- [x] **P4.1** Unify the two REPL dispatchers (`cli/commands/chat.py`).
 - [ ] **P4.2** Graceful streaming interrupt, persistent history and key
       bindings (`cli/commands/chat.py`, `cli/prompt.py`).
-- [ ] **P4.3** Stream STT/TTS and make the voice UI consume the SSE reply
-      (`sensory/audio_engine.py`, `gateway/static/voice.js`).
+- [x] **P4.3** Voice UI consumes the SSE reply (done); streamed STT/TTS is
+      blocked by the one-JSON-body and whole-WAV contracts, documented with
+      evidence in `sensory/audio_engine.py` and `gateway/routes/sensory.py`.
 - [ ] **P4.4** Split the remaining SPA assets and verify static serving
       (`gateway/static/`).
 
@@ -197,3 +198,16 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
   --strict` 0 findings, full suite 501 passed with only the documented
   reranker latency flake (load average 25-44 from concurrent work).
 - **L24** Phase 3 done.
+- **L25** P4.1 evidence: both REPL loops now build their command table through
+  `_build_command_router` over a `_ReplBackend` profile; `/fork` stays explicitly
+  mode-specific, gateway-only (`/dialectic`, `/dream`) and local-only
+  (`/warnings`) commands stay explicit, and `/think:deep` was restored (it was
+  advertised but no longer routed). Three parity tests drive both loops with
+  identical inputs.
+- **L26** P4.3 evidence: `voice.js` requests `stream: true`, parses the SSE
+  frames like `app.js`, and feeds an incremental sentence chunker plus a serial
+  synthesis queue, with reset handling, abort on interrupt and a JSON fallback.
+  STT partials and chunked TTS would need a protocol change (single JSON body /
+  WAV header frame count), so they were documented instead of invented.
+- **L27** Combined verification: `mypy` clean on 193 files, `ael check
+  --strict` 0 findings, full suite 505 passed.

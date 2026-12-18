@@ -26,7 +26,11 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
 
     @app.post("/api/audio/transcribe")
     async def transcribe_audio_endpoint(request: Request) -> dict[str, Any]:
-        """Transcribe uploaded audio (WAV/WebM/MP3/OGG) via Faster-Whisper on CPU."""
+        """Transcribe uploaded audio (WAV/WebM/MP3/OGG) via Faster-Whisper on CPU.
+
+        One JSON body by contract: partial segments would require a streaming
+        response and a client that renders them (see ``AudioEngine.transcribe``).
+        """
         from sensory.audio_engine import (
             AudioUnavailableError,
             get_audio_engine,
@@ -70,7 +74,12 @@ def register_sensory_routes(app: FastAPI, session_manager: SessionManager) -> No
 
     @app.post("/api/audio/synthesize")
     async def synthesize_audio_endpoint(request: Request) -> Response:
-        """Synthesize text into natural WAV audio via Kokoro-ONNX on CPU."""
+        """Synthesize text into natural WAV audio via Kokoro-ONNX on CPU.
+
+        The WAV response is one whole body (the header needs the total frame
+        count); the voice UI shortens perceived latency by requesting one
+        chunk per sentence as the reply streams in.
+        """
         from sensory.audio_engine import AudioUnavailableError, get_audio_engine
 
         try:

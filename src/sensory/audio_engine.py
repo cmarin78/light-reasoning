@@ -178,6 +178,16 @@ class AudioEngine:
         """Transcribe an audio clip into text using Faster-Whisper on CPU.
 
         ``language`` is a hint: ``None`` lets Whisper detect it.
+
+        Faster-Whisper decodes lazily: ``whisper.transcribe`` returns a
+        ``(segments_generator, info)`` pair, so the loop below already receives
+        segments incrementally. They cannot be surfaced to the browser today:
+        ``/api/audio/transcribe`` returns one JSON body (``text`` plus the
+        ``info`` metadata) and both voice clients (``voice.js`` and ``app.js``)
+        ``await resp.json()``, so partial text would need a new streaming
+        response contract (SSE or chunked JSON) and a client that renders it
+        while the microphone clip is still decoding. Until that protocol
+        change is authorized, the endpoint keeps returning the full text.
         """
         whisper = self._ensure_whisper()
 
@@ -270,7 +280,16 @@ class AudioEngine:
         speed: float = 1.0,
         lang: str = "es",
     ) -> bytes:
-        """Synthesize natural voice audio from text into WAV bytes."""
+        """Synthesize natural voice audio from text into WAV bytes.
+
+        Kokoro returns the full sample array for one call and a WAV header
+        must declare the total frame count, so the response stays one whole
+        body. Incremental audio would need a different container (raw PCM or a
+        codec playable through Media Source Extensions) plus a chunked
+        response, which is a protocol change; latency is instead reduced on
+        the caller side by synthesizing short chunks as the reply streams in
+        (see ``split_speech_chunks`` and the voice UI).
+        """
         clean_text = self.normalize_for_speech(text)
         if not clean_text:
             raise ValueError("Text to synthesize cannot be empty")

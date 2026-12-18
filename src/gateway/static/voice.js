@@ -1,4 +1,4 @@
-import { normalizeForSpeech, splitSpeechChunks } from "./modules/speech.js";
+import { normalizeForSpeech } from "./modules/speech.js";
 import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emerging.js";
 import { escapeHtml } from "./modules/markdown.js";
 import { loadSelectedVoice, loadVoices, saveSelectedVoice, speechLanguage } from "./modules/voice-settings.js";
@@ -28,6 +28,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
 
   // State: 'idle' | 'listening' | 'thinking' | 'speaking'
   let currentAudio = null;
+  let chatController = null;
 
   const audioSession = createAudioSession({
     onRecordingReady: (blob) => processSpeechInput(blob),
@@ -111,6 +112,7 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
     }
 
     voiceState.setState("thinking");
+    speechQueue.reset();
 
     try {
       // 1. Transcribe via Faster-Whisper; an empty hint lets it auto-detect
@@ -164,7 +166,8 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
 
       captionUser.textContent = `"${userText}"`;
 
-      // 2. Query Synap via Gateway Chat
+      // 2. Query Synap via Gateway Chat. The SSE reply is consumed frame by
+      // frame so the first sentence is spoken while the rest is generated.
       const chatHeaders = {
         "Content-Type": "application/json",
         "X-Synap-Universe": "univ-default"
@@ -174,46 +177,41 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
         chatHeaders["X-Synap-User-Name"] = activeUserName;
       }
 
-      const chatResp = await fetch("/v1/chat/completions", {
-        method: "POST",
-        headers: chatHeaders,
-        body: JSON.stringify({
-          model: "synap-reasoning-engine",
-          messages: [
-            {
-              role: "system",
-              content: "Sos Synap en modo voz interactivo conversando con Cesar. Habla en español rioplatense cálido, fluido, conciso y 100% humano. NUNCA dictes URLs, ni 'hache te te pe', ni 'www', ni barras, ni viñetas, ni listas numeradas. Si mencionas una web o servicio, nombrala naturalmente (ej: 'en la web del Servicio Meteorológico' o 'en GitHub'). Responde en prosa hablada continua de 2 a 3 oraciones sin rodeos."
-            },
-            { role: "user", content: userPrompt }
-          ],
-          temperature: 0.3,
-          max_tokens: 220
-        })
-      });
+      const messages = [
+        {
+          role: "system",
+          content: "Sos Synap en modo voz interactivo conversando con Cesar. Habla en español rioplatense cálido, fluido, conciso y 100% humano. NUNCA dictes URLs, ni 'hache te te pe', ni 'www', ni barras, ni viñetas, ni listas numeradas. Si mencionas una web o servicio, nombrala naturalmente (ej: 'en la web del Servicio Meteorológico' o 'en GitHub'). Responde en prosa hablada continua de 2 a 3 oraciones sin rodeos."
+        },
+        { role: "user", content: userPrompt }
+      ];
 
-      if (!chatResp.ok) {
-        captionSynap.textContent = "No pude obtener respuesta del gateway (" + chatResp.status + ").";
-        voiceState.setState("idle");
+      const synapReply = await streamChatReply(messages, chatHeaders);
+      if (synapReply === null) {
+        // The gateway rejected the turn: its HTTP status is already shown.
+        finishTurn(false);
         return;
       }
-      const chatData = await chatResp.json();
-      const synapReply = (chatData.choices && chatData.choices[0] && chatData.choices[0].message)
-        ? chatData.choices[0].message.content
-        : "No pude procesar la respuesta.";
 
-      captionSynap.textContent = synapReply;
       lastSynapFullText = synapReply;
+      captionSynap.textContent = synapReply;
 
       // 2.5. Extract and render Emerging Data Cards (Links, Citations, Code)
       emergingCardsRenderer.renderEmergingCards(extractEmergingData(synapReply));
 
-      // 3. Synthesize Speech via Kokoro-82M
-      await speakReply(synapReply);
+      // 3. The speech queue synthesizes and plays each chunk as it was
+      // produced; wait for it before returning to idle.
+      await speechQueue.wait();
+      finishTurn(true);
 
     } catch (err) {
+      if (err && err.name === "AbortError") {
+        // interrupt() already reset the UI: do not report it as an error.
+        finishTurn(true);
+        return;
+      }
       console.error(err);
       captionSynap.textContent = "Error al procesar: " + err.message;
-      voiceState.setState("idle");
+      finishTurn(false);
     }
   }
 
@@ -223,56 +221,229 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
     escapeHtml,
   });
 
-  async function speakReply(text) {
-    voiceState.setState("speaking");
-    const chunks = splitSpeechChunks(normalizeForSpeech(text));
-    if (!chunks.length) {
-      voiceState.setState("idle");
-      return;
+  /* ---------------------------------------------------------------- speech */
+
+  // Incremental sentence chunker: the SSE reply arrives token by token, so
+  // each completed sentence is queued for synthesis while the rest streams.
+  const SPEECH_CHUNK_CHARS = 220;
+
+  function createSpeechChunker(maxChars = SPEECH_CHUNK_CHARS) {
+    let buffer = "";
+
+    function lastMatch(pattern, text) {
+      let match;
+      let last = -1;
+      while ((match = pattern.exec(text)) !== null) last = match.index + match[0].length;
+      return last;
     }
 
-    // Speak the answer chunk by chunk instead of truncating it to one
-    // request: the first sentence starts before the rest is synthesized.
-    for (const chunk of chunks) {
-      // interrupt() flips the state back to idle: stop the queue there.
-      if (voiceState.getState() !== "speaking") break;
-      try {
-        const synthResp = await fetch("/api/audio/synthesize", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            text: chunk,
-            voice: voiceSelect.value || undefined,
-            lang: speechLanguage() || "es",
-            speed: 1.05
-          })
-        });
-
-        if (!synthResp.ok) throw new Error("Synthesis failed");
-
-        const audioUrl = URL.createObjectURL(await synthResp.blob());
-        const audio = new Audio(audioUrl);
-        currentAudio = audio;
-
-        audioSession.attachPlayback(audio);
-
-        await new Promise(resolve => {
-          audio.onended = resolve;
-          audio.onerror = resolve;
-          audio.onpause = () => { if (voiceState.getState() !== "speaking") resolve(); };
-          audio.play().catch(resolve);
-        });
-        URL.revokeObjectURL(audioUrl);
-        currentAudio = null;
-      } catch (err) {
-        console.warn("Speech playback error:", err);
-        break;
+    function nextChunk() {
+      while (buffer) {
+        const window = buffer.slice(0, maxChars);
+        // A finished sentence is spoken right away; anything shorter than a
+        // sentence waits, so the reply is not cut into word-sized requests.
+        let cut = lastMatch(/[.!?…][)"'”’]?\s/g, window);
+        if (cut <= 0 && buffer.length > maxChars) {
+          cut = lastMatch(/[,;:]\s/g, window);
+          if (cut <= 0) cut = lastMatch(/\s/g, window);
+          if (cut <= 0) cut = maxChars;
+        }
+        if (cut <= 0) return null;
+        const chunk = buffer.slice(0, cut).trim();
+        buffer = buffer.slice(cut).trim();
+        if (chunk) return chunk;
       }
+      return null;
     }
 
-    currentAudio = null;
+    return {
+      push(text) {
+        buffer += text;
+        const chunks = [];
+        let chunk;
+        while ((chunk = nextChunk())) chunks.push(chunk);
+        return chunks;
+      },
+      flush() {
+        const chunks = [];
+        let chunk;
+        while ((chunk = nextChunk())) chunks.push(chunk);
+        if (buffer.trim()) chunks.push(buffer.trim());
+        buffer = "";
+        return chunks;
+      },
+      reset() {
+        buffer = "";
+      },
+    };
+  }
+
+  // Serial playback queue: one chunk is synthesized and played at a time, in
+  // order, while the reply keeps streaming in.
+  const speechQueue = {
+    chunks: [],
+    drain: null,
+    cancelled: false,
+
+    enqueue(chunks) {
+      if (this.cancelled || !chunks.length) return;
+      voiceState.setState("speaking");
+      this.chunks.push(...chunks);
+      if (!this.drain) this.drain = this.run();
+    },
+
+    async run() {
+      try {
+        while (!this.cancelled && this.chunks.length) {
+          // interrupt() flips the state back to idle: stop the queue there.
+          if (voiceState.getState() !== "speaking") break;
+          try {
+            await speakChunk(this.chunks.shift());
+          } catch (err) {
+            console.warn("Speech playback error:", err);
+            break;
+          }
+        }
+      } finally {
+        this.chunks = [];
+        this.drain = null;
+      }
+    },
+
+    async wait() {
+      while (this.drain) await this.drain;
+    },
+
+    cancel() {
+      this.cancelled = true;
+      this.chunks = [];
+    },
+
+    reset() {
+      this.cancelled = false;
+    },
+  };
+
+  async function speakChunk(text) {
+    const synthResp = await fetch("/api/audio/synthesize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: text,
+        voice: voiceSelect.value || undefined,
+        lang: speechLanguage() || "es",
+        speed: 1.05
+      })
+    });
+
+    if (!synthResp.ok) throw new Error("Synthesis failed (" + synthResp.status + ")");
+
+    const audioUrl = URL.createObjectURL(await synthResp.blob());
+    const audio = new Audio(audioUrl);
+    currentAudio = audio;
+
+    audioSession.attachPlayback(audio);
+
+    await new Promise(resolve => {
+      audio.onended = resolve;
+      audio.onerror = resolve;
+      audio.onpause = () => { if (voiceState.getState() !== "speaking") resolve(); };
+      audio.play().catch(resolve);
+    });
+    URL.revokeObjectURL(audioUrl);
+    if (currentAudio === audio) currentAudio = null;
+  }
+
+  // Ask the gateway for an SSE reply and speak it incrementally. Returns the
+  // full text, or null when the gateway rejected the turn (status shown).
+  async function streamChatReply(messages, chatHeaders) {
+    const controller = new AbortController();
+    chatController = controller;
+    const chunker = createSpeechChunker();
+    let fullText = "";
+
+    try {
+      const chatResp = await fetch("/v1/chat/completions", {
+        method: "POST",
+        signal: controller.signal,
+        headers: Object.assign({}, chatHeaders, { Accept: "text/event-stream" }),
+        body: JSON.stringify({
+          model: "synap-reasoning-engine",
+          messages: messages,
+          stream: true,
+          temperature: 0.3,
+          max_tokens: 220
+        })
+      });
+
+      if (!chatResp.ok) {
+        captionSynap.textContent = "No pude obtener respuesta del gateway (" + chatResp.status + ").";
+        return null;
+      }
+
+      const contentType = chatResp.headers.get("content-type") || "";
+      if (!chatResp.body || !contentType.includes("text/event-stream")) {
+        // Fallback: the gateway (or a proxy) answered with one JSON body.
+        const chatData = await chatResp.json();
+        const reply = (chatData.choices && chatData.choices[0] && chatData.choices[0].message)
+          ? chatData.choices[0].message.content
+          : "No pude procesar la respuesta.";
+        fullText = reply || "";
+        const chunks = chunker.push(fullText).concat(chunker.flush());
+        speechQueue.enqueue(chunks.map(normalizeForSpeech).filter(Boolean));
+        return fullText;
+      }
+
+      const reader = chatResp.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        pending += decoder.decode(value, { stream: true });
+
+        let boundary = pending.indexOf("\n\n");
+        while (boundary !== -1) {
+          const frame = pending.slice(0, boundary);
+          pending = pending.slice(boundary + 2);
+          const payload = frame
+            .split("\n")
+            .filter(line => line.startsWith("data:"))
+            .map(line => line.slice(5).trim())
+            .join("");
+          if (payload && payload !== "[DONE]") {
+            let event = null;
+            try { event = JSON.parse(payload); } catch (err) { event = null; }
+            const choice = event && event.choices ? event.choices[0] : null;
+            const delta = (choice && choice.delta) || {};
+            let changed = false;
+            if (delta.reset) {
+              // A tool call drops the speculative text streamed so far.
+              fullText = typeof delta.content === "string" ? delta.content : "";
+              chunker.reset();
+              changed = true;
+            } else if (typeof delta.content === "string" && delta.content.length) {
+              fullText += delta.content;
+              speechQueue.enqueue(chunker.push(delta.content).map(normalizeForSpeech).filter(Boolean));
+              changed = true;
+            }
+            if (changed) captionSynap.textContent = fullText;
+          }
+          boundary = pending.indexOf("\n\n");
+        }
+      }
+
+      speechQueue.enqueue(chunker.flush().map(normalizeForSpeech).filter(Boolean));
+      return fullText;
+    } finally {
+      if (chatController === controller) chatController = null;
+    }
+  }
+
+  function finishTurn(restart) {
     voiceState.setState("idle");
-    if (continuousMode) {
+    if (restart && continuousMode) {
       setTimeout(() => {
         if (continuousMode && voiceState.getState() === "idle") {
           startListening();
@@ -282,6 +453,11 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
   }
 
   function interrupt() {
+    if (chatController) {
+      chatController.abort();
+      chatController = null;
+    }
+    speechQueue.cancel();
     if (currentAudio) {
       currentAudio.pause();
       currentAudio = null;
