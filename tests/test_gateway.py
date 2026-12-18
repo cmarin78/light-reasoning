@@ -405,16 +405,28 @@ def test_index_serves_the_spa() -> None:
     text = body.decode("utf-8")
     assert "Synap" in text, "the index page must carry the Synap brand"
     assert "universe-list" in text, "the index page must expose the universe switcher"
-    assert "/v1/chat/completions" in text, "the index page must call the OpenAI endpoint"
-    assert "X-Synap-Universe" in text, "the index page must route turns by universe"
+    assert "/static/app.js" in text, "the index page must load its application script"
+
+    # The application logic lives in the static asset; it must wire the turn
+    # to the OpenAI endpoint and route it by universe.
+    status, _headers, script = _request("GET", "/static/app.js")
+    assert status == 200, f"GET /static/app.js returned {status}"
+    code = script.decode("utf-8")
+    assert "/v1/chat/completions" in code, "the app must call the OpenAI endpoint"
+    assert "X-Synap-Universe" in code, "the app must route turns by universe"
 
 
 def test_static_assets_are_served() -> None:
-    """The static mount must expose the SPA document."""
+    """The static mount must expose the SPA document and its scripts."""
     status, headers, body = _request("GET", "/static/index.html")
     assert status == 200, f"GET /static/index.html returned {status}"
     assert "text/html" in headers.get("content-type", "")
     assert b"Synap" in body
+
+    for asset in ("app.js", "voice.js"):
+        status, _headers, payload = _request("GET", f"/static/{asset}")
+        assert status == 200, f"GET /static/{asset} returned {status}"
+        assert payload, f"/static/{asset} must not be empty"
 
 
 def test_health_endpoint() -> None:

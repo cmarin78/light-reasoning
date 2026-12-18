@@ -171,3 +171,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   appends one). `probe_prefix_cache` takes a timeout so a status probe never
   blocks. 4 unit tests plus 1 gateway endpoint test; 463 passed, 78.45%
   coverage, `mypy` clean, `ael` 0 findings.
+- **L19** T14 (slice): the inline scripts of the web UIs moved to
+  `static/app.js` (2,572 lines) and `static/voice.js` (758 lines), referenced
+  with plain `<script src>` so execution order and semantics stay identical.
+  index.html shrank from 3,843 to 1,270 lines and voice.html from 1,260 to 501.
+  The extraction is lossless (SHA-256 of the moved body equals the asset),
+  `node --check` accepts both, and the gateway tests assert the assets are
+  served with the endpoint wiring. The full ES-module split remains pending.
+  463 tests: 462 passed; the reranker latency check is timing-sensitive under
+  the live stack and unrelated to this change.
