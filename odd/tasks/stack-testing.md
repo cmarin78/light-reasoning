@@ -305,3 +305,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   renderers and clearing the frame) and the DOM-stub harness on both entries.
   467 tests: 466 passed; the live gateway health latency check is
   load-sensitive. `mypy` clean, `ael` 0 findings.
+- **L36** T14 (next increment): `modules/universe-list.js` owns the universe
+  switcher list behind `createUniverseList({el, state, setUniverse,
+  toggleSidebar})`; the status refresher receives
+  `universeList.renderUniverses`. The gateway asset test covers it. Verified
+  with `node --check`, inline Node assertions (list cleared, buttons appended,
+  the active universe is re-tagged silently, a click switches and closes the
+  sidebar on a narrow viewport, an unknown active universe falls back to the
+  first) and the DOM-stub harness on both entries. 467 passed, `mypy` clean,
+  `ael` 0 findings.

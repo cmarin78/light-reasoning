@@ -8,6 +8,7 @@ import { createCommandCards } from "./modules/command-cards.js";
 import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
 import { createStatusRefresher } from "./modules/status.js";
 import { createStreamView } from "./modules/stream-view.js";
+import { createUniverseList } from "./modules/universe-list.js";
 import { renderDeadEnds, renderTelemetry } from "./modules/message-meta.js";
 import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads, normalizeMessage, saveStoredThreads, syncThreadToServer, threadTitle } from "./modules/threads.js";
 
@@ -788,23 +789,12 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     }
   }
 
-  function renderUniverses(universes) {
-    el.universeList.innerHTML = "";
-    universes.forEach(function (universe) {
-      const button = document.createElement("button");
-      button.className = "universe-item";
-      button.dataset.universe = universe;
-      button.innerHTML = '<i class="universe-dot"></i><span class="universe-name"></span>';
-      button.querySelector(".universe-name").textContent = universe;
-      button.addEventListener("click", function () {
-        setUniverse(universe);
-        if (window.innerWidth <= 860) toggleSidebar(false);
-      });
-      el.universeList.appendChild(button);
-    });
-    if (!universes.includes(state.universe)) setUniverse(universes[0] || "univ-default");
-    else setUniverse(state.universe, { silentTag: true });
-  }
+  const universeList = createUniverseList({
+    el,
+    state,
+    setUniverse,
+    toggleSidebar,
+  });
 
   function toggleSidebar(open) {
     const isOpen = open === undefined ? !el.sidebar.classList.contains("open") : open;
@@ -895,7 +885,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       });
       if (!response.ok) throw new Error("creation failed");
       const payload = await response.json();
-      renderUniverses(payload.universes || []);
+      universeList.renderUniverses(payload.universes || []);
       setUniverse(universe);
     } catch (error) {
       setUniverse(universe);
@@ -965,7 +955,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   });
 
   /* ---------------------------------------------------------------- health */
-  const statusRefresher = createStatusRefresher({ el, renderUniverses });
+  const statusRefresher = createStatusRefresher({ el, renderUniverses: universeList.renderUniverses });
 
   /* ---------------------------------------------------------------- chat */
   async function streamAssistantTurn(thread, assistant, node) {
