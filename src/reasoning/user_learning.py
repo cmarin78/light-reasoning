@@ -185,13 +185,10 @@ class UserLearningEngine:
         if not hasattr(session, "graph"):
             return ""
         try:
-            identity = session.graph.get_user_identity(user_id)
-            if not identity:
-                return ""
-            meta = identity.get("metadata", {})
-            directives = meta.get("directives", [])
+            directives = self.consolidate_directives(user_id, session)
             if not directives:
                 return ""
+            identity = session.graph.get_user_identity(user_id) or {}
             user_name = identity.get("name", user_id.capitalize())
             directives_str = " | ".join(f"«{d}»" for d in directives)
             return (
@@ -202,3 +199,53 @@ class UserLearningEngine:
         except Exception as exc:
             logger.debug("Could not retrieve user directives: %s", exc)
             return ""
+
+    @staticmethod
+    def _directive_text(action: str, avoid: str) -> str:
+        return f"{action} (evitar: {avoid})"
+
+    def consolidate_directives(self, user_id: str, session: Any) -> list[str]:
+        """Return the canonical behavioral directives of a user.
+
+        The durable UserIdentity list and the user-correction heuristics of
+        the procedural memory are merged, so a directive still applies when
+        one of the two stores missed it. The comparison is case-insensitive
+        and the first spelling wins.
+        """
+        directives: list[str] = []
+        seen: set[str] = set()
+
+        def add(text: str) -> None:
+            clean = " ".join(text.split()).strip()
+            key = clean.lower()
+            if clean and key not in seen:
+                seen.add(key)
+                directives.append(clean)
+
+        graph = getattr(session, "graph", None)
+        if graph is None:
+            return directives
+
+        try:
+            identity = graph.get_user_identity(user_id) or {}
+            for directive in (identity.get("metadata") or {}).get("directives", []):
+                add(str(directive))
+        except Exception as exc:
+            logger.debug("Could not read the identity directives: %s", exc)
+
+        fetch = getattr(graph, "fetch_procedural_heuristics", None)
+        if fetch is not None:
+            try:
+                for heuristic in fetch(limit=200):
+                    if str(heuristic.get("source", "")) != "user_correction":
+                        continue
+                    add(
+                        self._directive_text(
+                            str(heuristic.get("action", "")),
+                            str(heuristic.get("avoid", "")),
+                        )
+                    )
+            except Exception as exc:
+                logger.debug("Could not read the user-correction heuristics: %s", exc)
+
+        return directives

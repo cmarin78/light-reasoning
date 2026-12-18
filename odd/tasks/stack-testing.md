@@ -110,3 +110,10 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   with the WAL retained). 436 tests: 434 passed; the two load-sensitive latency
   checks (gateway health < 50 ms, reranker) pass alone in 0.03 s and 0.12 s.
   `mypy` clean, `ael` 0 findings.
+- **L12** T6: `UserLearningEngine.consolidate_directives` merges the durable
+  UserIdentity directive list with the `user_correction` heuristics of the
+  procedural memory (case-insensitive dedupe), and the prompt injection uses
+  it. A directive survives the loss of either store, and repeated corrections
+  consolidate to one. 4 new tests in `tests/test_user_learning_and_identity.py`;
+  440 tests: 439 passed, the live gateway health latency check (load-sensitive)
+  passes alone in 0.11 s. Coverage 78.16%, `mypy` clean, `ael` 0 findings.
