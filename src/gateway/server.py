@@ -505,6 +505,23 @@ async def _react_stream(
     last_stall_text: str | None = None
     consecutive_tool_failures = 0
     deep_exploration_done = False
+    # Consolidated heuristics already counted as used in this turn: the loop
+    # re-prepares the turn several times, and each heuristic must count once.
+    noted_experience_ids: set[str] = set()
+
+    def note_experience_usage(prepared_turn: Any) -> None:
+        """Count the turn's consolidated heuristics as used, once each."""
+        if not hasattr(session, "procedural"):
+            return
+        fresh = [
+            exp
+            for exp in getattr(prepared_turn, "procedural_experiences", []) or []
+            if exp.get("id") and str(exp["id"]) not in noted_experience_ids
+        ]
+        if not fresh:
+            return
+        noted_experience_ids.update(str(exp["id"]) for exp in fresh)
+        session.procedural.note_experience_usage(fresh)
     if planner is not None:
         # The user asked for a deep exploration: the branches run before the
         # first generation, so the master reads the winning hypothesis as a
@@ -527,6 +544,9 @@ async def _react_stream(
                 session.prepare_turn, user_text, universe_id
             )
     for iteration in range(max_iterations + 1):
+        # A heuristic retrieved into this turn is counted as used exactly once,
+        # even when a guard re-prepares the turn later in the same loop.
+        note_experience_usage(prepared)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             yield _content_frame(completion_id, created_time, model_name, TURN_DEADLINE_NOTICE)
@@ -742,6 +762,12 @@ async def _react_stream(
                         session.procedural.record_outcome(
                             recipe_id=rec_id, success=False, penalty_delta=1.0
                         )
+                # The round never executed: the heuristics it leaned on get a
+                # failure signal too, with the engine's gentle clamped decay.
+                session.procedural.record_experience_outcome(
+                    getattr(prepared, "procedural_experiences", []),
+                    success=False,
+                )
             clean_safety = strip_tool_calls(
                 assistant_text, known_tools=known_tools
             )
@@ -831,6 +857,12 @@ async def _react_stream(
                             reward_delta=0.2 if is_success else 0.0,
                             penalty_delta=0.5 if not is_success else 0.0,
                         )
+                # Consolidated heuristics decay on a failed reuse and are
+                # gently reinforced on success; the engine clamps the result.
+                session.procedural.record_experience_outcome(
+                    getattr(prepared, "procedural_experiences", []),
+                    success=is_success,
+                )
 
         if failed_this_round:
             consecutive_tool_failures += failed_this_round

@@ -60,9 +60,9 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
 
 ### Phase 3 - close the learning loop
 
-- [ ] **P3.1** Persistent, per-universe Hebbian baseline
+- [x] **P3.1** Persistent, per-universe Hebbian baseline
       (`pipeline/hebbian_decay.py`, `storage/graph/correlation.py`).
-- [ ] **P3.2** Procedural reinforcement: usage and confidence decay on failed
+- [x] **P3.2** Procedural reinforcement: usage and confidence decay on failed
       reuse (`storage/procedural_memory.py`, `storage/graph/procedural.py`).
 - [x] **P3.3** Ground curiosity: no `VALIDATED` concept nor resolved cue when
       web search and worker synthesis fail (`reasoning/curiosity_engine.py`).
@@ -167,3 +167,19 @@ Branch: `feature/ael-mutantqa-adoption`. Runner:
   --strict` 0 findings, full suite 471 passed (16 skips without the live
   stack) with only the documented reranker latency flake under load average
   ~15.
+- **L18** P3.1 evidence: the Hebbian baseline is cached per universe and
+  persisted as a versioned JSON envelope in a lazily migrated
+  `Universe.hebbian_baseline` column, so interleaved universes no longer
+  clobber each other and a restarted process reloads it; corrupt or missing
+  data degrades to empty. Four RED-first tests; the pre-existing decay law test
+  is unchanged.
+- **L19** P3.2 evidence: retrieved heuristics are counted once per turn
+  (dedup set) and their confidence decays on failed outcomes and is gently
+  reinforced on success through the new `reinforce_procedural_heuristic`,
+  clamped to [0, 1] and never deleted. Four RED-first tests. Limitation: Kùzu
+  is schema-full and `ProceduralHeuristic` has no `last_used` column, so only
+  `usage_count` is recorded.
+- **L20** Combined verification: `mypy` clean on 193 files, `ael check
+  --strict` 0 findings, full suite 495 passed with only the documented
+  reranker latency flake (machine load average ~14; the file passes in batch
+  and the test passes when the machine is idle).

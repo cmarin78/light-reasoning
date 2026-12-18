@@ -60,6 +60,11 @@ _STOP_WORDS: Final[frozenset[str]] = frozenset({
 #: A heuristic below this confidence is never injected into a turn.
 HEURISTIC_MIN_CONFIDENCE: Final[float] = 0.35
 
+#: Gentle reinforcement of a consolidated heuristic. A lesson starts around 0.5
+#: and the injection floor is 0.35, so one noisy failure must not erase it.
+HEURISTIC_REWARD_DELTA: Final[float] = 0.05
+HEURISTIC_PENALTY_DELTA: Final[float] = 0.1
+
 #: Dimensions of the heuristic embedding index.
 HEURISTIC_INDEX_DIMENSIONS: Final[int] = 384
 
@@ -147,6 +152,16 @@ class ProceduralGraph(Protocol):
     ) -> list[dict[str, Any]]: ...
 
     def get_procedural_heuristic(self, heuristic_id: str) -> dict[str, Any] | None: ...
+
+    def mark_procedural_heuristic_used(self, heuristic_id: str) -> None: ...
+
+    def reinforce_procedural_heuristic(
+        self,
+        heuristic_id: str,
+        success: bool,
+        reward_delta: float = HEURISTIC_REWARD_DELTA,
+        penalty_delta: float = HEURISTIC_PENALTY_DELTA,
+    ) -> None: ...
 
     def purge_procedural_heuristics(self, query: str) -> int: ...
 
@@ -599,6 +614,60 @@ class ProceduralMemoryEngine:
             if len(experiences) >= top_k:
                 break
         return experiences
+
+    def note_experience_usage(
+        self, experiences: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Record that the given consolidated heuristics were injected into a turn.
+
+        The usage counter is updated through the graph, so a lesson that keeps
+        being retrieved can be told apart from one that was learned once and
+        never used again.
+        """
+        for experience in experiences:
+            heuristic_id = str(experience.get("id", "")).strip()
+            if not heuristic_id:
+                continue
+            try:
+                self.graph.mark_procedural_heuristic_used(heuristic_id)
+            except Exception as exc:
+                logger.warning(
+                    "the usage of heuristic %s could not be recorded: %s",
+                    heuristic_id,
+                    exc,
+                )
+
+    def record_experience_outcome(
+        self,
+        experiences: Sequence[Mapping[str, Any]],
+        success: bool,
+        reward_delta: float = HEURISTIC_REWARD_DELTA,
+        penalty_delta: float = HEURISTIC_PENALTY_DELTA,
+    ) -> None:
+        """Reinforce or decay the heuristics used in a turn from its outcome.
+
+        A failed reuse lowers the confidence (clamped to ``[0, 1]``) so the
+        lesson stops being injected once it crosses the minimum-confidence
+        filter; a success gently reinforces it. A heuristic is never deleted
+        implicitly: only an explicit purge removes it.
+        """
+        for experience in experiences:
+            heuristic_id = str(experience.get("id", "")).strip()
+            if not heuristic_id:
+                continue
+            try:
+                self.graph.reinforce_procedural_heuristic(
+                    heuristic_id,
+                    success=success,
+                    reward_delta=reward_delta,
+                    penalty_delta=penalty_delta,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "the outcome of heuristic %s could not be recorded: %s",
+                    heuristic_id,
+                    exc,
+                )
 
     def purge_heuristics(self, query: str) -> int:
         """Purge heuristics matching query or ID from KùzuDB and rebuild the vector index."""

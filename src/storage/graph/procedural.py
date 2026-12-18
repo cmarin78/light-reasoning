@@ -193,9 +193,39 @@ class ProceduralGraphMixin(GraphPrimitives):
         self._execute(
             """
             MATCH (h:ProceduralHeuristic {id: $heuristic_id})
-            SET h.usage_count = h.usage_count + 1
+            SET h.usage_count = coalesce(h.usage_count, 0) + 1
             """,
             {"heuristic_id": heuristic_id},
+        )
+
+    def reinforce_procedural_heuristic(
+        self,
+        heuristic_id: str,
+        success: bool,
+        reward_delta: float = 0.05,
+        penalty_delta: float = 0.1,
+    ) -> None:
+        """Nudge a consolidated heuristic's confidence from an execution outcome.
+
+        A success gently reinforces the lesson and a failure decays it. The
+        confidence is always clamped to ``[0, 1]`` and the node is never
+        deleted: a lesson that no longer holds simply stops being injected.
+        """
+        rec = self.get_procedural_heuristic(heuristic_id)
+        if rec is None:
+            return
+        confidence = float(rec["confidence"])
+        if success:
+            confidence += reward_delta
+        else:
+            confidence -= penalty_delta
+        confidence = min(1.0, max(0.0, confidence))
+        self._execute(
+            """
+            MATCH (h:ProceduralHeuristic {id: $heuristic_id})
+            SET h.confidence = $confidence
+            """,
+            {"heuristic_id": heuristic_id, "confidence": confidence},
         )
 
     def delete_procedural_heuristic(self, heuristic_id: str) -> bool:

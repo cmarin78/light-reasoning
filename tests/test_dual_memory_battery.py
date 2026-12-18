@@ -21,13 +21,14 @@ from typing import Any
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from cli.chat_session import ChatSession, SYSTEM_MANIFEST
+from core.session import LocalHashEmbedder
 from inference.context_assembler import ContextAssembler, extract_zone
 from storage.kuzu_graph import (
     STATE_FAILED_DEAD_END,
     STATE_VALIDATED,
     KuzuGraphEngine,
 )
-from storage.procedural_memory import ProceduralMemoryEngine
+from storage.procedural_memory import HEURISTIC_MIN_CONFIDENCE, ProceduralMemoryEngine
 
 GATEWAY_URL = "http://127.0.0.1:8000"
 
@@ -218,6 +219,108 @@ def run_tier_3() -> dict[str, Any]:
     results["ttft_ms"] = synap_meta.get("ttft_ms", 0)
     results["status"] = "PASS"
     return results
+
+
+# ==============================================================================
+# TIER 1b: Procedural feedback loop - usage counting and confidence decay
+# ==============================================================================
+_FEEDBACK_TRIGGER = "cuando el workspace_query falla por indice obsoleto"
+
+
+def _feedback_engine(tmp_path: Any) -> tuple[KuzuGraphEngine, ProceduralMemoryEngine]:
+    graph = KuzuGraphEngine(
+        str(tmp_path / "kuzu_feedback"), buffer_pool_gb=1, num_threads=2
+    )
+    return graph, ProceduralMemoryEngine(graph, embedder=LocalHashEmbedder())
+
+
+def _store_feedback_heuristic(
+    engine: ProceduralMemoryEngine, confidence: float = 0.9
+) -> str:
+    return engine.store_heuristic(
+        {
+            "trigger": _FEEDBACK_TRIGGER,
+            "lesson": "el indice estaba desactualizado",
+            "avoid": "reintentar el workspace_query sin reindexar",
+            "action": "reindexar el workspace y volver a consultar",
+            "confidence": confidence,
+        },
+        universe_id="univ-feedback",
+    )
+
+
+def test_failed_reuse_decays_confidence_and_counts_usage(tmp_path: Any) -> None:
+    """A retrieved heuristic used in a failed turn is counted and decayed."""
+    graph, engine = _feedback_engine(tmp_path)
+    try:
+        heuristic_id = _store_feedback_heuristic(engine, confidence=0.9)
+        experiences = engine.retrieve_experiences(_FEEDBACK_TRIGGER, top_k=2)
+        assert [exp["id"] for exp in experiences] == [heuristic_id]
+        assert experiences[0]["usage_count"] == 0
+
+        engine.note_experience_usage(experiences)
+        engine.record_experience_outcome(experiences, success=False)
+
+        stored = graph.get_procedural_heuristic(heuristic_id)
+        assert stored is not None
+        assert stored["usage_count"] == 1
+        assert stored["confidence"] < 0.9
+    finally:
+        graph.close()
+
+
+def test_successful_reuse_does_not_penalize_confidence(tmp_path: Any) -> None:
+    """A successful turn keeps or gently reinforces the used heuristic."""
+    graph, engine = _feedback_engine(tmp_path)
+    try:
+        heuristic_id = _store_feedback_heuristic(engine, confidence=0.6)
+        experiences = engine.retrieve_experiences(_FEEDBACK_TRIGGER, top_k=2)
+        assert [exp["id"] for exp in experiences] == [heuristic_id]
+
+        engine.note_experience_usage(experiences)
+        engine.record_experience_outcome(experiences, success=True)
+
+        stored = graph.get_procedural_heuristic(heuristic_id)
+        assert stored is not None
+        assert stored["usage_count"] == 1
+        assert stored["confidence"] >= 0.6
+    finally:
+        graph.close()
+
+
+def test_repeated_failure_clamps_confidence_and_never_deletes(tmp_path: Any) -> None:
+    """The confidence is clamped to [0, 1] and the heuristic survives decay."""
+    graph, engine = _feedback_engine(tmp_path)
+    try:
+        heuristic_id = _store_feedback_heuristic(engine, confidence=0.05)
+        experiences = [{"id": heuristic_id}]
+        for _ in range(5):
+            engine.record_experience_outcome(experiences, success=False)
+
+        stored = graph.get_procedural_heuristic(heuristic_id)
+        assert stored is not None
+        assert stored["confidence"] == 0.0
+    finally:
+        graph.close()
+
+
+def test_decayed_heuristic_stops_being_injected(tmp_path: Any) -> None:
+    """A heuristic below the minimum confidence is filtered out of retrieval."""
+    graph, engine = _feedback_engine(tmp_path)
+    try:
+        _store_feedback_heuristic(engine, confidence=0.5)
+        experiences = engine.retrieve_experiences(_FEEDBACK_TRIGGER, top_k=2)
+        assert experiences
+
+        for _ in range(3):
+            engine.record_experience_outcome(experiences, success=False)
+
+        stored = graph.get_procedural_heuristic(experiences[0]["id"])
+        assert stored is not None
+        assert stored["confidence"] < HEURISTIC_MIN_CONFIDENCE
+        assert engine.retrieve_experiences(_FEEDBACK_TRIGGER, top_k=2) == []
+    finally:
+        graph.close()
 
 
 def main() -> int:
