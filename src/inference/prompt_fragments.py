@@ -39,6 +39,7 @@ __all__ = [
     "GENERAL_KNOWLEDGE_GUIDELINE",
     "MANIFEST_FRAGMENTS",
     "NO_INVENTED_AVAILABILITY",
+    "SEARCH_WITHOUT_RESULTS_TEMPLATE",
     "SYNTHESIS_REMINDER",
     "SYNTHESIZE_EVIDENCE",
     "TOOL_GROUNDING_RULE_TEMPLATE",
@@ -308,9 +309,14 @@ UNGROUNDED_URL_DIRECTIVE: Final[str] = (
 
 #: Neutral fallback when a deflective answer has no salvageable substance.
 DEFLECTION_RESOLUTION_FALLBACK_TEMPLATE: Final[str] = (
-    "Tras contrastar la información y fuentes disponibles, no se obtuvieron datos empíricos directos "
-    "para '{user_text}'. La entidad o especificación consultada no figura en los catálogos o "
-    "anuncios oficiales vigentes."
+    "No tengo un dato verificado para responder a '{user_text}'. "
+    "No voy a inventarlo: puedo intentar otro enfoque si me lo pedís."
+)
+
+#: Used when a grounding tool ran but contributed nothing to the answer.
+SEARCH_WITHOUT_RESULTS_TEMPLATE: Final[str] = (
+    "Busqué en la web y no encontré evidencia directa para '{user_text}'. "
+    "No voy a inventar el dato."
 )
 
 #: Tool-catalogue grounding rule; ``{search_tool}`` is the live search tool name.

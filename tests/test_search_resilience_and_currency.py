@@ -64,7 +64,8 @@ def test_synthesize_deflection_resolution_general() -> None:
     user_query = "cual es el precio del sensor optico xyz 9000 en argentina?"
     resolution = _synthesize_deflection_resolution(raw_deflection, user_query)
 
-    assert "no se obtuvieron datos empíricos directos" in resolution
+    assert "No tengo un dato verificado" in resolution
+    assert "No voy a inventarlo" in resolution
     assert "xyz 9000" in resolution
     assert "La búsqueda no arrojó" not in resolution
     assert "Ripley" not in resolution

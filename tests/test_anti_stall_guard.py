@@ -111,3 +111,27 @@ def test_system_prompt_echo_is_detected() -> None:
     assert not _leaks_system_prompt(
         "Una explicación normal sobre grafos y vectores.", SYSTEM_MANIFEST
     )
+
+
+def test_deflection_fallback_strips_the_temporal_anchor() -> None:
+    """Internal directives never leak into the user-facing fallback."""
+    from gateway.guards import _synthesize_deflection_resolution
+
+    out = _synthesize_deflection_resolution(
+        "Lo siento, no puedo.", "[ANCLAJE TEMPORAL: hoy es viernes] ¿Quién ganó?"
+    )
+    assert "ANCLAJE TEMPORAL" not in out
+    assert "¿Quién ganó?" in out
+
+
+def test_deflection_fallback_distinguishes_a_fruitless_search() -> None:
+    """A search that found nothing is reported honestly, not disguised."""
+    from gateway.guards import _synthesize_deflection_resolution
+
+    searched = _synthesize_deflection_resolution(
+        "no pude", "la versión de Python", search_attempted=True
+    )
+    unsearched = _synthesize_deflection_resolution("no pude", "la versión de Python")
+
+    assert "Busqué en la web" in searched
+    assert "Busqué en la web" not in unsearched

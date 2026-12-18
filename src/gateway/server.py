@@ -786,7 +786,11 @@ async def _react_stream(
 
             if is_deflection:
                 yield _reset_frame(completion_id, created_time, model_name)
-                clean_final = _synthesize_deflection_resolution(clean_final, user_text)
+                clean_final = _synthesize_deflection_resolution(
+                    clean_final,
+                    user_text,
+                    search_attempted=bool(tools_used & {"web_search", "verify_source"}),
+                )
                 yield _content_frame(completion_id, created_time, model_name, clean_final)
             elif is_stall:
                 clean_final = (
@@ -922,9 +926,9 @@ async def _react_stream(
                 model_name,
                 tool_event_result(call, result, duration_ms),
             )
-            session.record_turn(
-                "TOOL", format_observation(call.name, result), universe_id
-            )
+            observation = format_observation(call.name, result)
+            logger.info("tool %s observation: %s", call.name, observation[:800])
+            session.record_turn("TOOL", observation, universe_id)
             if result.get("status") != "success":
                 failed_this_round += 1
                 failure_details.append(

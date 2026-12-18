@@ -13,6 +13,7 @@ from typing import Final
 
 from inference.prompt_fragments import (
     DEFLECTION_RESOLUTION_FALLBACK_TEMPLATE,
+    SEARCH_WITHOUT_RESULTS_TEMPLATE,
     UNGROUNDED_URL_DIRECTIVE,
 )
 
@@ -165,8 +166,23 @@ def _is_deflective_surrender(text: str) -> bool:
     return bool(_DEFLECTION_PATTERNS.search(clean))
 
 
-def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
-    """Transform an uncorrected deflective apology into a dignified, objective technical answer."""
+#: Internal temporal anchor prepended to the user turn; never echoed back.
+_TEMPORAL_ANCHOR_RE: Final[re.Pattern[str]] = re.compile(r"^\s*\[ANCLAJE TEMPORAL:[^\]]*\]\s*")
+
+
+def _strip_temporal_anchor(text: str) -> str:
+    """Drop the internal temporal anchor from user text before echoing it."""
+    return _TEMPORAL_ANCHOR_RE.sub("", text.strip())
+
+
+def _synthesize_deflection_resolution(
+    text: str, user_text: str, search_attempted: bool = False
+) -> str:
+    """Transform an uncorrected deflective apology into a dignified, objective technical answer.
+
+    ``search_attempted`` selects an honest fallback: a search that found nothing
+    is reported as such, never disguised as verified information.
+    """
     lines = text.splitlines()
     filtered: list[str] = []
     for line in lines:
@@ -200,9 +216,12 @@ def _synthesize_deflection_resolution(text: str, user_text: str) -> str:
         for line in cleaned.splitlines()
         if line.strip()
     ):
-        return DEFLECTION_RESOLUTION_FALLBACK_TEMPLATE.format(
-            user_text=user_text.strip()
+        template = (
+            SEARCH_WITHOUT_RESULTS_TEMPLATE
+            if search_attempted
+            else DEFLECTION_RESOLUTION_FALLBACK_TEMPLATE
         )
+        return template.format(user_text=_strip_temporal_anchor(user_text))
     return cleaned
 
 
