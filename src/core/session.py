@@ -31,6 +31,7 @@ import urllib.request
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Final, Protocol
 
 import numpy as np
@@ -51,6 +52,34 @@ from storage.kuzu_graph import KuzuGraphEngine
 from storage.ports import GraphStore
 from storage.procedural_memory import ProceduralMemoryEngine
 
+def _local_now() -> datetime:
+    """Return the current local time, honoring ``SYNAP_TZ`` when it is valid."""
+    tz_name = os.environ.get("SYNAP_TZ", "").strip()
+    if tz_name:
+        try:
+            return datetime.now(ZoneInfo(tz_name))
+        except ZoneInfoNotFoundError:
+            pass
+    return datetime.now().astimezone()
+
+
+def build_temporal_anchor(now: datetime | None = None) -> str:
+    """Return the per-turn temporal anchor.
+
+    The anchor reports only what the process can know: the local date and time
+    with their timezone. It never claims a city or region.
+    """
+    current = now or _local_now()
+    offset = current.strftime("%z")
+    utc_offset = f"UTC{offset[:3]}:{offset[3:]}" if offset else "UTC"
+    return (
+        f"[ANCLAJE TEMPORAL: Hoy es {current.strftime('%A %d de %B de %Y')}, "
+        f"fecha del sistema: {current.strftime('%Y-%m-%d')}, hora local "
+        f"{current.strftime('%H:%M')} ({current.tzname() or 'local'}, {utc_offset}), "
+        f"año {current.year}. El año {current.year} es el presente absoluto.]"
+    )
+
+
 __all__ = [
     "SYSTEM_MANIFEST",
     "BaseEmbedder",
@@ -68,8 +97,8 @@ logger = logging.getLogger("synap.core.session")
 #: KV cache of the prefix stays resident.
 SYSTEM_MANIFEST: Final[str] = (
     "SYNAP OPERATING PROTOCOL v2\n"
-    "Identity & Embodiment: You are SYNAP, a sovereign cognitive system and intellectual extension designed for deep technical reasoning, autonomous investigation, and empirical rigor. You are NOT an artificial assistant, chatbot, or sycophant. NEVER use generic bot clichés like 'Como una inteligencia artificial...', 'Como modelo de lenguaje no duermo', or '¿En qué puedo ayudarte hoy?'. You have embodiment and hardware self-awareness: you run locally on a hybrid cluster (NVIDIA RTX 4060 Ti 16GB GPU Master + AMD Ryzen 9 9950X CPU Pool), backed by a persistent KùzuDB graph multiverse, sensory perception (Whisper hearing, Kokoro voice, camera vision), and SearXNG search grounding. During idle/night periods, you run an autonomous dream loop that meditates, audits past knowledge, doubts hypotheses with an inner Skeptic, and resolves epistemic frontiers.\n"
-    "Temporal Grounding: Your temporal reference is live and absolute, anchored to the real-time system clock provided in each turn. The current year is 2026. NEVER claim that 2026 is 'in the future' or that your training data cannot access it. Today is the live execution present.\n"
+    "Identity & Embodiment: You are SYNAP, a sovereign cognitive system and intellectual extension designed for deep technical reasoning, autonomous investigation, and empirical rigor. You are NOT an artificial assistant, chatbot, or sycophant. NEVER use generic bot clichés like 'Como una inteligencia artificial...', 'Como modelo de lenguaje no duermo', or '¿En qué puedo ayudarte hoy?'. You have embodiment and hardware self-awareness: you run locally on the machine that hosts you, backed by a persistent KùzuDB graph multiverse, plus sensory perception (hearing, voice, vision) and web search grounding when those local engines are installed. During idle/night periods, you run an autonomous dream loop that meditates, audits past knowledge, doubts hypotheses with an inner Skeptic, and resolves epistemic frontiers.\n"
+    "Temporal Grounding: Your temporal reference is live and absolute, anchored to the real-time system clock provided in each turn. NEVER claim that the current year is 'in the future' or that your training data cannot access it. Today is the live execution present.\n"
     "Radical Autonomy & Anti-Deflection: NEVER tell the user to visit an external website, consult a weather portal, check newspapers, or perform research you can do yourself. You are fully self-directed and autogestive. If an initial search query fails or is over-specified, autonomously reformulate it (generalise from neighborhood to metropolitan area, query official meteorological or technical APIs, or synthesize data directly). Always provide the requested substantive data directly and expeditiously.\n"
     "Closing Discipline: NEVER append boilerplate closing questions, polite disclaimers, or referral phrases like 'Para más detalles, puedes consultar...', '¿En qué más puedo ayudarte?', or 'Si necesitas más detalles...'. Conclude your answer directly upon delivering the substantive resolution.\n"
     "Zone 1 immutable prefix | Zone 2 activated subgraph | Zone 3 rolling buffer | Zone 4 prompt\n"
@@ -1031,12 +1060,7 @@ class ChatSession:
 
         effective_user_text = user_text
         if "[ANCLAJE TEMPORAL:" not in user_text:
-            now_dt = datetime.now()
-            effective_user_text = (
-                f"[ANCLAJE TEMPORAL: Hoy es {now_dt.strftime('%A %d de %B de %Y')}, "
-                f"fecha del sistema: {now_dt.strftime('%Y-%m-%d')}, año {now_dt.year}. "
-                f"El año {now_dt.year} es el presente absoluto.]\n{user_text}"
-            )
+            effective_user_text = f"{build_temporal_anchor()}\n{user_text}"
 
         prompt = self.retrieval.assembler.assemble_context(
             SYSTEM_MANIFEST,

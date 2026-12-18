@@ -9,12 +9,12 @@ import os
 import threading
 import time
 import uuid
-from datetime import datetime
 from typing import Any, AsyncGenerator
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from core.session import build_temporal_anchor
 from gateway.react import (
     detect_deep_exploration,
     resolve_max_tool_iterations,
@@ -351,16 +351,7 @@ def register_chat_routes(app: FastAPI, session_manager: SessionManager) -> None:
                 last_user_msg = f"{dream_block}\n{last_user_msg}"
 
         # 4. Inject live temporal ground-truth anchor
-        now_dt = datetime.now()
-        date_str = now_dt.strftime("%A %d de %B de %Y")
-        time_str = now_dt.strftime("%H:%M")
-        temporal_anchor = (
-            f"[ANCLAJE TEMPORAL: Hoy es {date_str}, {time_str} ART (Buenos Aires, Argentina). "
-            f"Fecha de ejecución real del sistema: {now_dt.strftime('%Y-%m-%d')}. "
-            f"El año actual es {now_dt.year}. Cualquier referencia a {now_dt.year} es el PRESENTE ABSOLUTO, NO es el futuro. "
-            f"Tus datos, herramientas y análisis operan en tiempo real sobre esta fecha.]"
-        )
-        last_user_msg = f"{temporal_anchor}\n{last_user_msg}"
+        last_user_msg = f"{build_temporal_anchor()}\n{last_user_msg}"
 
         # Deep exploration: the '/think:deep' directive (or the explicit flag)
         # asks the turn to branch instead of retrying linearly. The directive

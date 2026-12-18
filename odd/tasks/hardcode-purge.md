@@ -1,0 +1,94 @@
+# Hardcode purge: portability and honest reasoning
+
+Objective: remove environment facts and naive patches baked into the platform,
+so it works the same wherever it is installed and whoever uses it. Branch
+`feature/ael-mutantqa-adoption`. Runner:
+`.venv/bin/python -m pytest tests --ignore=tests/stress`, plus `mypy` and
+`ael check --strict </dev/null`.
+
+## Specs
+
+- **S1** No environment fact (user name, location, date, hardware, model,
+  binary path) is written by hand: it is detected, configured through an env
+  override, or omitted.
+- **S2** No fallback pretends to have succeeded: missing data is reported as
+  unavailable, never invented.
+- **S3** No absolute path or machine-specific assumption in `src/`.
+- **S4** Prompt text has one source per fragment; no stale year, hardware or
+  domain bias in the immutable manifest.
+- **S5** Behavior is unchanged everywhere the specs above do not apply;
+  `pytest`, `mypy` and `ael check --strict` stay green after every slice.
+
+## Tasks
+
+### P0 - identity, time, locale
+
+- [x] **T1** Anonymous identity instead of a hardcoded person
+      (`routes/chat.py`, `routes/sensory.py`, `inference/config.py`).
+- [x] **T2** One temporal anchor builder, real timezone, no city claim
+      (`core/session.py`, `routes/chat.py`).
+- [x] **T3** No baked year in the immutable manifest (`core/session.py`).
+- [x] **T4** Hardware/model labels configured or measured, never fixed prose
+      (`inference/config.py`, `gateway/server.py`, `cli/display.py`,
+      `core/session.py`).
+- [x] **T5** Bilingual night/state detection (`gateway/server.py`).
+- [x] **T15** No fabricated telemetry: weather and cluster status are real or
+      unavailable (`routes/sensory.py`, `gateway/server.py`).
+
+### P1 - portability
+
+- [ ] **T6** `shutil.which` + `TESSERACT_BIN` instead of the brew path
+      (`mcp/tools/ocr.py`).
+- [ ] **T7** Invariant test: no absolute user path in `src/`.
+- [ ] **T8** Remaining literal endpoints to `inference/config.py`.
+- [ ] **T9** One model identity in config.
+- [ ] **T10** Incident timeouts as named constants with rationale.
+- [ ] **T11** State/history directory configurable (`SYNAP_STATE_DIR`, XDG
+      default) instead of cwd-relative `data/`.
+
+### P2 - prompt architecture
+
+- [ ] **T12** Prompt fragments module; one copy of the anti-deflection/anti-stall guidance.
+- [ ] **T13** Manifest composed from fragments; no extraction contract in Zone 1.
+- [ ] **T14** Generic goal fallback directive instead of the math-book template.
+
+### P3 - grounding
+
+- [ ] **T16** No asyncio special case in the stdlib grounder.
+- [ ] **T17** Generic year stripping in the search query.
+- [ ] **T18** Audit success-reporting fallbacks without evidence.
+- [ ] **T19** No silent bare excepts (`reasoning/engine.py`, `routes/chat.py`,
+      `cli/prompt.py`).
+
+### P4 - debt and guards
+
+- [ ] **T20** `context_assembler.py`: remove the unused constant and dead
+      helper, correct the 60k/52k docstrings to 32k.
+- [ ] **T21** Named thresholds in `guards.py`.
+- [ ] **T22** Permanent invariant tests (no person/hardware/year in prompts,
+      no absolute paths, fragments, `SYNAP_TZ`).
+
+## Log
+
+- **L1** User request, verbatim: "tambien quiero que revises el codigo buscando
+  prompots o patrones hardcodeados que hallan quedado de mala resolucion de
+  problemas previos"
+- **L2** User request, verbatim: "armate un plan de purga depuracion y fixes de
+  la plataforma ya que en su momento se aplicaron soluciones ingenuas a
+  problemas como \"que tal va a estar el clima en buenos aires hoy?\" en lugar
+  de hacer inteligente la arquitectura se hardcodeo y sesgo el razonamiento.
+  Debe funcionar bien y ser resiliente sin importar donde se instale y sin
+  importar quien la use"
+- **L3** User decision, verbatim: "si avanza con eso" (P0 + T15).
+- **L4** T1/T4/T5/T15 evidence: anonymous identity gates recognition,
+  user-learning writes and directives; the presence briefing reports
+  weather/cluster as unavailable objects; the night regex matches Spanish and
+  English; hardware/model labels come from `SYNAP_HARDWARE_*` and
+  `SYNAP_MAIN_MODEL`/`SYNAP_WORKER_MODEL` with `/api/cluster/status` probing
+  `/props` and marking each model `measured` or `configured`. 22 new tests;
+  full suite 536 passed, 6 deselected.
+- **L5** T2/T3/T4-manifest evidence: `build_temporal_anchor` is the only
+  anchor builder (core and gateway), honors `SYNAP_TZ`, reports the local
+  offset and never a city; the manifest no longer carries a year or specific
+  hardware. Three tests in `tests/test_temporal_anchor.py`; the self-model test
+  now asserts portability instead of the removed strings.

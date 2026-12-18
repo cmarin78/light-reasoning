@@ -56,8 +56,11 @@ def test_system_manifest_self_model_identity() -> None:
     """Verify that SYSTEM_MANIFEST contains explicit Synap identity and anti-deflection directives."""
     assert "Identity & Embodiment: You are SYNAP" in SYSTEM_MANIFEST
     assert "sovereign cognitive system" in SYSTEM_MANIFEST
-    assert "RTX 4060 Ti" in SYSTEM_MANIFEST
-    assert "Ryzen 9 9950X" in SYSTEM_MANIFEST
+    assert "run locally on the machine that hosts you" in SYSTEM_MANIFEST
+    # The immutable prefix must stay portable: hardware is reported by the
+    # status surfaces, never baked into the prompt.
+    assert "RTX 4060 Ti" not in SYSTEM_MANIFEST
+    assert "Ryzen 9 9950X" not in SYSTEM_MANIFEST
     assert "autonomous dream loop" in SYSTEM_MANIFEST
     assert "Radical Autonomy & Anti-Deflection" in SYSTEM_MANIFEST
     assert "NEVER tell the user to visit an external website" in SYSTEM_MANIFEST
