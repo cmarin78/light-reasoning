@@ -2,13 +2,13 @@ import { normalizeForSpeech, splitSpeechChunks } from "./modules/speech.js";
 import { createEmergingCardsRenderer, extractEmergingData } from "./modules/emerging.js";
 import { escapeHtml } from "./modules/markdown.js";
 import { loadSelectedVoice, saveSelectedVoice, speechLanguage } from "./modules/voice-settings.js";
+import { createOrbRenderer } from "./modules/orb-renderer.js";
 
 (function() {
   "use strict";
 
   // Elements
   const canvas = document.getElementById("orb-canvas");
-  const ctx = canvas.getContext("2d");
   const orbTrigger = document.getElementById("orb-trigger");
   const statePill = document.getElementById("state-pill");
   const stateLabel = document.getElementById("state-label");
@@ -31,7 +31,6 @@ import { loadSelectedVoice, saveSelectedVoice, speechLanguage } from "./modules/
   let audioChunks = [];
   let currentAudio = null;
   let camStream = null;
-  let audioData = new Uint8Array(64);
 
   // Continuous Hands-Free Dialogue State
   let continuousMode = false;
@@ -99,105 +98,32 @@ import { loadSelectedVoice, saveSelectedVoice, speechLanguage } from "./modules/
   }
 
   // Visualizer / Siri Fluid Orb Animation
-  let phase = 0;
-  function renderOrb() {
-    requestAnimationFrame(renderOrb);
+  function handleVoiceActivity(volume) {
+    const SPEECH_THRESHOLD = 0.045; // energy threshold for human speech
+    const SILENCE_TIMEOUT_MS = 1250; // pause threshold to submit question (1.25s)
 
-    const w = canvas.width;
-    const h = canvas.height;
-    const cx = w / 2;
-    const cy = h / 2;
-
-    ctx.clearRect(0, 0, w, h);
-
-    // Audio reactivity amplitude
-    let volume = 0;
-    if (analyser && (currentState === "listening" || currentState === "speaking")) {
-      analyser.getByteFrequencyData(audioData);
-      let sum = 0;
-      for (let i = 0; i < audioData.length; i++) sum += audioData[i];
-      volume = (sum / audioData.length) / 255;
-
-      // Continuous Hands-Free VAD (Voice Activity & Silence Detection)
-      if (continuousMode && currentState === "listening") {
-        const SPEECH_THRESHOLD = 0.045; // energy threshold for human speech
-        const SILENCE_TIMEOUT_MS = 1250; // pause threshold to submit question (1.25s)
-
-        if (volume > SPEECH_THRESHOLD) {
-          userSpokeInCurrentTurn = true;
-          silenceStartTs = null;
-        } else if (userSpokeInCurrentTurn) {
-          if (silenceStartTs === null) {
-            silenceStartTs = Date.now();
-          } else if (Date.now() - silenceStartTs > SILENCE_TIMEOUT_MS) {
-            silenceStartTs = null;
-            userSpokeInCurrentTurn = false;
-            stopListening();
-          }
-        }
+    if (volume > SPEECH_THRESHOLD) {
+      userSpokeInCurrentTurn = true;
+      silenceStartTs = null;
+    } else if (userSpokeInCurrentTurn) {
+      if (silenceStartTs === null) {
+        silenceStartTs = Date.now();
+      } else if (Date.now() - silenceStartTs > SILENCE_TIMEOUT_MS) {
+        silenceStartTs = null;
+        userSpokeInCurrentTurn = false;
+        stopListening();
       }
     }
-
-    phase += (currentState === "thinking" ? 0.08 : 0.02) + (volume * 0.05);
-
-    // Base radius
-    const baseRadius = 140 + (volume * 45);
-
-    // 4 Layered Organic Siri Waves
-    const layers = [
-      { color: "rgba(34, 211, 238, 0.55)", speed: 1.0, freq: 5, amp: 14 + volume * 40 },
-      { color: "rgba(168, 85, 247, 0.5)", speed: -1.3, freq: 6, amp: 18 + volume * 50 },
-      { color: "rgba(59, 130, 246, 0.45)", speed: 1.7, freq: 4, amp: 12 + volume * 35 },
-      { color: "rgba(236, 72, 153, 0.35)", speed: -0.8, freq: 7, amp: 16 + volume * 45 }
-    ];
-
-    if (currentState === "thinking") {
-      layers[0].color = "rgba(168, 85, 247, 0.8)";
-      layers[1].color = "rgba(59, 130, 246, 0.7)";
-    } else if (currentState === "speaking") {
-      layers[0].color = "rgba(34, 197, 94, 0.7)";
-      layers[1].color = "rgba(34, 211, 238, 0.6)";
-    }
-
-    layers.forEach(layer => {
-      ctx.beginPath();
-      for (let angle = 0; angle <= Math.PI * 2; angle += 0.04) {
-        const offset = Math.sin(angle * layer.freq + phase * layer.speed) * layer.amp;
-        const r = baseRadius + offset;
-        const x = cx + Math.cos(angle) * r;
-        const y = cy + Math.sin(angle) * r;
-        if (angle === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.closePath();
-      ctx.fillStyle = layer.color;
-      ctx.globalCompositeOperation = "screen";
-      ctx.fill();
-    });
-
-    // Central Core Glow
-    const coreGrad = ctx.createRadialGradient(cx, cy, 10, cx, cy, baseRadius * 0.85);
-    if (currentState === "thinking") {
-      coreGrad.addColorStop(0, "rgba(255, 255, 255, 0.95)");
-      coreGrad.addColorStop(0.3, "rgba(168, 85, 247, 0.8)");
-      coreGrad.addColorStop(1, "rgba(59, 130, 246, 0)");
-    } else if (currentState === "speaking") {
-      coreGrad.addColorStop(0, "rgba(255, 255, 255, 0.95)");
-      coreGrad.addColorStop(0.3, "rgba(34, 211, 238, 0.8)");
-      coreGrad.addColorStop(1, "rgba(34, 197, 94, 0)");
-    } else {
-      coreGrad.addColorStop(0, "rgba(255, 255, 255, 0.9)");
-      coreGrad.addColorStop(0.3, "rgba(59, 130, 246, 0.7)");
-      coreGrad.addColorStop(1, "rgba(34, 211, 238, 0)");
-    }
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, baseRadius * 0.85, 0, Math.PI * 2);
-    ctx.fillStyle = coreGrad;
-    ctx.fill();
-    ctx.globalCompositeOperation = "source-over";
   }
-  renderOrb();
+
+  const orb = createOrbRenderer({
+    canvas,
+    getState: () => currentState,
+    getAnalyser: () => analyser,
+    isContinuous: () => continuousMode,
+    onVolume: handleVoiceActivity,
+  });
+  orb.renderOrb();
 
   // Audio Recording (Faster-Whisper STT)
   async function startListening() {

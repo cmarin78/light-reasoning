@@ -332,3 +332,13 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   harness - which caught a real ReferenceError (`escapeHtml` was still passed
   to the emerging cards renderer) that `node --check` could not see.
   467 passed, `mypy` clean, `ael` 0 findings.
+- **L39** T14 (next increment): `modules/orb-renderer.js` owns the canvas orb
+  drawing (`createOrbRenderer({canvas, getState, getAnalyser, isContinuous,
+  onVolume})`); the VAD state machine stays in voice.js as
+  `handleVoiceActivity(volume)`, which the renderer calls with the measured
+  volume. voice.js lost its canvas context, audio buffer and phase. The gateway
+  asset test covers it. Verified with `node --check`, inline Node assertions
+  under a recording canvas-context proxy and a frame stub (clears the canvas,
+  reads the analyser, forwards the volume only while listening/speaking and
+  continuous) and the DOM-stub harness on both entries. 467 passed, `mypy`
+  clean, `ael` 0 findings.
