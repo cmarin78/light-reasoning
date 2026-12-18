@@ -124,3 +124,13 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   weights with the same `clamp` helper. `DEAD_END_GAMMA` has one definition.
   5 tests in `tests/test_penalty_ledger.py`; 445 passed, 78.22% coverage,
   `mypy` clean, `ael` 0 findings.
+- **L14** T8: periodic post-mortem consolidation during long sessions.
+  Evidence: Zone 3 holds 17,664 tokens, the eviction monitor already exposes
+  `evicted_turns`, and the consolidator reads the active buffer, so a batch of
+  evictions means its lessons can be stored early. `PeriodicConsolidation`
+  (default: every 16 evictions) owns the trigger; the session schedules a
+  deterministic-only run (`synthesize=False`) in the extraction pool after each
+  eviction batch, serialized so runs never overlap. The close-time run keeps
+  the CPU synthesis. 4 tests (interval, disable, scheduling, no synthesis).
+  449 tests: 448 passed; the load-flaky reranker latency check passes alone in
+  0.11 s. Coverage 78.31%, `mypy` clean, `ael` 0 findings.

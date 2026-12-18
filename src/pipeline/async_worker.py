@@ -227,6 +227,17 @@ class AsyncExtractionPipeline:
             in_flight = self._in_flight
         return self._queue.qsize() + in_flight
 
+    def submit_background(self, job: Callable[[], None]) -> None:
+        """Run one maintenance job in the worker pool without blocking.
+
+        The job shares the extraction pool so no second set of threads is
+        opened; when the pipeline is stopped the job is dropped.
+        """
+        executor = self._executor
+        if executor is None:
+            return
+        executor.submit(job)
+
     def stats(self) -> dict[str, int]:
         """Return a snapshot of the pipeline counters."""
         with self._metrics_lock:

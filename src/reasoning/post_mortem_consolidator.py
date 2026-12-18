@@ -42,7 +42,9 @@ __all__ = [
     "ConsolidationReport",
     "DEFAULT_CONSOLIDATOR_URL",
     "DEFAULT_CONSOLIDATOR_MODEL",
+    "DEFAULT_PERIODIC_EVICTIONS",
     "EXPERIENCE_DIRECTIVE_PREFIX",
+    "PeriodicConsolidation",
 ]
 
 #: CPU worker pool that performs the post-session synthesis.
@@ -62,6 +64,29 @@ SYNTHESIS_TEMPERATURE: Final[float] = 0.3
 
 #: Prefix of the directive injected in the following turns.
 EXPERIENCE_DIRECTIVE_PREFIX: Final[str] = "[EXPERIENCIA PREVIA CONSOLIDADA:"
+
+#: Evictions between two mid-session consolidations of a long conversation.
+DEFAULT_PERIODIC_EVICTIONS: Final[int] = 16
+
+
+@dataclass(frozen=True)
+class PeriodicConsolidation:
+    """Decides when a long session consolidates its trajectory mid-flight.
+
+    The eviction counter is the evidence: the consolidator reads the rolling
+    buffer, so a batch of evicted turns means the buffer has moved on and its
+    lessons can be stored before the session ends. The mid-session run is
+    deterministic only; the LLM synthesis stays a close-time refinement.
+    """
+
+    interval_evictions: int = DEFAULT_PERIODIC_EVICTIONS
+
+    def due(self, evicted_turns: int, last_consolidated: int) -> bool:
+        """Return whether a consolidation is due."""
+        if self.interval_evictions <= 0:
+            return False
+        return int(evicted_turns) - int(last_consolidated) >= self.interval_evictions
+
 
 #: Markers that identify a correction of the user.
 _CORRECTION_MARKERS: Final[tuple[str, ...]] = (

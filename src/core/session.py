@@ -19,8 +19,10 @@ happens in the background.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -37,6 +39,7 @@ from multiverse.engine import MultiverseEngine
 from pipeline.async_worker import AsyncExtractionPipeline
 from pipeline.eviction_monitor import DEFAULT_ZONE3_TOKEN_LIMIT, EvictionMonitor
 from pipeline.triple_extractor import TripleExtractor
+from reasoning.post_mortem_consolidator import PeriodicConsolidation
 from retrieval.reranker import lexical_score
 from retrieval.stack import CROSS_ENCODER_MIN_LOGIT, RetrievalStack
 from retrieval.text import STOPWORDS as _STOPWORDS
@@ -56,6 +59,8 @@ __all__ = [
     "PreparedTurn",
     "build_embedder",
 ]
+
+logger = logging.getLogger("synap.core.session")
 
 #: Immutable Zone 1 of every Synap prompt. Byte-identical across turns so the
 #: KV cache of the prefix stays resident.
@@ -518,6 +523,10 @@ class ChatSession:
         self.client = self._build_client()
         self.turn_count = 0
         self.last_prepared: PreparedTurn | None = None
+        self._consolidation = PeriodicConsolidation()
+        self._last_consolidated_evictions = 0
+        self._consolidation_lock = threading.Lock()
+        self._consolidation_run_lock = threading.Lock()
         self._closed = False
 
     # ------------------------------------------------------------------
@@ -1023,6 +1032,47 @@ class ChatSession:
             # Non-blocking hand-off: the pipeline digests the turns in the
             # background while the user keeps typing.
             self.pipeline.enqueue_evicted_turns(universe_id, evicted)
+            self._maybe_consolidate(monitor.evicted_turns, universe_id)
+
+    def _maybe_consolidate(self, evicted_turns: int, universe_id: str) -> None:
+        """Schedule a deterministic mid-session consolidation when due.
+
+        The close-time consolidation still refines the lessons with the CPU
+        synthesis; the periodic one only runs the deterministic extraction so
+        it never competes with the conversation for the worker pool.
+        """
+        with self._consolidation_lock:
+            if not self._consolidation.due(
+                evicted_turns, self._last_consolidated_evictions
+            ):
+                return
+            self._last_consolidated_evictions = evicted_turns
+        self.pipeline.submit_background(
+            lambda: self._consolidate_in_background(universe_id)
+        )
+
+    def _consolidate_in_background(self, universe_id: str) -> None:
+        """Run one deterministic consolidation off the inference thread."""
+        from reasoning.post_mortem_consolidator import PostMortemConsolidator
+
+        if not self._consolidation_run_lock.acquire(blocking=False):
+            return
+        try:
+            report = PostMortemConsolidator(session=self).consolidate_sync(
+                universe_id=universe_id, synthesize=False
+            )
+            if report.error:
+                logger.warning("periodic consolidation: %s", report.error)
+            else:
+                logger.debug(
+                    "periodic consolidation stored %d heuristics from %d events",
+                    report.count,
+                    report.events_analysed,
+                )
+        except Exception as exc:  # noqa: BLE001 - background maintenance never fails the session
+            logger.warning("periodic consolidation failed: %s", exc)
+        finally:
+            self._consolidation_run_lock.release()
 
     # ------------------------------------------------------------------
     # Universe management
