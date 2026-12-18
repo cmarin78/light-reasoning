@@ -7,6 +7,7 @@ import { copyToClipboard } from "./modules/clipboard.js";
 import { createCommandCards } from "./modules/command-cards.js";
 import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
 import { createStatusRefresher } from "./modules/status.js";
+import { createStreamView } from "./modules/stream-view.js";
 import { renderDeadEnds, renderTelemetry } from "./modules/message-meta.js";
 import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads, normalizeMessage, saveStoredThreads, syncThreadToServer, threadTitle } from "./modules/threads.js";
 
@@ -107,16 +108,12 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
 
   /* ---------------------------------------------------------------- math */
   /* ---------------------------------------------------------------- scroll */
-  function isNearBottom() {
-    const gap = el.stream.scrollHeight - el.stream.scrollTop - el.stream.clientHeight;
-    return gap < 120;
-  }
-
-  function scrollToBottom(force) {
-    if (force || isNearBottom()) {
-      el.stream.scrollTop = el.stream.scrollHeight;
-    }
-  }
+  const streamView = createStreamView({
+    state,
+    stream: el.stream,
+    renderMath,
+    enhanceCodeBlocks,
+  });
 
   /* ---------------------------------------------------------------- threads */
   function loadThreads() {
@@ -677,7 +674,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       renderMath(content);
       enhanceCodeBlocks(content);
     });
-    scrollToBottom(true);
+    streamView.scrollToBottom(true);
   }
 
   function setStreaming(streaming) {
@@ -971,16 +968,6 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   const statusRefresher = createStatusRefresher({ el, renderUniverses });
 
   /* ---------------------------------------------------------------- chat */
-  function scheduleRender(content) {
-    if (state.frame) return;
-    state.frame = window.requestAnimationFrame(function () {
-      state.frame = null;
-      renderMath(content);
-      enhanceCodeBlocks(content);
-      scrollToBottom(false);
-    });
-  }
-
   async function streamAssistantTurn(thread, assistant, node) {
     const content = node.querySelector(".content");
     const bubble = node.querySelector(".bubble");
@@ -993,7 +980,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
 
     node.classList.add("streaming");
     setStreaming(true);
-    scrollToBottom(true);
+    streamView.scrollToBottom(true);
 
     const controller = new AbortController();
     state.controller = controller;
@@ -1026,7 +1013,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let pending = "";
-      const keepBottom = isNearBottom();
+      const keepBottom = streamView.isNearBottom();
 
       while (true) {
         const { value, done } = await reader.read();
@@ -1063,7 +1050,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
           if (state.controller) state.controller.abort();
           break;
         }
-        scrollToBottom(keepBottom);
+        streamView.scrollToBottom(keepBottom);
       }
     } catch (error) {
       if (error && error.name === "AbortError") {
@@ -1112,7 +1099,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       }
       renderMath(content);
       enhanceCodeBlocks(content);
-      scrollToBottom(false);
+      streamView.scrollToBottom(false);
       statusRefresher.refreshStats();
       statusRefresher.refreshUniverses();
     }
@@ -1248,7 +1235,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
 
     node.classList.add("streaming");
     setStreaming(true);
-    scrollToBottom(true);
+    streamView.scrollToBottom(true);
 
     const controller = new AbortController();
     state.controller = controller;
@@ -1431,7 +1418,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
             badge.className = "goal-badge pill-err";
             tickerText.textContent = "Error durante ejecución: " + evt.error;
           }
-          scrollToBottom(false);
+          streamView.scrollToBottom(false);
         }
       }
     } catch (err) {
@@ -1608,7 +1595,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       const raw = delta.content || "";
       content.dataset.raw = raw;
       content.innerHTML = renderMarkdown(raw);
-      scheduleRender(content);
+      streamView.scheduleRender(content);
       return;
     }
     if (typeof delta.content === "string" && delta.content.length) {
@@ -1617,7 +1604,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       const raw = (content.dataset.raw || "") + delta.content;
       content.dataset.raw = raw;
       content.innerHTML = renderMarkdown(raw);
-      scheduleRender(content);
+      streamView.scheduleRender(content);
     }
   }
 

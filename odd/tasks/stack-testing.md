@@ -296,3 +296,12 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   persists) and the DOM-stub harness on both entries. 467 tests: 466 passed
   (the reranker latency check is load-sensitive). `mypy` clean, `ael` 0
   findings.
+- **L35** T14 (next increment): `modules/stream-view.js` owns the stream
+  viewport (`isNearBottom`, `scrollToBottom`, `scheduleRender`) behind
+  `createStreamView({state, stream, renderMath, enhanceCodeBlocks})`; app.js
+  passes the element and the renderers explicitly. The gateway asset test
+  covers it. Verified with `node --check`, inline Node assertions (near/far
+  detection, no scroll when far, forced scroll, coalesced render calling both
+  renderers and clearing the frame) and the DOM-stub harness on both entries.
+  467 tests: 466 passed; the live gateway health latency check is
+  load-sensitive. `mypy` clean, `ael` 0 findings.
