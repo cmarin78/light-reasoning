@@ -403,3 +403,15 @@ Runner: `.venv/bin/python -m pytest tests --ignore=tests/stress` plus
   listener. Verified with `node --check`, inline Node assertions (select
   cleared, options built, the persisted voice wins over the default) and the
   DOM-stub harness on both entries. 467 passed, `mypy` clean, `ael` 0 findings.
+- **L47** T14 (next increment, 176 lines - the biggest): `modules/message-actions.js`
+  owns `startEditingUserMessage`, `retryAssistantResponse` and
+  `executeEditUserMessage` behind `createMessageActions({activeThread, el,
+  renderConversation, saveThreads, state, streamAssistantTurn,
+  syncThreadToServer})`; app.js keeps the instantiation and two call sites.
+  The gateway asset test covers it. Verified with `node --check`, inline Node
+  assertions (edit rewrites the thread, pushes the user and assistant turns,
+  syncs state and persists, respects the streaming and index guards) and the
+  DOM-stub harness on both entries. 467 passed, `mypy` clean, `ael` 0 findings.
+  Note: the first factory missed `state`/`el` used inside the moved bodies;
+  the smoke harness cannot see free variables in uncalled functions, so it was
+  caught by reviewing the module before writing the assertion.

@@ -10,6 +10,7 @@ import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
 import { createStatusRefresher } from "./modules/status.js";
 import { renderToolCall, updateToolCall } from "./modules/tool-render.js";
 import { createFrameHandler } from "./modules/sse-frames.js";
+import { createMessageActions } from "./modules/message-actions.js";
 import { createStreamView } from "./modules/stream-view.js";
 import { createUniverseList } from "./modules/universe-list.js";
 import { createThreadList } from "./modules/thread-list.js";
@@ -305,78 +306,15 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
   });
 
   /* ---------------------------------------------------------------- render */
-  function startEditingUserMessage(msgNode, message, msgIdx) {
-    if (state.streaming) return;
-    const bubble = msgNode.querySelector(".bubble");
-    const content = msgNode.querySelector(".content");
-    const actions = msgNode.querySelector(".msg-actions");
-
-    if (bubble.querySelector(".msg-edit-box")) return;
-
-    content.style.display = "none";
-    if (actions) actions.style.display = "none";
-
-    const editBox = document.createElement("div");
-    editBox.className = "msg-edit-box";
-
-    const textarea = document.createElement("textarea");
-    textarea.className = "msg-edit-textarea";
-    const initialText = message.display_content || message.content || "";
-    textarea.value = initialText;
-
-    const footer = document.createElement("div");
-    footer.className = "msg-edit-footer";
-
-    const cancelBtn = document.createElement("button");
-    cancelBtn.className = "msg-edit-btn cancel";
-    cancelBtn.type = "button";
-    cancelBtn.textContent = "Cancelar";
-
-    const saveBtn = document.createElement("button");
-    saveBtn.className = "msg-edit-btn submit";
-    saveBtn.type = "button";
-    saveBtn.textContent = "Guardar y Reenviar";
-
-    footer.appendChild(cancelBtn);
-    footer.appendChild(saveBtn);
-    editBox.appendChild(textarea);
-    editBox.appendChild(footer);
-    bubble.appendChild(editBox);
-
-    textarea.focus();
-    textarea.style.height = "auto";
-    textarea.style.height = Math.max(72, textarea.scrollHeight + 4) + "px";
-
-    textarea.addEventListener("input", function () {
-      textarea.style.height = "auto";
-      textarea.style.height = Math.max(72, textarea.scrollHeight + 4) + "px";
-    });
-
-    function cancel() {
-      editBox.remove();
-      content.style.display = "";
-      if (actions) actions.style.display = "";
-    }
-
-    function submit() {
-      const newText = textarea.value.trim();
-      if (!newText) return;
-      executeEditUserMessage(msgIdx, newText);
-    }
-
-    cancelBtn.addEventListener("click", cancel);
-    saveBtn.addEventListener("click", submit);
-
-    textarea.addEventListener("keydown", function (e) {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        cancel();
-      } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        submit();
-      }
-    });
-  }
+  const messageActions = createMessageActions({
+    activeThread,
+    el,
+    renderConversation,
+    saveThreads,
+    state,
+    streamAssistantTurn,
+    syncThreadToServer,
+  });
 
   function messageNode(message, idx) {
     const node = document.createElement("div");
@@ -458,7 +396,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       editBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg> <span>Editar</span>';
       editBtn.addEventListener("click", function () {
         const currentIdx = state.messages.indexOf(message);
-        startEditingUserMessage(node, message, currentIdx >= 0 ? currentIdx : msgIdx);
+        messageActions.startEditingUserMessage(node, message, currentIdx >= 0 ? currentIdx : msgIdx);
       });
       actions.appendChild(editBtn);
 
@@ -490,7 +428,7 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
       retryBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2v6h-6"></path><path d="M3 12a9 9 0 0 1 15-6.7L21 8"></path><path d="M3 22v-6h6"></path><path d="M21 12a9 9 0 0 1-15 6.7L3 16"></path></svg> <span>Reintentar</span>';
       retryBtn.addEventListener("click", function () {
         const currentIdx = state.messages.indexOf(message);
-        retryAssistantResponse(currentIdx >= 0 ? currentIdx : msgIdx);
+        messageActions.retryAssistantResponse(currentIdx >= 0 ? currentIdx : msgIdx);
       });
       actions.appendChild(retryBtn);
 
@@ -875,109 +813,6 @@ import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads
     }
   }
 
-  async function retryAssistantResponse(msgIdx) {
-    if (state.streaming) return;
-    const thread = activeThread();
-    if (!thread || !thread.messages.length) return;
-
-    let targetIdx = typeof msgIdx === "number" ? msgIdx : -1;
-    if (targetIdx < 0 || targetIdx >= thread.messages.length) {
-      for (let i = thread.messages.length - 1; i >= 0; i--) {
-        if (thread.messages[i].role === "assistant") {
-          targetIdx = i;
-          break;
-        }
-      }
-    }
-    if (targetIdx < 0) return;
-
-    // Truncate thread to targetIdx
-    thread.messages = thread.messages.slice(0, targetIdx);
-
-    const assistant = {
-      role: "assistant",
-      content: "",
-      warnings: [],
-      telemetry: null,
-      finish_reason: null,
-      stopped_reason: null,
-    };
-    thread.messages.push(assistant);
-    thread.updated_at = Date.now();
-    state.messages = thread.messages;
-    saveThreads();
-    syncThreadToServer(thread);
-
-    renderConversation();
-
-    const nodes = el.threadView.querySelectorAll(".msg.assistant");
-    const node = nodes[nodes.length - 1];
-    if (node) {
-      await streamAssistantTurn(thread, assistant, node);
-    }
-  }
-
-  async function executeEditUserMessage(msgIdx, newText) {
-    if (state.streaming) return;
-    const thread = activeThread();
-    if (!thread || msgIdx < 0 || msgIdx >= thread.messages.length) return;
-
-    const oldMsg = thread.messages[msgIdx];
-    thread.messages = thread.messages.slice(0, msgIdx);
-
-    let promptWithAttachments = newText.trim();
-    if (oldMsg.attachments && oldMsg.attachments.length) {
-      const parts = [];
-      oldMsg.attachments.forEach(function (att) {
-        if (att.file_type === "image") {
-          let imgBlock = "[Attached Image: " + att.file_path + " (" + att.filename + ")]";
-          if (att.content_snippet && att.content_snippet.trim()) {
-            imgBlock += "\n[Extracted Text via OCR]:\n```\n" + att.content_snippet.trim() + "\n```";
-          }
-          parts.push(imgBlock);
-        } else if (att.file_type === "text") {
-          parts.push("[Attached File: " + att.filename + "]\n```\n" + (att.content_snippet || "") + "\n```");
-        } else {
-          parts.push("[Attached File: " + att.file_path + " (" + att.filename + ")]");
-        }
-      });
-      const defaultInstruction = "Por favor analiza y describe detalladamente el contenido de los archivos adjuntos.";
-      promptWithAttachments = parts.join("\n\n") + "\n\n" + (newText.trim() || defaultInstruction);
-    }
-
-    const userMessage = {
-      role: "user",
-      content: promptWithAttachments,
-      display_content: newText.trim() || (oldMsg.attachments && oldMsg.attachments.length ? "Analizar archivo(s) adjunto(s)" : ""),
-      attachments: oldMsg.attachments || [],
-      telemetry: null,
-    };
-    thread.messages.push(userMessage);
-
-    const assistant = {
-      role: "assistant",
-      content: "",
-      warnings: [],
-      telemetry: null,
-      finish_reason: null,
-      stopped_reason: null,
-    };
-    thread.messages.push(assistant);
-    thread.updated_at = Date.now();
-    state.messages = thread.messages;
-    saveThreads();
-    syncThreadToServer(thread);
-
-    renderConversation();
-
-    const nodes = el.threadView.querySelectorAll(".msg.assistant");
-    const node = nodes[nodes.length - 1];
-    if (node) {
-      await streamAssistantTurn(thread, assistant, node);
-    }
-  }
-
-  /* ---------------------------------------------------------------- slash commands */
   const slashMenu = createSlashMenu({
     menu: el.slashMenu,
     prompt: el.prompt,
