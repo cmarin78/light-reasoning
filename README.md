@@ -67,6 +67,33 @@ environment; `src/inference/config.py` is the source of truth.
 | `SYNAP_DEFAULT_USER_NAME` | empty (anonymous) | Fallback identity for a request that names no user |
 | `SYNAP_DB_PATH` | `./data/kuzu_reasoning_graph` | KùzuDB graph directory |
 | `SYNAP_WAL_PATH` | `./data/episodic_wal.duckdb` | DuckDB episodic WAL |
+| `SYNAP_SEARCH_PROVIDER` | `auto` | `auto`, `searxng`, `brave`, `tavily` or `langsearch` |
+| `SYNAP_SEARXNG_URL` | `http://127.0.0.1:8088` | SearXNG endpoint |
+| `SYNAP_BRAVE_SEARCH_API_KEY` | empty | Brave Search API key |
+| `SYNAP_TAVILY_SEARCH_API_KEY` | empty | Tavily API key |
+| `SYNAP_LANGSEARCH_API_KEY` | empty | LangSearch API key |
+
+### Web search: why an empty search happens
+
+`web_search` defaults to a local SearXNG instance. SearXNG aggregates
+search engines by scraping them, so its engines get rate-limited, CAPTCHA'd
+or denied (`Suspended: too many requests`, `access denied`, `CAPTCHA`) -
+especially behind a datacenter IP or after heavy use. When that happens the
+tool returns no results and reports `engines_unavailable`, so the model can
+say the search failed instead of implying the answer does not exist.
+
+For reliable results, configure an API-keyed provider instead (the key
+stays in your environment, never in the repository):
+
+- **LangSearch** - free plan with a daily allowance and no credit card:
+  `SYNAP_LANGSEARCH_API_KEY`.
+- **Brave Search** - free tier: `SYNAP_BRAVE_SEARCH_API_KEY`.
+- **Tavily** - free credits: `SYNAP_TAVILY_SEARCH_API_KEY`.
+
+With `SYNAP_SEARCH_PROVIDER=auto` (the default) the first key-backed
+provider in the order Brave -> Tavily -> LangSearch is used, falling back
+to SearXNG when no key is set. You can also force one with
+`SYNAP_SEARCH_PROVIDER=<name>`.
 
 ## Testing
 
