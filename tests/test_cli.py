@@ -664,6 +664,58 @@ def test_mode_specific_commands_are_the_only_divergence() -> None:
         check(local[probe] is local_outcome, f"local {probe}: {local[probe]}")
 
 
+def test_dialectic_approach_flag_is_sent_to_the_gateway() -> None:
+    """`/dialectic --approach <name>` selects the approach in the request payload."""
+    from unittest.mock import patch
+
+    from cli.commands import chat
+
+    console = Console(file=io.StringIO())
+    handler = chat._make_dialectic_handler("http://gw", lambda: "univ-test")
+    with patch.object(chat, "_gateway_json", return_value={}) as gateway:
+        handler("--approach socratic ¿cuál es la premisa?", console)
+
+    data = gateway.call_args.kwargs["data"]
+    check(data["approach"] == "socratic", f"approach must be sent: {data}")
+    check(data["problem"] == "¿cuál es la premisa?", f"problem must drop the flag: {data}")
+    check(data["universe_id"] == "univ-test", f"universe must be sent: {data}")
+
+
+def test_dialectic_approach_flag_accepts_a_trailing_position() -> None:
+    """The option is parsed wherever it appears in the argument string."""
+    from unittest.mock import patch
+
+    from cli.commands import chat
+
+    console = Console(file=io.StringIO())
+    handler = chat._make_dialectic_handler("http://gw", lambda: "univ-test")
+    with patch.object(chat, "_gateway_json", return_value={}) as gateway:
+        handler("problema hegeliano --approach=hegelian", console)
+
+    data = gateway.call_args.kwargs["data"]
+    check(data["approach"] == "hegelian", f"approach must be parsed: {data}")
+    check(data["problem"] == "problema hegeliano", f"problem must be clean: {data}")
+
+
+def test_dialectic_unknown_approach_warns_and_falls_back() -> None:
+    """An unknown approach prints a clear message and is not sent."""
+    from unittest.mock import patch
+
+    from cli.commands import chat
+
+    buffer = io.StringIO()
+    console = Console(file=buffer)
+    handler = chat._make_dialectic_handler("http://gw", lambda: "univ-test")
+    with patch.object(chat, "_gateway_json", return_value={}) as gateway:
+        handler("--approach inventado problema", console)
+
+    output = buffer.getvalue()
+    check("Enfoque desconocido" in output, f"the fallback must be announced: {output}")
+    check("standard" in output, f"the fallback target must be named: {output}")
+    data = gateway.call_args.kwargs["data"]
+    check("approach" not in data, f"the unknown approach must not be sent: {data}")
+
+
 def test_stream_interrupt_stops_the_stream_without_raising() -> None:
     """Ctrl+C during a streamed reply must stop it and return to the prompt."""
     import urllib.request

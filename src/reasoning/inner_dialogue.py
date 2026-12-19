@@ -16,17 +16,19 @@ clean while valuable dead-ends and validated concepts are preserved in KùzuDB.
 
 from __future__ import annotations
 
-from inference.config import CPU_WORKER_URL
+from inference.config import CPU_WORKER_URL, DIALECTIC_APPROACH
 import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Mapping, Protocol, Sequence
 
 from mcp.tools.record_dead_end import record_dead_end
@@ -43,6 +45,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger("synap.reasoning.inner_dialogue")
 
 __all__ = [
+    "APPROACHES",
+    "DEFAULT_DIALECTIC_APPROACH",
+    "DialecticApproach",
     "DialecticReport",
     "InnerDialogueEngine",
     "InnerTurn",
@@ -50,6 +55,8 @@ __all__ = [
     "ROLE_EXECUTIVE",
     "ROLE_PROPOSER",
     "ROLE_SKEPTIC",
+    "RoleDefinition",
+    "get_approach",
 ]
 
 ROLE_PROPOSER: Final[str] = "PROPOSER"
@@ -83,6 +90,191 @@ EMPIRICIST_SYSTEM_PROMPT: Final[str] = (
     "objeción es válida o si la propuesta original se sostiene.\n"
     "Responde con un resumen objetivo de los hechos empíricos (máximo 100 palabras)."
 )
+
+EXECUTIVE_SYNTHESIS_PROMPT: Final[str] = (
+    "Eres el Ejecutivo de Synap. Reconcilia el debate en una resolución autoritativa "
+    "y fundamentada, sin reintroducir premisas descartadas (máximo 120 palabras)."
+)
+
+
+@dataclass(frozen=True)
+class RoleDefinition:
+    """One ordered role of a dialectic approach.
+
+    ``micro_agent`` names the built-in micro-agent that serves an analytic role;
+    ``None`` keeps the role on the direct worker call. ``synthesis`` marks a role
+    that assembles the previous turns instead of calling a model.
+    """
+
+    name: str
+    prompt: str
+    micro_agent: str | None = None
+    synthesis: bool = False
+
+
+@dataclass(frozen=True)
+class DialecticApproach:
+    """A named, ordered sequence of roles that frames one dialectic style."""
+
+    name: str
+    roles: tuple[RoleDefinition, ...]
+    description: str = ""
+
+
+DEFAULT_DIALECTIC_APPROACH: Final[str] = "standard"
+
+#: Every selectable approach. ``standard`` keeps today's four roles and the
+#: exact prompts the engine has always used; the others are tighter framings
+#: that reuse the same worker/micro-agent split (analytic roles on the
+#: ``reflection`` micro-agent, generative roles on the direct worker).
+APPROACHES: Final[Mapping[str, DialecticApproach]] = MappingProxyType(
+    {
+        "standard": DialecticApproach(
+            name="standard",
+            description="Tesis, antítesis, árbitro empírico y síntesis ejecutiva.",
+            roles=(
+                RoleDefinition(ROLE_PROPOSER, PROPOSER_SYSTEM_PROMPT),
+                RoleDefinition(ROLE_SKEPTIC, SKEPTIC_SYSTEM_PROMPT, micro_agent="reflection"),
+                RoleDefinition(ROLE_EMPIRICIST, EMPIRICIST_SYSTEM_PROMPT, micro_agent="reflection"),
+                RoleDefinition(ROLE_EXECUTIVE, EXECUTIVE_SYNTHESIS_PROMPT, synthesis=True),
+            ),
+        ),
+        "socratic": DialecticApproach(
+            name="socratic",
+            description="Aclarar la premisa, buscar un contraejemplo, examinar la definición y concluir.",
+            roles=(
+                RoleDefinition(
+                    "PREMISE",
+                    "Aclara la premisa central: reformula el problema como una afirmación "
+                    "precisa y explícita que pueda examinarse.",
+                ),
+                RoleDefinition(
+                    "COUNTEREXAMPLE",
+                    "Busca un contraejemplo concreto que refute la premisa. Describe el caso, "
+                    "por qué la rompe y qué evidencia lo sostendría.",
+                    micro_agent="reflection",
+                ),
+                RoleDefinition(
+                    "DEFINITION",
+                    "Examina las definiciones involucradas: distingue términos ambiguos, fija "
+                    "su significado operativo y señala dónde se solapan o se contradicen.",
+                    micro_agent="reflection",
+                ),
+                RoleDefinition(
+                    "CONCLUSION",
+                    "Concluye qué parte del planteamiento sigue en pie tras el contraejemplo y "
+                    "las definiciones. Sé explícito sobre lo descartado y lo conservado.",
+                ),
+            ),
+        ),
+        "hegelian": DialecticApproach(
+            name="hegelian",
+            description="Tesis, antítesis y síntesis que resuelve la contradicción.",
+            roles=(
+                RoleDefinition(
+                    "THESIS",
+                    "Formula la tesis: la posición afirmativa más fuerte sobre el problema, "
+                    "con su mecanismo concreto.",
+                ),
+                RoleDefinition(
+                    "ANTITHESIS",
+                    "Construye la antítesis: la negación más fuerte de la tesis, señalando la "
+                    "contradicción interna que la vuelve insostenible tal como está.",
+                    micro_agent="reflection",
+                ),
+                RoleDefinition(
+                    "SYNTHESIS",
+                    "Sintetiza: resuelve la contradicción conservando lo válido de la tesis y "
+                    "de la antítesis en una posición superior y concreta.",
+                ),
+            ),
+        ),
+        "steelman": DialecticApproach(
+            name="steelman",
+            description="Mejor versión del argumento contrario, objeción más fuerte y qué sobrevive.",
+            roles=(
+                RoleDefinition(
+                    "STEELMAN",
+                    "Construye la mejor versión posible del argumento contrario: la más "
+                    "caritativa, coherente y difícil de refutar.",
+                ),
+                RoleDefinition(
+                    "OBJECTION",
+                    "Formula la objeción más fuerte contra esa versión mejorada, con un "
+                    "mecanismo concreto de fallo.",
+                    micro_agent="reflection",
+                ),
+                RoleDefinition(
+                    "SURVIVOR",
+                    "Determina qué sobrevive: qué partes del argumento resisten la objeción y "
+                    "cuáles deben abandonarse.",
+                ),
+            ),
+        ),
+        "devil_advocate": DialecticApproach(
+            name="devil_advocate",
+            description="Peor caso, modo de fallo y mitigación.",
+            roles=(
+                RoleDefinition(
+                    "WORST_CASE",
+                    "Describe el peor caso realista del planteamiento: el escenario en que "
+                    "falla de la forma más costosa.",
+                ),
+                RoleDefinition(
+                    "FAILURE_MODE",
+                    "Identifica el modo de fallo que produce ese peor caso: la causa raíz "
+                    "técnica concreta, no el síntoma.",
+                    micro_agent="reflection",
+                ),
+                RoleDefinition(
+                    "MITIGATION",
+                    "Propón la mitigación dirigida a esa causa raíz y cómo verificar que funciona.",
+                ),
+            ),
+        ),
+        "first_principles": DialecticApproach(
+            name="first_principles",
+            description="Descompone hasta supuestos irreducibles y reconstruye.",
+            roles=(
+                RoleDefinition(
+                    "ASSUMPTIONS",
+                    "Descompone el problema hasta supuestos irreducibles: hechos verificables, "
+                    "restricciones físicas y decisiones arbitrarias, separados unos de otros.",
+                    micro_agent="reflection",
+                ),
+                RoleDefinition(
+                    "REBUILD",
+                    "Reconstruye desde esos supuestos una solución mínima que no dependa de "
+                    "las decisiones arbitrarias que no se justifiquen.",
+                ),
+            ),
+        ),
+    }
+)
+
+
+def _environment_approach_name() -> str:
+    """Return the approach named by ``SYNAP_DIALECTIC_APPROACH``, or the configured default."""
+    return os.environ.get("SYNAP_DIALECTIC_APPROACH", "").strip() or DIALECTIC_APPROACH
+
+
+def get_approach(name: str | None = None) -> DialecticApproach:
+    """Resolve ``name`` (or the environment selection) to an approach.
+
+    An unknown name never fails the dialogue: it is logged and ``standard`` is
+    returned, matching the engine's other graceful fallbacks.
+    """
+    requested = (name or "").strip() or _environment_approach_name().strip()
+    key = requested.lower()
+    approach = APPROACHES.get(key)
+    if approach is None:
+        logger.warning(
+            "Unknown dialectic approach %r; falling back to %r",
+            requested,
+            DEFAULT_DIALECTIC_APPROACH,
+        )
+        return APPROACHES[DEFAULT_DIALECTIC_APPROACH]
+    return approach
 
 
 @dataclass(frozen=True)
@@ -151,8 +343,20 @@ class InnerDialogueEngine:
         problem: str,
         context: str = "",
         parent_universe_id: str | None = None,
+        approach: str | None = None,
     ) -> DialecticReport:
-        """Run the dialectic debate (Thesis -> Antithesis -> Arbiter -> Synthesis)."""
+        """Run the dialectic debate for the selected approach.
+
+        ``standard`` keeps the original Thesis -> Antithesis -> Arbiter ->
+        Synthesis flow unchanged. Any other registered approach runs its own
+        ordered roles through the same worker/micro-agent bridge and returns
+        the same :class:`DialecticReport` contract. ``approach`` defaults to
+        ``SYNAP_DIALECTIC_APPROACH`` and then to ``standard``.
+        """
+        selected = get_approach(approach)
+        if selected.name != DEFAULT_DIALECTIC_APPROACH:
+            return self._conduct_approach(selected, problem, context, parent_universe_id)
+
         started = time.perf_counter()
         parent = parent_universe_id or self.session.universe_id
         ephemeral_id = f"univ-dialectic-{hashlib.sha256(f'{problem}:{time.time()}'.encode()).hexdigest()[:12]}"
@@ -302,6 +506,94 @@ class InnerDialogueEngine:
     # Backward-compatible alias
     conduct_debate = conduct_dialogue
 
+    def _conduct_approach(
+        self,
+        approach: DialecticApproach,
+        problem: str,
+        context: str,
+        parent_universe_id: str | None,
+    ) -> DialecticReport:
+        """Run a non-standard approach as its ordered sequence of roles."""
+        started = time.perf_counter()
+        parent = parent_universe_id or self.session.universe_id
+        ephemeral_id = (
+            "univ-dialectic-"
+            f"{hashlib.sha256(f'{approach.name}:{problem}:{time.time()}'.encode()).hexdigest()[:12]}"
+        )
+
+        try:
+            self.session.fork_universe(
+                ephemeral_id, f"dialectic_{approach.name}_{ephemeral_id[-6:]}"
+            )
+        except Exception as exc:
+            logger.warning("Could not fork ephemeral dialectic universe: %s", exc)
+            ephemeral_id = parent
+
+        turns: list[InnerTurn] = []
+        history: list[str] = []
+        last_index = len(approach.roles) - 1
+        for index, role in enumerate(approach.roles):
+            if role.synthesis:
+                content = self._synthesize_approach(approach, problem, history)
+            else:
+                content = self._call_worker(
+                    system_prompt=role.prompt,
+                    user_content=self._approach_user_content(problem, context, history),
+                    micro_agent=role.micro_agent,
+                )
+                if not content:
+                    content = (
+                        f"[{role.name}] Sin respuesta del worker; se conserva el análisis anterior."
+                    )
+            turn = InnerTurn(
+                role=role.name,
+                content=content,
+                verdict="CONCLUDED" if index == last_index else ("PROPOSED" if index == 0 else "EXAMINED"),
+            )
+            turns.append(turn)
+            self._record(turn, ephemeral_id)
+            history.append(f"{role.name}: {content}")
+
+        distilled = (
+            f"[Enfoque Dialéctico Interno: {approach.name.upper()}]\n"
+            f"{turns[-1].content if turns else ''}"
+        ).strip()
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+        if ephemeral_id != parent:
+            self._prune_ephemeral_universe(ephemeral_id)
+
+        return DialecticReport(
+            problem=problem,
+            parent_universe_id=parent,
+            ephemeral_universe_id=ephemeral_id,
+            turns=turns,
+            consensus_reached=True,
+            challenged=False,
+            distilled_resolution=distilled,
+            dead_end_identified=None,
+            elapsed_ms=elapsed_ms,
+        )
+
+    @staticmethod
+    def _approach_user_content(problem: str, context: str, history: list[str]) -> str:
+        """Build the user turn for one role, carrying the dialogue so far."""
+        parts = [f"PROBLEMA:\n{problem}"]
+        if context:
+            parts.append(f"CONTEXTO:\n{context}")
+        if history:
+            parts.append("DIÁLOGO PREVIO:\n" + "\n".join(history))
+        parts.append("Cumple tu rol. Responde conciso (máximo 150 palabras).")
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _synthesize_approach(
+        approach: DialecticApproach, problem: str, history: list[str]
+    ) -> str:
+        """Assemble a synthesis role without a model call."""
+        body = "\n".join(history) if history else problem
+        return f"Síntesis del enfoque {approach.name}:\n{body}"
+
     def _prune_ephemeral_universe(self, ephemeral_id: str) -> bool:
         """Delete the dialectic scratchpad universe after consolidation.
 
@@ -344,21 +636,27 @@ class InnerDialogueEngine:
         except Exception:
             pass
 
-    def _call_worker(self, system_prompt: str, user_content: str) -> str:
+    def _call_worker(
+        self, system_prompt: str, user_content: str, micro_agent: str | None = None
+    ) -> str:
         """Call the CPU worker pool (:8082) for an inner speech turn.
 
-        The analytic roles (skeptic and empiricist) run through the shared
-        micro-agent executor: their prompt is a generic critique or evidence
-        summary, which the built-in ``reflection`` agent serves, and the role's
-        own prompt intent is kept verbatim as the task text. The proposer keeps
-        the direct worker call because no built-in agent generates a proposal,
-        and the executive never reaches this method (its synthesis is string
-        assembly). An error result yields ``""``, exactly like a failed direct
-        call, so the caller's existing fallback runs unchanged.
+        Analytic roles run through the shared micro-agent executor: their
+        prompt is a generic critique or evidence summary, which the built-in
+        ``reflection`` agent serves, and the role's own prompt intent is kept
+        verbatim as the task text. ``micro_agent`` names the agent for a
+        registry role; the standard skeptic and empiricist keep their
+        historical ``reflection`` mapping when no name is passed. Generative
+        roles stay on the direct worker call. An error result yields ``""``,
+        exactly like a failed direct call, so the caller's existing fallback
+        runs unchanged.
         """
-        if system_prompt in (SKEPTIC_SYSTEM_PROMPT, EMPIRICIST_SYSTEM_PROMPT):
+        agent_name = micro_agent
+        if agent_name is None and system_prompt in (SKEPTIC_SYSTEM_PROMPT, EMPIRICIST_SYSTEM_PROMPT):
+            agent_name = "reflection"
+        if agent_name:
             result = self._run_micro_agent(
-                "reflection",
+                agent_name,
                 f"{system_prompt}\n\n{user_content}",
             )
             if result.ok:

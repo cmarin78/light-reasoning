@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import sys
@@ -22,6 +23,8 @@ from inference.client import InferenceClient
 from reasoning.curiosity_engine import CuriosityEngine, CuriosityExplorationReport
 from reasoning.dream_loop import AutonomousDreamLoop
 from reasoning.inner_dialogue import (
+    APPROACHES,
+    DEFAULT_DIALECTIC_APPROACH,
     DialecticReport,
     EMPIRICIST_SYSTEM_PROMPT,
     InnerDialogueEngine,
@@ -30,6 +33,7 @@ from reasoning.inner_dialogue import (
     ROLE_PROPOSER,
     ROLE_SKEPTIC,
     SKEPTIC_SYSTEM_PROMPT,
+    get_approach,
 )
 from storage.kuzu_graph import (
     STATE_CURIOUS_PENDING,
@@ -294,6 +298,78 @@ def test_empiricist_falls_back_when_the_micro_agent_errors(temp_graph_dir: str) 
     assert report.turns[2].role == ROLE_EMPIRICIST
     assert "Evidencia empírica sobre" in report.turns[2].content
     assert "La objeción técnica es válida" in report.turns[2].content
+    graph.close()
+
+
+def test_default_approach_is_standard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no flag and no environment value, the engine keeps today's approach."""
+    monkeypatch.delenv("SYNAP_DIALECTIC_APPROACH", raising=False)
+    approach = get_approach()
+    assert approach.name == DEFAULT_DIALECTIC_APPROACH == "standard"
+    assert [role.name for role in approach.roles] == [
+        ROLE_PROPOSER,
+        ROLE_SKEPTIC,
+        ROLE_EMPIRICIST,
+        "EXECUTIVE",
+    ]
+
+
+def test_approach_selection_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``SYNAP_DIALECTIC_APPROACH`` selects the approach when no argument is given."""
+    monkeypatch.setenv("SYNAP_DIALECTIC_APPROACH", "hegelian")
+    assert get_approach().name == "hegelian"
+
+
+def test_unknown_approach_falls_back_to_standard(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unknown name never fails the dialogue: it warns and runs ``standard``."""
+    with caplog.at_level(logging.WARNING):
+        approach = get_approach("does-not-exist")
+    assert approach.name == "standard"
+    assert "Unknown dialectic approach" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "approach_name",
+    ["socratic", "hegelian", "steelman", "devil_advocate", "first_principles"],
+)
+def test_each_approach_runs_end_to_end(
+    approach_name: str, temp_graph_dir: str
+) -> None:
+    """Every registered approach executes its ordered roles and distills a resolution."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = FakeSession(graph)
+    engine, _ = _engine_with_replies(
+        session, ["análisis 1", "análisis 2", "análisis 3"]
+    )
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen_reply("respuesta generativa")):
+        report = engine.conduct_dialogue("problema de diseño", approach=approach_name)
+
+    expected_roles = [role.name for role in APPROACHES[approach_name].roles]
+    assert [turn.role for turn in report.turns] == expected_roles
+    assert report.consensus_reached is True
+    assert report.challenged is False
+    assert report.distilled_resolution.startswith(
+        f"[Enfoque Dialéctico Interno: {approach_name.upper()}]"
+    )
+    assert report.ephemeral_universe_id in session.forked
+    graph.close()
+
+
+def test_approach_selected_by_environment_runs(temp_graph_dir: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The environment selection reaches conduct_dialogue, not only get_approach."""
+    monkeypatch.setenv("SYNAP_DIALECTIC_APPROACH", "hegelian")
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = FakeSession(graph)
+    engine, _ = _engine_with_replies(session, ["antítesis scriptada"])
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen_reply("tesis y síntesis")):
+        report = engine.conduct_dialogue("problema")
+
+    assert [turn.role for turn in report.turns] == ["THESIS", "ANTITHESIS", "SYNTHESIS"]
+    assert "HEGELIAN" in report.distilled_resolution
     graph.close()
 
 

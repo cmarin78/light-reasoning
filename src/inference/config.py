@@ -47,6 +47,10 @@ MAIN_MODEL_REQUEST_ID: Final[str] = _env(
 #: stream and the gateway share it so neither side cuts a slow turn short.
 DEFAULT_TURN_TIMEOUT_SEC: Final[float] = 300.0
 
+#: Dialectic approach used by the inner dialogue when the caller names none.
+#: An unknown value falls back to ``standard`` at resolution time.
+DIALECTIC_APPROACH: Final[str] = _env("SYNAP_DIALECTIC_APPROACH", "standard")
+
 #: Fallback identity for a request that does not name its user. Empty means
 #: anonymous: no recognition, no user directives and no user-state writes.
 DEFAULT_USER_NAME: Final[str] = _env("SYNAP_DEFAULT_USER_NAME", "")
