@@ -544,6 +544,10 @@ def web_search(
             raw = response.read().decode("utf-8")
             data = json.loads(raw)
             raw_results = data.get("results", [])
+            # Why a search can come back empty: engines suspended, blocked or
+            # timing out. Carried into the observation so the model can say
+            # what failed instead of implying the data does not exist.
+            engines_unavailable = list(data.get("unresponsive_engines") or [])
             pool: list[dict[str, Any]] = [
                 _pool_item(item, rank_idx)
                 for rank_idx, item in enumerate(raw_results[:pool_size])
@@ -587,6 +591,7 @@ def web_search(
                     "total_found": 0,
                     "results": [],
                     "status": "success",
+                    "engines_unavailable": engines_unavailable,
                 }
 
             verified_pool = pool
@@ -661,6 +666,7 @@ def web_search(
                 "filtered_unverified": filtered_count,
                 "reranked": True,
                 "reranker": _RERANKER.backend,
+                "engines_unavailable": engines_unavailable,
             }
     except Exception as exc:
         logger.warning("SearXNG search error for %r: %s", clean_query, exc)
