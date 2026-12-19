@@ -16,6 +16,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, cast
 
+import duckdb
 import numpy as np
 import pytest
 
@@ -1284,6 +1285,295 @@ def test_evicted_turns_are_immediately_recoverable(tmp_path: Path) -> None:
         prepared = session.prepare_turn("¿Cuál es la clave del módulo Halcón?", universe)
 
         assert "73-KAPPA" in prepared.prompt
+
+
+# ----------------------------------------------------------------------
+# Verbatim WAL search: exactness, recall and scaling
+# ----------------------------------------------------------------------
+def _legacy_search_verbatim(
+    wal: EpisodicWAL,
+    universe_id: str,
+    terms: "list[str]",
+    limit: int = 8,
+    *,
+    priority_terms: "list[str] | None" = None,
+    exclude_questions: bool = True,
+) -> "list[tuple[Any, ...]]":
+    """Oracle: the pre-change ILIKE implementation, kept only for equivalence tests."""
+    cleaned: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for raw in priority_terms or []:
+        t = raw.strip()
+        if len(t) >= 3 and t.lower() not in seen:
+            seen.add(t.lower())
+            cleaned.append((t, 3))
+    for raw in terms:
+        t = raw.strip()
+        if len(t) >= 3 and t.lower() not in seen:
+            seen.add(t.lower())
+            cleaned.append((t, 1))
+    if not cleaned or limit <= 0:
+        return []
+    match_exprs = [f"CASE WHEN content ILIKE ? THEN {w} ELSE 0 END" for _, w in cleaned]
+    where_exprs = ["content ILIKE ?" for _ in cleaned]
+    patterns = [f"%{t}%" for t, _ in cleaned]
+    q_filter = (
+        " AND NOT (upper(role) = 'USER' AND (trim(content) LIKE '%?' OR trim(content) LIKE '¿%'))"
+        if exclude_questions
+        else ""
+    )
+    sql = (
+        f"SELECT id, universe_id, turn_index, role, content, timestamp, "
+        f"({' + '.join(match_exprs)}) AS match_hits "
+        f"FROM events "
+        f"WHERE universe_id = ?{q_filter} AND ({' OR '.join(where_exprs)}) "
+        f"ORDER BY match_hits DESC, turn_index DESC "
+        f"LIMIT ?"
+    )
+    params: list[Any] = [*patterns, universe_id, *patterns, int(limit)]
+    return wal._conn.execute(sql, params).fetchall()  # noqa: SLF001 - oracle over the same log
+
+
+def _as_tuples(rows: "list[dict[str, Any]]") -> "list[tuple[Any, ...]]":
+    """Project the new row dicts onto the oracle's column order."""
+    return [
+        (
+            row["id"],
+            row["universe_id"],
+            row["turn_index"],
+            row["role"],
+            row["content"],
+            row["timestamp"],
+            row["match_hits"],
+        )
+        for row in rows
+    ]
+
+
+def _seed_search_corpus(wal: EpisodicWAL, universe_id: str = "u-search") -> None:
+    """A mixed corpus: facts, questions, identifiers, repeats, other universes."""
+    corpus = [
+        ("USER", "En solver_rk4.py definimos THERMAL_DAMPING_LAMBDA = 0.0073914."),
+        ("ASSISTANT", "Anotado el buffer del grafo con umbral 0.5."),
+        ("USER", "¿Cuál es el valor de THERMAL_DAMPING_LAMBDA?"),
+        ("USER", "El contexto de la ventana creció y el buffer se vació."),
+        ("ASSISTANT", "La métrica del nodo quedó estable."),
+        ("USER", "Repetimos: ¿cuál es el valor de THERMAL_DAMPING_LAMBDA?"),
+        ("ASSISTANT", "snake_case identifier wal_module stays literal."),
+        ("USER", "buffer buffer buffer grafo ventana umbral contexto"),
+        ("ASSISTANT", "Cierre del lote con estado estable."),
+    ]
+    for index, (role, content) in enumerate(corpus):
+        wal.append_event(f"{universe_id}:turn-{index:04d}", universe_id, index, role, content)
+    wal.append_event(
+        f"u-other:turn-0000", "u-other", 0, "USER", "buffer del grafo en otro universo"
+    )
+
+
+def test_verbatim_search_matches_the_legacy_ilike_oracle(wal: EpisodicWAL) -> None:
+    """The normalized search must return the exact rows and order of the old query."""
+    _seed_search_corpus(wal)
+    cases: list[tuple[list[str], list[str], int, bool]] = [
+        (["buffer"], [], 5, True),
+        (["buffer", "grafo"], ["VENTANA"], 3, True),
+        (["snake_case"], [], 5, True),
+        (["contexto"], [], 5, False),
+        (["buf%fer"], [], 5, True),
+        (["zzz-inexistente"], [], 5, True),
+        (["damping"], ["THERMAL_DAMPING_LAMBDA"], 2, True),
+        ([], [], 5, True),
+    ]
+    for terms, priority, limit, exclude_questions in cases:
+        new = wal.search_verbatim(
+            "u-search",
+            terms,
+            limit=limit,
+            priority_terms=priority,
+            exclude_questions=exclude_questions,
+        )
+        old = _legacy_search_verbatim(
+            wal,
+            "u-search",
+            terms,
+            limit=limit,
+            priority_terms=priority,
+            exclude_questions=exclude_questions,
+        )
+        assert _as_tuples(new) == old, f"diverged from the legacy query for {terms!r}"
+
+
+def test_verbatim_search_is_accent_insensitive(wal: EpisodicWAL) -> None:
+    """A query written without accents must recover an accented evicted fact."""
+    wal.append_event(
+        "u-accent:turn-0000",
+        "u-accent",
+        0,
+        "USER",
+        "La métrica del módulo Halcón es 0.0048192.",
+    )
+    for index in range(1, 6):
+        wal.append_event(
+            f"u-accent:turn-{index:04d}",
+            "u-accent",
+            index,
+            "ASSISTANT",
+            "Relleno sin relación.",
+        )
+    hits = wal.search_verbatim("u-accent", ["metrica"], priority_terms=["halcon"])
+    assert [hit["turn_index"] for hit in hits] == [0], (
+        "accent-folded terms must still match the accented content"
+    )
+    # The pre-change query compared the raw text and never found it: this is
+    # the documented widening, not a regression of older behaviour.
+    assert _legacy_search_verbatim(wal, "u-accent", ["metrica"]) == []
+
+
+def test_verbatim_search_recovers_a_fact_from_the_oldest_turn(wal: EpisodicWAL) -> None:
+    """Recall must not depend on recency: the very first turn stays searchable."""
+    universe = "u-old-turn"
+    wal.append_event(
+        f"{universe}:turn-0000",
+        universe,
+        0,
+        "USER",
+        "Recordá: la clave del módulo Halcón es 73-KAPPA.",
+    )
+    for index in range(1, 600):
+        wal.append_event(
+            f"{universe}:turn-{index:04d}",
+            universe,
+            index,
+            "ASSISTANT",
+            f"Turno de relleno {index} sobre redes, buffers y ventanas " * 3,
+        )
+    hits = wal.search_verbatim(
+        universe, ["clave"], priority_terms=["73-KAPPA"], limit=5
+    )
+    assert hits and hits[0]["turn_index"] == 0, "the oldest turn must outrank newer noise"
+
+
+def test_verbatim_search_keeps_shape_weights_and_question_filter(wal: EpisodicWAL) -> None:
+    """Priority terms weigh 3x, questions are filtered, and the row shape is stable."""
+    _seed_search_corpus(wal)
+    rows = wal.search_verbatim("u-search", ["buffer"], priority_terms=["grafo"], limit=10)
+    assert rows, "the corpus contains buffer turns"
+    assert set(rows[0]) == {
+        "id",
+        "universe_id",
+        "turn_index",
+        "role",
+        "content",
+        "timestamp",
+        "match_hits",
+    }
+    assert rows[0]["match_hits"] >= 3, "a priority term must weigh at least 3"
+
+    with_questions = wal.search_verbatim(
+        "u-search", ["damping"], exclude_questions=False, limit=10
+    )
+    without_questions = wal.search_verbatim(
+        "u-search", ["damping"], exclude_questions=True, limit=10
+    )
+    roles_kept = [row["role"] for row in with_questions]
+    assert "USER" in roles_kept, "without the filter the interrogative turns are candidates"
+    assert all(
+        not (
+            row["role"] == "USER"
+            and (row["content"].strip().endswith("?") or row["content"].strip().startswith("¿"))
+        )
+        for row in without_questions
+    ), "the default search must drop pure interrogative user turns"
+
+
+def test_verbatim_search_backfills_a_pre_migration_wal(tmp_path: Path) -> None:
+    """A WAL written before the normalized column existed stays searchable."""
+    db_path = str(tmp_path / "wal_legacy.duckdb")
+    conn = duckdb.connect(db_path)
+    conn.execute(
+        "CREATE TABLE events (id VARCHAR PRIMARY KEY, universe_id VARCHAR, "
+        "turn_index INTEGER, role VARCHAR, content TEXT, timestamp BIGINT)"
+    )
+    conn.execute(
+        "INSERT INTO events VALUES "
+        "('e0', 'u-legacy', 0, 'USER', 'La métrica del buffer es 42', 1), "
+        "('e1', 'u-legacy', 1, 'ASSISTANT', 'Sin relación con el tema', 2)"
+    )
+    conn.close()
+
+    wal = EpisodicWAL(db_path)
+    try:
+        hits = wal.search_verbatim("u-legacy", ["metrica"])
+        assert [hit["id"] for hit in hits] == ["e0"], "legacy rows must be backfilled and found"
+        assert (
+            wal._conn.execute(  # noqa: SLF001 - migration marker check
+                "SELECT value FROM wal_meta WHERE key = 'norm_content_backfill_v1'"
+            ).fetchone()
+            is not None
+        )
+        new_hash = wal.append_event("e2", "u-legacy", 2, "USER", "Nueva métrica del lote")
+        assert new_hash, "appends keep working after the migration"
+        assert [hit["id"] for hit in wal.search_verbatim("u-legacy", ["metrica"])] == ["e2", "e0"]
+    finally:
+        wal.close()
+
+
+@pytest.mark.load_sensitive
+def test_verbatim_search_scales_past_the_legacy_scan(wal: EpisodicWAL) -> None:
+    """Benchmark: the normalized scan must beat the legacy ILIKE scan.
+
+    The corpus is Zipf-like (a few frequent words, a long tail of rare ones),
+    like a real conversation log. Timings are wall-clock, hence the
+    ``load_sensitive`` marker; the assertion compares medians, not absolutes.
+    """
+    import random
+
+    rng = random.Random(7)
+    universe = "u-bench"
+    vocabulary = [f"token{i}" for i in range(2000)]
+    weights = [1.0 / (rank + 1) for rank in range(len(vocabulary))]
+    for index in range(8000):
+        words = rng.choices(vocabulary, weights=weights, k=25)
+        content = f"Turno {index}: " + " ".join(words) + "."
+        if index == 3:
+            content += " La clave del módulo Halcón es 73-KAPPA-9."
+        wal.append_event(f"{universe}:turn-{index:05d}", universe, index, "USER", content)
+
+    queries: list[tuple[list[str], list[str]]] = [
+        (["token3", "token17"], ["73-KAPPA-9"]),
+        (["token1", "token2", "token5"], []),
+        (["token999", "token1500"], []),
+    ]
+
+    def _timings(
+        search: Callable[[list[str], list[str]], Any],
+    ) -> tuple[float, float]:
+        samples: list[float] = []
+        for terms, priority in queries:
+            for _ in range(3):
+                started = time.perf_counter()
+                search(terms, priority)
+                samples.append((time.perf_counter() - started) * 1000.0)
+        samples.sort()
+        return samples[len(samples) // 2], samples[int(len(samples) * 0.95)]
+
+    legacy_p50, legacy_p95 = _timings(
+        lambda terms, priority: _legacy_search_verbatim(
+            wal, universe, terms, priority_terms=priority
+        )
+    )
+    new_p50, new_p95 = _timings(
+        lambda terms, priority: wal.search_verbatim(
+            universe, terms, priority_terms=priority
+        )
+    )
+    print(
+        f"\nsearch_verbatim 8000 events: legacy p50={legacy_p50:.1f}ms p95={legacy_p95:.1f}ms | "
+        f"normalized p50={new_p50:.1f}ms p95={new_p95:.1f}ms"
+    )
+    assert new_p50 < legacy_p50, (
+        f"the normalized scan must be faster: {new_p50:.1f}ms vs {legacy_p50:.1f}ms"
+    )
+
 
 
 # ----------------------------------------------------------------------

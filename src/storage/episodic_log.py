@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import threading
 import time
+import unicodedata
 from typing import Any, Final, Sequence
 
 import duckdb
 
-__all__ = ["EpisodicWAL", "EVENTS_SCHEMA"]
+__all__ = ["EpisodicWAL", "EVENTS_SCHEMA", "fold_text"]
 
 #: Schema for the append-only event log.
 EVENTS_SCHEMA: Final[str] = """
@@ -26,9 +28,49 @@ CREATE TABLE IF NOT EXISTS events (
     turn_index INTEGER,
     role VARCHAR,
     content TEXT,
-    timestamp BIGINT
+    timestamp BIGINT,
+    norm_content TEXT
 )
 """
+
+#: Column added to event logs created before the normalized search column existed.
+NORM_CONTENT_MIGRATION: Final[str] = "ALTER TABLE events ADD COLUMN IF NOT EXISTS norm_content TEXT"
+
+#: Bookkeeping of the one-time migrations applied to an existing event log.
+WAL_META_SCHEMA: Final[str] = """
+CREATE TABLE IF NOT EXISTS wal_meta (
+    key VARCHAR PRIMARY KEY,
+    value VARCHAR
+)
+"""
+
+#: Key marking that every pre-existing event has its ``norm_content`` backfilled.
+NORM_CONTENT_BACKFILL_KEY: Final[str] = "norm_content_backfill_v1"
+
+
+def fold_text(text: str) -> str:
+    """Return ``text`` lowercased and stripped of combining marks.
+
+    This is the normalization of the verbatim search: matching is
+    case-insensitive and accent-insensitive, and the same fold is applied to
+    the stored content and to the query terms so both sides compare equal.
+    DuckDB's ``lower(strip_accents(content))`` backfill of older rows applies
+    the same NFKD decomposition followed by the removal of combining marks.
+    """
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).lower()
+
+
+def _like_pattern(term: str) -> str:
+    """Translate one folded term into the regex of its legacy ``ILIKE '%t%'``.
+
+    The original search interpolated the term into a LIKE pattern, so ``_``
+    matched any single character and ``%`` any run: the translation preserves
+    that observable behaviour (``_`` → ``.``, ``%`` → ``.*``) instead of
+    silently narrowing it to a literal substring match.
+    """
+    return re.escape(term).replace("%", ".*").replace("_", ".")
+
 
 EPOCH_SUMMARIES_SCHEMA: Final[str] = """
 CREATE TABLE IF NOT EXISTS epoch_summaries (
@@ -62,7 +104,31 @@ class EpisodicWAL:
         self._lock = threading.Lock()
         self._conn = duckdb.connect(db_path)
         self._conn.execute(EVENTS_SCHEMA)
+        self._conn.execute(NORM_CONTENT_MIGRATION)
         self._conn.execute(EPOCH_SUMMARIES_SCHEMA)
+        self._conn.execute(WAL_META_SCHEMA)
+        self._backfill_norm_content()
+
+    def _backfill_norm_content(self) -> None:
+        """Fill ``norm_content`` of events written before the column existed.
+
+        The backfill runs once per database (tracked in ``wal_meta``): folding
+        every stored content again on each open would put a full scan in front
+        of every session start.
+        """
+        row = self._conn.execute(
+            "SELECT value FROM wal_meta WHERE key = ?", [NORM_CONTENT_BACKFILL_KEY]
+        ).fetchone()
+        if row is not None:
+            return
+        self._conn.execute(
+            "UPDATE events SET norm_content = lower(strip_accents(content)) "
+            "WHERE norm_content IS NULL"
+        )
+        self._conn.execute(
+            "INSERT OR REPLACE INTO wal_meta (key, value) VALUES (?, ?)",
+            [NORM_CONTENT_BACKFILL_KEY, "1"],
+        )
 
     # ------------------------------------------------------------------
     # Writes
@@ -82,8 +148,8 @@ class EpisodicWAL:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO events (id, universe_id, turn_index, role, content, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO events (id, universe_id, turn_index, role, content, timestamp, norm_content)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     event_id,
@@ -92,6 +158,7 @@ class EpisodicWAL:
                     role,
                     content,
                     int(time.time() * 1000),
+                    fold_text(content),
                 ],
             )
         return content_hash
@@ -186,6 +253,14 @@ class EpisodicWAL:
         weight over generic words. When ``exclude_questions`` is True, pure
         interrogative USER turns are excluded so repeated questions cannot
         displace original declarative facts (echo-chamber self-matching).
+
+        Matching runs over the pre-folded ``norm_content`` column instead of an
+        ``ILIKE`` over the raw text: the fold (lowercase, accents removed) is
+        computed once at append time, so the per-query scan compares cheap
+        normalized strings and stays case- and accent-insensitive. The legacy
+        LIKE wildcard behaviour is preserved (``_`` and ``%`` inside a term
+        still match any character / any run). There is no recency window:
+        every evicted turn of the universe, however old, remains searchable.
         """
         cleaned: list[tuple[str, int]] = []
         seen: set[str] = set()
@@ -204,9 +279,13 @@ class EpisodicWAL:
         if not cleaned or limit <= 0:
             return []
 
-        match_exprs = [f"CASE WHEN content ILIKE ? THEN {w} ELSE 0 END" for _, w in cleaned]
-        where_exprs = ["content ILIKE ?" for _ in cleaned]
-        patterns = [f"%{t}%" for t, _ in cleaned]
+        folded = [(fold_text(t), w) for t, w in cleaned]
+        match_exprs = [
+            f"CASE WHEN regexp_matches(norm_content, ?::VARCHAR) THEN {w} ELSE 0 END"
+            for _, w in folded
+        ]
+        where_exprs = ["regexp_matches(norm_content, ?::VARCHAR)" for _ in folded]
+        patterns = [_like_pattern(t) for t, _ in folded]
         q_filter = (
             " AND NOT (upper(role) = 'USER' AND (trim(content) LIKE '%?' OR trim(content) LIKE '¿%'))"
             if exclude_questions
