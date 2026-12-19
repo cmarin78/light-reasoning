@@ -14,6 +14,7 @@ distillation. Instead of a passive RAG database, the curiosity engine:
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL
 import asyncio
 import hashlib
 import json
@@ -33,8 +34,8 @@ from storage.kuzu_graph import (
     STATE_CURIOUS_PENDING,
     STATE_CURIOUS_RESOLVED,
     STATE_VALIDATED,
-    KuzuGraphEngine,
 )
+from storage.ports import GraphStore
 from storage.procedural_memory import ProceduralMemoryEngine
 
 logger = logging.getLogger("synap.reasoning.curiosity")
@@ -47,7 +48,7 @@ __all__ = [
     "DEFAULT_CURIOUS_MODEL",
 ]
 
-DEFAULT_CURIOUS_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_CURIOUS_WORKER_URL: Final[str] = CPU_WORKER_URL
 DEFAULT_CURIOUS_MODEL: Final[str] = "models/qwen2.5-3b-instruct-q8_0.gguf"
 
 CURIOUS_SYSTEM_PROMPT: Final[str] = (
@@ -55,8 +56,9 @@ CURIOUS_SYSTEM_PROMPT: Final[str] = (
     "conocimiento técnico riguroso a partir de resultados de investigación para "
     "expandir la memoria permanente del sistema.\n"
     "A partir del tema investigado y la evidencia recopilada, debes generar un "
-    "concepto declarativo riguroso y una heurística procedural concreta (con "
-    "primitivas verificables de hardware o arquitectura, evitando generalidades).\n"
+    "concepto declarativo riguroso, una heurística procedural concreta (con "
+    "primitivas verificables de hardware o arquitectura, evitando generalidades), "
+    "y una nueva pregunta/duda profunda que surja de este aprendizaje para continuar investigando.\n"
     "Responde ÚNICAMENTE con un objeto JSON válido, sin texto adicional:\n"
     "{\n"
     '  "concept": {\n'
@@ -70,6 +72,11 @@ CURIOUS_SYSTEM_PROMPT: Final[str] = (
     '    "avoid": "lo que falla o debe evitarse",\n'
     '    "lesson": "lección técnica aprendida",\n'
     '    "confidence": 0.85\n'
+    "  },\n"
+    '  "next_doubt": {\n'
+    '    "question": "pregunta profunda, límite no resuelto o duda técnica surgida",\n'
+    '    "domain": "dominio de la duda",\n'
+    '    "rationale": "por qué es crítico dudar o verificar esto empíricamente"\n'
     "  }\n"
     "}"
 )
@@ -106,7 +113,7 @@ class CuriosityEngine:
 
     def __init__(
         self,
-        graph: KuzuGraphEngine,
+        graph: GraphStore,
         procedural: ProceduralMemoryEngine | None = None,
         worker_url: str = DEFAULT_CURIOUS_WORKER_URL,
         model: str = DEFAULT_CURIOUS_MODEL,
@@ -225,22 +232,51 @@ class CuriosityEngine:
         )
 
         synthesis = self._call_cpu_worker(prompt)
+        concept_data = synthesis.get("concept") if synthesis else None
+        grounded_synthesis = isinstance(concept_data, dict) and bool(
+            str(concept_data.get("name", "")).strip()
+        )
+
+        if not evidence_snippets and not grounded_synthesis:
+            # No external evidence and no grounded distillation: the only text
+            # available is the topic itself. Never persist it as validated
+            # knowledge nor report the cue as resolved. Return the cue to
+            # PENDING (instead of DISCARDED) so a later cycle retries when the
+            # search service or the worker recovers; the existing state machine
+            # has no place to persist a discard reason, so a retry keeps the
+            # original rationale intact.
+            self.graph.upsert_curiosity_cue(
+                cue_id=cue_id,
+                topic=topic,
+                domain=str(cue["domain"]),
+                rationale=str(cue["rationale"]),
+                priority=float(cue["priority"]),
+                state=STATE_CURIOUS_PENDING,
+                source_universe=str(cue["source_universe"]),
+            )
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            logger.warning(
+                "Curiosity cue %s left pending: no usable search evidence and no grounded synthesis",
+                cue_id,
+            )
+            return CuriosityExplorationReport(
+                cue_id=cue_id,
+                topic=topic,
+                success=False,
+                search_queries=[search_query],
+                sources=sources,
+                error=(
+                    "No grounding: web search returned no usable evidence and the "
+                    "worker synthesis failed."
+                ),
+                elapsed_ms=elapsed_ms,
+            )
+
         if not synthesis:
-            # Fallback heuristic if synthesis was unavailable
-            synthesis = {
-                "concept": {
-                    "name": topic[:50],
-                    "domain": str(cue.get("domain", "general")),
-                    "definition": f"Investigación autónoma sobre {topic}.",
-                },
-                "heuristic": {
-                    "trigger": f"cuando se trabaja con {topic[:40]}",
-                    "action": f"verificar especificaciones y primitivas de {topic[:40]}",
-                    "avoid": "asumir compatibilidad o respuestas especulativas",
-                    "lesson": f"La arquitectura de {topic[:40]} requiere primitivas específicas.",
-                    "confidence": 0.75,
-                },
-            }
+            # The worker synthesis failed. Evidence gathered from search is kept
+            # in the report below, but it is not knowledge on its own: nothing
+            # is fabricated from the topic and the cue is not resolved.
+            synthesis = {}
 
         # 3. Ingest into Declarative and Procedural Memory
         concept_data = synthesis.get("concept") or {}
@@ -273,7 +309,60 @@ class CuriosityEngine:
                 universe_id=str(cue.get("source_universe", "univ-default")),
             )
 
-        # 4. Mark cue resolved
+        if concept_id is None and heuristic_id is None:
+            # Nothing reached memory: neither a concept nor a heuristic was
+            # persisted. Return the cue to PENDING so a later cycle retries and
+            # keep the gathered evidence in the report instead of resolving it.
+            self.graph.upsert_curiosity_cue(
+                cue_id=cue_id,
+                topic=topic,
+                domain=str(cue["domain"]),
+                rationale=str(cue["rationale"]),
+                priority=float(cue["priority"]),
+                state=STATE_CURIOUS_PENDING,
+                source_universe=str(cue["source_universe"]),
+            )
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            logger.warning(
+                "Curiosity cue %s left pending: the synthesis had no concept or heuristic to persist",
+                cue_id,
+            )
+            return CuriosityExplorationReport(
+                cue_id=cue_id,
+                topic=topic,
+                success=False,
+                search_queries=[search_query],
+                sources=sources,
+                error=(
+                    "The worker synthesis produced neither a concept nor a "
+                    "heuristic to persist."
+                ),
+                elapsed_ms=elapsed_ms,
+            )
+
+        # 4. Sprout recursive next doubt / curiosity cue if discovered
+        next_doubt = synthesis.get("next_doubt")
+        if next_doubt and isinstance(next_doubt, dict):
+            dq = str(next_doubt.get("question", "")).strip()
+            if len(dq) > 12:
+                d_id = f"cue_{hashlib.sha256(dq.lower().encode()).hexdigest()[:12]}"
+                d_domain = str(next_doubt.get("domain", cue.get("domain", "system"))).strip()
+                d_rat = str(next_doubt.get("rationale", f"Duda derivada de la investigación de {topic}")).strip()
+                try:
+                    self.graph.upsert_curiosity_cue(
+                        cue_id=d_id,
+                        topic=dq,
+                        domain=d_domain,
+                        rationale=d_rat,
+                        priority=0.88,
+                        state=STATE_CURIOUS_PENDING,
+                        source_universe=str(cue.get("source_universe", "univ-default")),
+                    )
+                    logger.info("Sprouted recursive nocturnal curiosity cue: %s", dq)
+                except Exception as exc:
+                    logger.warning("Failed to sprout next doubt cue: %s", exc)
+
+        # 5. Mark cue resolved
         self.graph.resolve_curiosity_cue(cue_id, state=STATE_CURIOUS_RESOLVED)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 

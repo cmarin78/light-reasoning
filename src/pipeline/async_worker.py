@@ -12,21 +12,28 @@ hands the batch over to a bounded queue, and the workers do the heavy lifting.
 from __future__ import annotations
 
 import hashlib
+import logging
 import queue
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Final, Mapping, Sequence
 
 import duckdb
+import numpy as np
 
 from reasoning.engine import DeterministicRuleEngine
 from storage.episodic_log import EpisodicWAL
-from storage.kuzu_graph import KuzuGraphEngine
+from storage.ports import GraphStore
+from storage.vector_index import VectorIndex
 
 from .hebbian_decay import HebbianDecayEngine
 from .triple_extractor import TripleExtractor
+from .unit_of_work import MemoryUnitOfWork
+
+logger = logging.getLogger("synap.pipeline.async_worker")
 
 __all__ = ["AsyncExtractionPipeline", "ExtractionBatch"]
 
@@ -64,7 +71,7 @@ class AsyncExtractionPipeline:
 
     def __init__(
         self,
-        kuzu_engine: KuzuGraphEngine,
+        kuzu_engine: GraphStore,
         episodic_wal: EpisodicWAL,
         max_workers: int = DEFAULT_MAX_WORKERS,
         queue_size: int = DEFAULT_QUEUE_SIZE,
@@ -75,6 +82,8 @@ class AsyncExtractionPipeline:
         reasoning_engine: DeterministicRuleEngine | None = None,
         audit_interval_batches: int = DEFAULT_DECAY_INTERVAL,
         epoch_interval_turns: int = DEFAULT_EPOCH_TURNS,
+        vector_index: VectorIndex | None = None,
+        embed: Callable[[str], np.ndarray] | None = None,
     ) -> None:
         if max_workers <= 0:
             raise ValueError("max_workers must be positive")
@@ -97,6 +106,8 @@ class AsyncExtractionPipeline:
         )
         self.audit_interval_batches = max(1, audit_interval_batches)
         self.epoch_interval_turns = max(4, epoch_interval_turns)
+        self._vector_index = vector_index
+        self._embed = embed
         self._epoch_buffers: dict[str, list[dict[str, Any]]] = {}
         self._epoch_entities: dict[str, list[str]] = {}
         self._epoch_lock = threading.Lock()
@@ -216,6 +227,17 @@ class AsyncExtractionPipeline:
             in_flight = self._in_flight
         return self._queue.qsize() + in_flight
 
+    def submit_background(self, job: Callable[[], None]) -> None:
+        """Run one maintenance job in the worker pool without blocking.
+
+        The job shares the extraction pool so no second set of threads is
+        opened; when the pipeline is stopped the job is dropped.
+        """
+        executor = self._executor
+        if executor is None:
+            return
+        executor.submit(job)
+
     def stats(self) -> dict[str, int]:
         """Return a snapshot of the pipeline counters."""
         with self._metrics_lock:
@@ -225,6 +247,13 @@ class AsyncExtractionPipeline:
         """Return the last worker error, if any."""
         with self._metrics_lock:
             return self._last_error
+
+    def _reset_known_ids(self) -> None:
+        """Drop the id caches after a failure; the graph is authoritative."""
+        with self._metrics_lock:
+            self._known_concepts.clear()
+            self._known_decisions.clear()
+            self._known_events.clear()
 
     # ------------------------------------------------------------------
     # Worker
@@ -249,6 +278,10 @@ class AsyncExtractionPipeline:
             except Exception as error:
                 with self._metrics_lock:
                     self._last_error = f"{type(error).__name__}: {error}"
+                # The batch may have been rolled back: the id caches are only a
+                # fast path over the graph, so drop them instead of trusting
+                # entries the rollback removed.
+                self._reset_known_ids()
                 # One retry: every step of the batch is idempotent (MERGE for
                 # nodes and edges, duplicate-tolerant WAL append).
                 try:
@@ -261,6 +294,7 @@ class AsyncExtractionPipeline:
                         self._last_error = (
                             f"{type(retry_error).__name__}: {retry_error}"
                         )
+                    self._reset_known_ids()
                     self._increment("batches_failed")
             finally:
                 with self._metrics_lock:
@@ -275,18 +309,25 @@ class AsyncExtractionPipeline:
         turns = batch.turns
         universe_id = batch.universe_id
 
-        # 1. Lossless episodic log.
-        event_rows = self._persist_events(universe_id, turns)
+        # 1-3. One unit of work over the three stores: the WAL is the durable
+        # intent log, the graph writes commit atomically and the vector index
+        # is applied after the commit because it is a derived index.
+        with MemoryUnitOfWork(
+            self.kuzu_engine, self.episodic_wal, self._vector_index
+        ) as unit:
+            # 1. Lossless episodic log.
+            event_rows = self._persist_events(universe_id, turns, unit)
 
-        # 2. Relational extraction (LLM CPU worker when reachable, heuristic fallback).
-        payload = batch.raw_payload
-        if payload is None:
-            text = "\n".join(str(turn.get("content", "")) for turn in turns)
-            payload = self.extractor.extract(text, universe_id)
-        validated = self.extractor.parse_and_validate(payload)
+            # 2. Relational extraction (LLM CPU worker when reachable, heuristic fallback).
+            payload = batch.raw_payload
+            if payload is None:
+                text = "\n".join(str(turn.get("content", "")) for turn in turns)
+                payload = self.extractor.extract(text, universe_id)
+            validated = self.extractor.parse_and_validate(payload)
 
-        # 3. Graph ingestion.
-        ingested = self._ingest(universe_id, validated, event_rows)
+            # 3. Graph ingestion.
+            ingested = self._ingest(universe_id, validated, event_rows, unit)
+            unit.commit()
 
         # 4. Periodic synaptic decay.
         with self._metrics_lock:
@@ -335,6 +376,7 @@ class AsyncExtractionPipeline:
         self,
         universe_id: str,
         turns: Sequence[Mapping[str, Any]],
+        unit: MemoryUnitOfWork,
     ) -> list[dict[str, Any]]:
         """Write the raw turns to the WAL and register episodic event nodes."""
         rows: list[dict[str, Any]] = []
@@ -344,7 +386,7 @@ class AsyncExtractionPipeline:
             turn_index = self._next_turn_index(universe_id)
             event_id = f"{universe_id}:{turn.get('id', turn_index)}"
             try:
-                content_hash = self.episodic_wal.append_event(
+                content_hash = unit.append_event(
                     event_id, universe_id, turn_index, role, content
                 )
             except duckdb.ConstraintException:
@@ -384,6 +426,7 @@ class AsyncExtractionPipeline:
         universe_id: str,
         validated: Mapping[str, Any],
         event_rows: Sequence[Mapping[str, Any]],
+        unit: MemoryUnitOfWork,
     ) -> dict[str, int]:
         """Commit concepts, decisions and relations to the graph."""
         concepts = list(validated.get("concepts", []))
@@ -397,6 +440,18 @@ class AsyncExtractionPipeline:
             )
             with self._metrics_lock:
                 self._known_concepts.update(str(concept["id"]) for concept in concepts)
+            if self._vector_index is not None and self._embed is not None:
+                for concept in concepts:
+                    try:
+                        vector = self._embed(
+                            f"{concept['name']} {concept['domain']}"
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "could not embed concept %s: %s", concept["id"], exc
+                        )
+                        continue
+                    unit.stage_vector(str(concept["id"]), vector)
 
         for decision in decisions:
             decision_id = str(decision["id"])

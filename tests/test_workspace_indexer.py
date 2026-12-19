@@ -19,6 +19,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -641,3 +642,27 @@ def test_relation_aware_code_chunking_structural_integrity(tmp_path: Path) -> No
     assert "__main__" in epilogue["text"]
 
 
+
+
+def test_workspace_write_rejects_paths_outside_root(tmp_path: Path, monkeypatch: Any) -> None:
+    """workspace_write must not escape the workspace root through sibling trees."""
+    fake_home = tmp_path / "home"
+    projects = fake_home / "Documents" / "Projects"
+    sibling = projects / "other_project"
+    sibling.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+
+    res = default_registry.execute(
+        "workspace_write",
+        {
+            "file_path": str(sibling / "evil.py"),
+            "content": "print('escaped')\n",
+            "workspace_path": str(ws_dir),
+        },
+    )
+
+    assert res["status"] == "error"
+    assert "Security boundary violation" in res["error"]
+    assert not (sibling / "evil.py").exists()

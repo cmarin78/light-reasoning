@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from inference.config import DEEP_REASONING_URL
 import json
 import logging
 import os
@@ -11,7 +12,7 @@ from typing import Any, Final
 
 logger = logging.getLogger("synap.mcp.deep_reasoning")
 
-DEFAULT_DEEP_REASONING_URL: Final[str] = "http://127.0.0.1:8084"
+DEFAULT_DEEP_REASONING_URL: Final[str] = DEEP_REASONING_URL
 DEFAULT_TIMEOUT_SEC: Final[float] = 90.0
 
 DEEP_REASONING_SCHEMA: Final[dict[str, Any]] = {
@@ -97,9 +98,21 @@ def deep_reasoning(
     # If the output tokens were consumed within reasoning_content, ensure we extract the core conclusion
     final_output = content or reasoning_content
 
+    tokens_evaluated = data.get("usage", {}).get("total_tokens", 0)
+    if not final_output:
+        # Neither content nor reasoning came back: there is no solution to
+        # report, so the call is a failure even though the HTTP request worked.
+        return {
+            "status": "error",
+            "error": "the reasoning engine returned an empty solution",
+            "solution": "",
+            "chain_of_thought_preview": "",
+            "tokens_evaluated": tokens_evaluated,
+        }
+
     return {
         "status": "success",
         "solution": final_output,
         "chain_of_thought_preview": reasoning_content[:800] if reasoning_content else "",
-        "tokens_evaluated": data.get("usage", {}).get("total_tokens", 0),
+        "tokens_evaluated": tokens_evaluated,
     }

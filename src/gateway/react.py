@@ -21,6 +21,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Final, Mapping, Sequence
 
+from inference.prompt_fragments import (
+    WEB_SEARCH_EMPTY_GUIDANCE,
+    WEB_SEARCH_EVIDENCE_GUIDANCE,
+)
+from mcp.registry import BUILTIN_TOOL_NAMES
+
 from reasoning.mcts_planner import (
     BRANCH_FAILURE_THRESHOLD,
     MCTSPlanner,
@@ -111,24 +117,7 @@ def resolve_max_tool_iterations(value: int | None) -> int:
     return max(1, min(int(value), MAX_TOOL_ITERATIONS_CEILING))
 
 #: Default tool names recognized for bare tool calls when no registry is supplied.
-DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = (
-    "web_search",
-    "verify_source",
-    "host_cli",
-    "docker_sandbox",
-    "deep_reasoning",
-    "ocr",
-    "record_dead_end",
-    "spawn_subagent",
-    "git_clone",
-    "git_inspect",
-    "workspace_index",
-    "workspace_map",
-    "workspace_query",
-    "workspace_inspect",
-    "workspace_write",
-    "workspace_exec",
-)
+DEFAULT_KNOWN_TOOLS: Final[tuple[str, ...]] = BUILTIN_TOOL_NAMES
 
 #: Opening marker of the inline tool-call dialect.
 TOOL_CALL_MARKER: Final[str] = "<tool_call>"
@@ -530,8 +519,17 @@ def format_observation(
         else:
             payload[key] = value
 
+    if tool == "web_search":
+        raw_results = result.get("results")
+        count = result.get("count", len(raw_results) if isinstance(raw_results, list) else 0)
+        is_empty = count == 0 or (isinstance(raw_results, list) and len(raw_results) == 0) or "no results" in str(result.get("output", "")).lower()
+        if is_empty:
+            payload["_guidance"] = WEB_SEARCH_EMPTY_GUIDANCE
+        else:
+            payload["_guidance"] = WEB_SEARCH_EVIDENCE_GUIDANCE
+
     return f"[OBSERVATION] tool={tool} status={status} " + json.dumps(
-        payload, default=str
+        payload, ensure_ascii=False, default=str
     )
 
 

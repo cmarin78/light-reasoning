@@ -145,3 +145,48 @@ def test_bitemporal_invalidation_and_as_of_time_travel(tmp_path: Path) -> None:
     assert as_of_sys_200["concept_count"] == 0
 
     kuzu.close()
+
+
+def test_upsert_concept_preserves_terminal_state(tmp_path: Path) -> None:
+    """A dead end survives an implicit upsert; only an explicit override changes it."""
+    kuzu = KuzuGraphEngine(db_path=str(tmp_path / "terminal_state.db"))
+    kuzu.upsert_concept(
+        "c_dead", "Unsafe pickle", "security", STATE_FAILED_DEAD_END, penalty_weight=1.8
+    )
+
+    kuzu.upsert_concept("c_dead", "Unsafe pickle", "security", "ACTIVE")
+
+    concept = kuzu.get_concept("c_dead")
+    assert concept is not None
+    assert concept["state"] == STATE_FAILED_DEAD_END
+    assert concept["penalty_weight"] == 1.8
+
+    kuzu.upsert_concept(
+        "c_dead", "Unsafe pickle", "security", STATE_VALIDATED, allow_state_override=True
+    )
+    overridden = kuzu.get_concept("c_dead")
+    assert overridden is not None
+    assert overridden["state"] == STATE_VALIDATED
+
+
+def test_bulk_upsert_preserves_terminal_state(tmp_path: Path) -> None:
+    """The bulk path protects terminal states with the same rule."""
+    kuzu = KuzuGraphEngine(db_path=str(tmp_path / "terminal_bulk.db"))
+    kuzu.upsert_concept(
+        "c_dead", "Unsafe pickle", "security", STATE_FAILED_DEAD_END, penalty_weight=1.8
+    )
+
+    kuzu.upsert_concepts_bulk(
+        [{"id": "c_dead", "name": "Unsafe pickle", "domain": "security", "state": "ACTIVE"}]
+    )
+    preserved = kuzu.get_concept("c_dead")
+    assert preserved is not None
+    assert preserved["state"] == STATE_FAILED_DEAD_END
+
+    kuzu.upsert_concepts_bulk(
+        [{"id": "c_dead", "name": "Unsafe pickle", "domain": "security", "state": "ACTIVE"}],
+        allow_state_override=True,
+    )
+    forced = kuzu.get_concept("c_dead")
+    assert forced is not None
+    assert forced["state"] == "ACTIVE"

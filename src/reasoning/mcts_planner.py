@@ -22,6 +22,8 @@ lineage up to the fork point and isolates every later mutation.
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL, WORKER_MODEL
+from inference.prompt_fragments import BRANCH_ANTI_EVASION_DIRECTIVE, EVASION_PATTERNS
 import asyncio
 import hashlib
 import json
@@ -52,10 +54,10 @@ __all__ = [
 ]
 
 #: CPU worker pool that serves the branches (0 MB of GPU VRAM).
-DEFAULT_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_WORKER_URL: Final[str] = CPU_WORKER_URL
 
 #: Model served by the CPU worker pool.
-DEFAULT_BRANCH_MODEL: Final[str] = "qwen2.5-3b-instruct-q8_0"
+DEFAULT_BRANCH_MODEL: Final[str] = WORKER_MODEL
 
 #: Default number of branches explored in parallel.
 DEFAULT_BRANCH_COUNT: Final[int] = 3
@@ -86,17 +88,10 @@ WEIGHT_DEAD_END: Final[float] = 0.3
 #: Fraction of the score that survives when the branch is normalised.
 WEIGHT_TOOL: Final[float] = 0.2
 
-#: Patterns of an evasive answer ("cop-out") that carries no engineering value.
-COP_OUT_PATTERNS: Final[tuple[str, ...]] = (
-    "buscar en línea",
-    "buscar en internet",
-    "consultar la documentación",
-    "depende de tu caso",
-    "depende del caso",
-    "para obtener más detalles",
-    "busca en la web",
-    "como modelo de lenguaje",
-)
+#: Patterns of an evasive answer ("cop-out") that carries no engineering
+#: value. The vocabulary is owned by the prompt-fragment module so the branch
+#: prompt and the score function can never disagree.
+COP_OUT_PATTERNS: Final[tuple[str, ...]] = EVASION_PATTERNS
 
 #: Severe penalty applied to a branch that answered with an evasion.
 COP_OUT_PENALTY: Final[float] = 0.7
@@ -128,8 +123,7 @@ BRANCH_STRATEGIES: Final[tuple[str, ...]] = (
 BRANCH_SYSTEM_PROMPT: Final[str] = (
     "Eres una rama de busqueda de Synap. Resuelves UNA VIA concreta hacia el "
     "objetivo del usuario, sin repetir las vias de las otras ramas.\n"
-    "PROHIBIDO dar respuestas elusivas, frases vacias como 'buscar en linea' o "
-    "generalidades teoricas. Proporciona arquitecturas, primitivas y mecanismos "
+    f"{BRANCH_ANTI_EVASION_DIRECTIVE} Proporciona arquitecturas, primitivas y mecanismos "
     "concretos: nombra los mecanismos exactos que usarias (por ejemplo buffers "
     "lock-free, DMA, barreras de memoria, zero-copy, cachelines, pinning de "
     "memoria) y justifica por que aceleran la via de datos.\n"

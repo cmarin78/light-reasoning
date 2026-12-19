@@ -65,7 +65,7 @@ def _seed_graph(session: ChatSession) -> None:
         for index in range(EDGE_COUNT)
     ]
     session.graph.link_concepts_bulk(edges)
-    session.reindex_concepts()
+    session.retrieval.reindex_concepts()
 
 
 def _run() -> dict[str, Any]:

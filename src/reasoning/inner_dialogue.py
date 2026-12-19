@@ -16,6 +16,7 @@ clean while valuable dead-ends and validated concepts are preserved in KùzuDB.
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL
 import asyncio
 import hashlib
 import json
@@ -27,12 +28,10 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Final, Mapping, Protocol, Sequence
 
+from mcp.tools.record_dead_end import record_dead_end
 from mcp.tools.web_search import web_search
-from storage.kuzu_graph import (
-    STATE_FAILED_DEAD_END,
-    STATE_VALIDATED,
-    KuzuGraphEngine,
-)
+from storage.kuzu_graph import STATE_VALIDATED
+from storage.ports import GraphStore
 
 logger = logging.getLogger("synap.reasoning.inner_dialogue")
 
@@ -51,7 +50,7 @@ ROLE_SKEPTIC: Final[str] = "SKEPTIC"
 ROLE_EMPIRICIST: Final[str] = "EMPIRICIST"
 ROLE_EXECUTIVE: Final[str] = "EXECUTIVE"
 
-DEFAULT_DIALECTIC_WORKER_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_DIALECTIC_WORKER_URL: Final[str] = CPU_WORKER_URL
 DEFAULT_DIALECTIC_MODEL: Final[str] = "models/qwen2.5-3b-instruct-q8_0.gguf"
 
 PROPOSER_SYSTEM_PROMPT: Final[str] = (
@@ -108,7 +107,11 @@ class MultiverseSessionProtocol(Protocol):
     """Protocol for session objects supporting universe forking and turn recording."""
 
     universe_id: str
-    graph: KuzuGraphEngine
+
+    @property
+    def graph(self) -> GraphStore:
+        """The cognitive graph this session reasons over."""
+        ...
 
     def fork_universe(self, new_universe_id: str, new_name: str) -> str:
         ...
@@ -222,16 +225,28 @@ class InnerDialogueEngine:
             self._record(t3, ephemeral_id)
             empirical_evidence = arbiter_content
 
-            # Record dead end in graph if a concrete pitfall was proven
+            # Record the validated pitfall through the single dead-end API so
+            # it keeps its full text, a real rationale and a real penalty
+            # instead of becoming an anonymous zero-weight concept.
             if "no existe" in objection.lower() or "incompatible" in objection.lower() or "bloquea" in objection.lower():
-                dead_end_identified = objection[:160]
+                dead_end_identified = objection.strip()
                 try:
-                    self.session.graph.upsert_concept(
-                        concept_id=f"dead_{hashlib.sha256(dead_end_identified.encode()).hexdigest()[:12]}",
-                        name=dead_end_identified[:50],
+                    recorded = record_dead_end(
+                        concept_name=objection.strip(),
+                        rationale=(
+                            "Dialectic skeptic objection validated by the "
+                            f"empiricist: {objection.strip()}"
+                        ),
+                        penalty_weight=1.0,
                         domain="dead_end",
-                        state=STATE_FAILED_DEAD_END,
+                        session=self.session,
+                        universe_id=parent,
                     )
+                    if recorded.get("status") != "success":
+                        logger.warning(
+                            "Could not persist dead-end from dialectic: %s",
+                            recorded.get("error", "unknown error"),
+                        )
                 except Exception as exc:
                     logger.warning("Could not persist dead-end from dialectic: %s", exc)
 
@@ -254,6 +269,13 @@ class InnerDialogueEngine:
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 
+        # 6. Consolidation cleanup: the fork was a scratchpad, so it is pruned
+        #    once the debate is distilled. Only the ephemeral universe this
+        #    engine created is ever deleted; the canonical parent and any
+        #    universe still referenced by persisted decisions survive.
+        if ephemeral_id != parent:
+            self._prune_ephemeral_universe(ephemeral_id)
+
         return DialecticReport(
             problem=problem,
             parent_universe_id=parent,
@@ -265,6 +287,44 @@ class InnerDialogueEngine:
             dead_end_identified=dead_end_identified,
             elapsed_ms=elapsed_ms,
         )
+
+    # Backward-compatible alias
+    conduct_debate = conduct_dialogue
+
+    def _prune_ephemeral_universe(self, ephemeral_id: str) -> bool:
+        """Delete the dialectic scratchpad universe after consolidation.
+
+        Follows the MCTS branch-pruning pattern (``delete_universe``) but is
+        stricter about ownership: only the ``univ-dialectic-`` fork created by
+        this engine is a candidate, the canonical/winner universe is never
+        touched, and a universe that still holds a decision not produced by
+        the fork snapshot is kept. Returns whether the universe was deleted.
+        """
+        if not ephemeral_id.startswith("univ-dialectic-"):
+            return False
+        graph = getattr(self.session, "graph", None)
+        if graph is None:
+            return False
+        delete_universe = getattr(graph, "delete_universe", None)
+        if delete_universe is None:
+            return False
+        try:
+            decisions = graph.fetch_decisions(ephemeral_id)
+        except Exception:  # noqa: BLE001 - unreadable decisions mean "keep"
+            return False
+        # ``UniverseBranch.fork`` copies the parent decisions under
+        # ``{child}~{origin}`` ids. Those copies die with the fork; anything
+        # else is a persisted decision that references the universe.
+        snapshot_prefix = f"{ephemeral_id}~"
+        if any(
+            not str(decision.get("id", "")).startswith(snapshot_prefix)
+            for decision in decisions
+        ):
+            return False
+        try:
+            return bool(delete_universe(ephemeral_id))
+        except Exception:  # noqa: BLE001 - a fork that resists pruning is not fatal
+            return False
 
     def _record(self, turn: InnerTurn, universe_id: str) -> None:
         """Record turn into the ephemeral scratchpad universe."""

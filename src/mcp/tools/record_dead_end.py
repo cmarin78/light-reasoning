@@ -7,6 +7,8 @@ import re
 import unicodedata
 from typing import Any, Final, Sequence
 
+from storage.graph.penalty import reinforced_penalty
+
 logger = logging.getLogger("synap.mcp.record_dead_end")
 
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_]+")
@@ -108,11 +110,12 @@ def record_dead_end(
     if not clean_rationale:
         return {"status": "error", "error": "rationale cannot be empty"}
 
-    penalty = max(1.0, min(float(penalty_weight), 3.0))
+    penalty = reinforced_penalty(0.0, penalty_weight)
     concept_id = _slugify(clean_name)
     triggers = _extract_triggers(clean_name, clean_rationale, trigger_keywords)
 
     if session is not None:
+        retrieval = getattr(session, "retrieval", None)
         try:
             # 1. Ensure the dead-end concept exists in KùzuDB in state FAILED_DEAD_END
             if hasattr(session, "graph"):
@@ -137,23 +140,17 @@ def record_dead_end(
                         )
                         session.graph.link_concepts(trig_slug, concept_id, weight=1.0)
                         session.graph.link_concepts(concept_id, trig_slug, weight=1.0)
-                        if (
-                            getattr(session, "embedder", None) is not None
-                            and getattr(session, "vector_index", None) is not None
-                        ):
-                            session.vector_index.add(
-                                trig_slug, session.embedder.embed(trigger)
+                        if retrieval is not None:
+                            session.retrieval.vector_index.add(
+                                trig_slug, session.retrieval.embedder.embed(trigger)
                             )
 
             # 3. Add embedding to USearch vector index with triggers included
-            if (
-                getattr(session, "embedder", None) is not None
-                and getattr(session, "vector_index", None) is not None
-            ):
+            if retrieval is not None:
                 triggers_text = " ".join(triggers)
                 embed_text = f"{clean_name} {triggers_text}: {clean_rationale}"
-                vector = session.embedder.embed(embed_text)
-                session.vector_index.add(concept_id, vector)
+                vector = session.retrieval.embedder.embed(embed_text)
+                session.retrieval.vector_index.add(concept_id, vector)
 
             # 4. Propagate to multiverse dead-end tables (cross-universe transfer)
             if hasattr(session, "multiverse"):
@@ -192,15 +189,18 @@ def record_dead_end(
                 "error": f"Failed to record dead end in cognitive graph: {exc}",
             }
 
-    # Fallback if no active session is attached
+    # Fallback if no active session is attached: nothing is persisted, so the
+    # report must not claim success. The computed identity is still returned so
+    # a caller can log it or retry once a session exists.
     return {
-        "status": "success",
+        "status": "skipped",
         "concept_id": concept_id,
         "name": clean_name,
         "penalty_weight": penalty,
         "universe_id": universe_id,
         "triggers": triggers,
-        "message": f"Dead-end '{clean_name}' registered (session-less mode).",
+        "message": f"Dead-end '{clean_name}' not persisted (session-less mode).",
+        "error": "no active cognitive session: the dead-end was not persisted",
     }
 
 

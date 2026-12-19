@@ -17,3 +17,8 @@ historia_computacion/
 hola_mundo.*
 HolaMundo.*
 
+.coverage
+htmlcov/
+
+# Local agent/skill registry cache
+.atl/

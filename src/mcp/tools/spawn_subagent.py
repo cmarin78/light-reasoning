@@ -8,6 +8,7 @@ work (auditing, summarising, fact checking, formatting) runs on the CPU.
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL, WORKER_MODEL
 import json
 import logging
 import os
@@ -28,7 +29,7 @@ __all__ = [
 ]
 
 #: Base URL of the CPU worker pool.
-DEFAULT_CPU_SERVER_URL: Final[str] = "http://127.0.0.1:8082"
+DEFAULT_CPU_SERVER_URL: Final[str] = CPU_WORKER_URL
 
 #: Default specialisation of a delegated task.
 DEFAULT_ROLE: Final[str] = "general_worker"
@@ -159,7 +160,7 @@ def spawn_subagent(
     server = _cpu_server_url(base_url)
     worker_model = _worker_model(server, timeout)
     payload = {
-        "model": worker_model or "qwen2.5-3b-instruct-q8_0",
+        "model": worker_model or WORKER_MODEL,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -221,6 +222,17 @@ def spawn_subagent(
     choices = body.get("choices") or []
     message = (choices[0].get("message", {}) if choices else {}) or {}
     result = str(message.get("content", "") or "")
+    if not result.strip():
+        # An empty reply is not a delegation result: report the failure but keep
+        # the latency and model evidence gathered from the worker.
+        return {
+            "status": "error",
+            "role": clean_role,
+            "result": result,
+            "error": "the CPU worker returned an empty result",
+            "latency_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "worker_model": worker_model or str(payload["model"]),
+        }
     return {
         "status": "success",
         "role": clean_role,

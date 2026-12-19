@@ -7,14 +7,19 @@ for slash commands in Synap chat REPL.
 
 from __future__ import annotations
 
+import json
+import logging
 import sys
+from pathlib import Path
 from typing import Any, Callable, Final, Iterable
 
+from inference import config as inference_config
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.completion import CompleteEvent, Completer, Completion
 from prompt_toolkit.document import Document
-from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.history import FileHistory
+from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.mouse_events import MouseEvent
 from prompt_toolkit.styles import Style
@@ -22,16 +27,39 @@ import rich.box
 from rich.console import Console
 from rich.table import Table
 
+logger = logging.getLogger("synap.cli.prompt")
+
 __all__ = [
+    "DEFAULT_HISTORY_PATH",
+    "DEFAULT_IDENTITY_PATH",
+    "ask_for_user_name",
+    "clear_stored_user_name",
+    "load_stored_user_name",
+    "resolve_user_name",
+    "save_stored_user_name",
     "SLASH_COMMANDS",
     "SLASH_COMMAND_EXAMPLES",
     "SlashCommandCompleter",
     "SlashCommandLexer",
     "SYNAP_PROMPT_STYLE",
     "create_interactive_prompt_session",
+    "create_prompt_key_bindings",
     "read_user_input",
     "print_command_help",
 ]
+
+#: Persistent REPL history file. It lives in the CLI state directory
+#: (``SYNAP_STATE_DIR`` or the XDG default) so an installed CLI never writes
+#: into the checkout; ``SYNAP_STATE_DIR=./data`` restores the old local file.
+DEFAULT_HISTORY_PATH: Final[str] = str(inference_config.STATE_DIR / "synap_cli_history")
+
+#: Optional local identity of the CLI, kept next to the prompt history in the
+#: CLI state directory (``SYNAP_STATE_DIR`` or the XDG default). The file is
+#: only written after the person answers the name prompt; ``synap identity
+#: --clear`` (or deleting it) forgets it and returns the CLI to anonymity.
+DEFAULT_IDENTITY_PATH: Final[str] = str(
+    inference_config.STATE_DIR / "synap_cli_identity.json"
+)
 
 #: Available slash commands and descriptions for predictive suggestions.
 SLASH_COMMANDS: Final[dict[str, str]] = {
@@ -153,10 +181,135 @@ SYNAP_PROMPT_STYLE: Final[Style] = Style.from_dict({
 })
 
 
-def create_interactive_prompt_session() -> PromptSession[str] | None:
-    """Create a prompt_toolkit PromptSession configured with autocomplete and syntax coloring.
+def create_prompt_key_bindings() -> KeyBindings:
+    """Return the small, documented editing shortcuts of the Synap prompt.
 
-    Returns None if running non-interactively (e.g. piped stdin or automated testing).
+    - ``Ctrl+L`` clears the screen and redraws the prompt.
+    - ``Ctrl+U`` clears the current line.
+    - ``Alt+Enter`` (``Escape`` then ``Enter``) inserts a newline.
+
+    ``Ctrl+C`` keeps its native meaning (cancel the prompt or interrupt the
+    running stream), so it is deliberately not rebound. ``Shift+Enter`` cannot
+    be bound because most terminals report it as a plain ``Enter``.
+    """
+    bindings = KeyBindings()
+
+    @bindings.add("c-l")
+    def _clear_screen(event: KeyPressEvent) -> None:
+        event.app.renderer.clear()
+        event.app.invalidate()
+
+    @bindings.add("c-u")
+    def _clear_line(event: KeyPressEvent) -> None:
+        event.current_buffer.reset()
+
+    @bindings.add("escape", "enter")
+    def _insert_newline(event: KeyPressEvent) -> None:
+        event.current_buffer.insert_text("\n")
+
+    return bindings
+
+
+def _build_history(history_path: str | Path | None = None) -> FileHistory:
+    """Return the file-backed prompt history, creating its directory first.
+
+    ``FileHistory`` loads the previous lines lazily the first time the prompt
+    asks for them, so a restart continues where the last session stopped.
+    """
+    path = Path(DEFAULT_HISTORY_PATH if history_path is None else history_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return FileHistory(str(path))
+
+
+def _identity_path(path: str | Path | None = None) -> Path:
+    return Path(DEFAULT_IDENTITY_PATH if path is None else path)
+
+
+def load_stored_user_name(path: str | Path | None = None) -> str:
+    """Return the locally stored name, or ``""`` when none was stored."""
+    try:
+        data = json.loads(_identity_path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("name", "")).strip()
+
+
+def save_stored_user_name(name: str, path: str | Path | None = None) -> str:
+    """Store a non-empty name locally and return it; an empty answer stores nothing."""
+    clean = str(name or "").strip()
+    if not clean:
+        return ""
+    file = _identity_path(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps({"name": clean}, ensure_ascii=False), encoding="utf-8")
+    return clean
+
+
+def clear_stored_user_name(path: str | Path | None = None) -> bool:
+    """Forget the stored name. Returns whether a file was actually removed."""
+    try:
+        _identity_path(path).unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def resolve_user_name(path: str | Path | None = None) -> str:
+    """Resolve the CLI identity: stored name, configured default, else anonymous."""
+    return load_stored_user_name(path) or inference_config.DEFAULT_USER_NAME
+
+
+def ask_for_user_name(
+    input_fn: Callable[[str], str], path: str | Path | None = None
+) -> str:
+    """Ask for an optional name when nothing identifies the user.
+
+    The question is skippable: an empty answer keeps the CLI anonymous and
+    writes nothing. A non-empty answer is stored locally and returned.
+    """
+    current = resolve_user_name(path)
+    if current:
+        return current
+    answer = input_fn(
+        "¿Cómo te llamás? (opcional, dejá vacío para seguir como usuario anónimo): "
+    )
+    return save_stored_user_name(answer, path)
+
+
+#: Within one process the optional identity is asked at most once, so a
+#: skipped answer is respected instead of nagging on every prompt.
+_IDENTITY_ASKED = False
+
+
+def _maybe_ask_identity(
+    session: PromptSession[str], path: str | Path | None = None
+) -> str:
+    global _IDENTITY_ASKED
+    current = resolve_user_name(path)
+    if current or _IDENTITY_ASKED:
+        return current
+    _IDENTITY_ASKED = True
+    try:
+        answer = session.prompt(
+            "¿Cómo te llamás? (opcional, Enter para seguir como usuario anónimo) › "
+        )
+    except (KeyboardInterrupt, EOFError):
+        return ""
+    return save_stored_user_name(answer, path)
+
+
+def create_interactive_prompt_session(
+    history_path: str | Path | None = None,
+) -> PromptSession[str] | None:
+    """Create a prompt_toolkit PromptSession with autocomplete and syntax coloring.
+
+    ``history_path`` overrides the persistent history file (defaults to
+    :data:`DEFAULT_HISTORY_PATH`). Returns None if running non-interactively
+    (e.g. piped stdin or automated testing).
     """
     if not sys.stdin.isatty():
         return None
@@ -166,11 +319,14 @@ def create_interactive_prompt_session() -> PromptSession[str] | None:
             lexer=SlashCommandLexer(),
             style=SYNAP_PROMPT_STYLE,
             auto_suggest=AutoSuggestFromHistory(),
-            history=InMemoryHistory(),
+            history=_build_history(history_path),
+            key_bindings=create_prompt_key_bindings(),
             complete_while_typing=True,
             reserve_space_for_menu=0,
         )
-    except Exception:  # noqa: BLE001
+    except (OSError, RuntimeError, ValueError) as exc:
+        # A terminal that cannot host prompt_toolkit falls back to plain input.
+        logger.debug("interactive prompt unavailable, falling back: %s", exc)
         return None
 
 
@@ -183,6 +339,7 @@ def read_user_input(
     """Read a line of user input, using prompt_toolkit if interactive, or fallback to standard input."""
     if session is not None and sys.stdin.isatty():
         try:
+            _maybe_ask_identity(session)
             if universe_id:
                 console.print(
                     f"\n[bold #6272a4]╭─[/] [bold #50fa7b] [/][bold #f8f8f2]you[/] [dim #6272a4]· {universe_id} ─╮[/]"

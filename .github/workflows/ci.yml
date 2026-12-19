@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: types and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          # httpx2 is what Starlette's TestClient actually uses when present;
+          # without it Response.text is untyped and mypy reports no-any-return.
+          # nvidia-ml-py provides the optional pynvml import that mypy checks in
+          # tests/stress (the suite itself is not run here).
+          pip install -e . mypy pytest pytest-cov anyio httpx httpx2 nvidia-ml-py
+      - name: mypy --strict
+        run: mypy
+      - name: pytest
+        run: pytest tests -q --ignore=tests/stress --cov=src --cov-report=term --cov-fail-under=73
+
+  spec:
+    name: AEL spec
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ael
+        run: |
+          curl -fsSL https://ael.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: ael check
+        run: ael check --strict </dev/null
+
+  mutation:
+    name: mutation sample (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+      - name: Hunt the Hebbian weight-law mutants
+        run: |
+          PYTHONPATH=src python .agents/skills/kill-mutants/scripts/hunt.py \
+            tests/mutation/adapters/hebbian_decay.py \
+            --search anneal --budget 300 --out mutation-report.json

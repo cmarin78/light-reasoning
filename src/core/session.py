@@ -18,64 +18,108 @@ happens in the background.
 
 from __future__ import annotations
 
+from inference.config import CPU_WORKER_URL, GPU_MASTER_URL
 import hashlib
-import json
+import logging
 import os
 import re
+import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.request
+from collections import deque
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Final, Protocol, Sequence
+from datetime import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from typing import Any, Final, Protocol
 
 import numpy as np
 
 from inference.client import InferenceClient, SimulatedTransport
-from inference.context_assembler import ContextAssembler
+from inference.prompt_fragments import MANIFEST_FRAGMENTS
 from multiverse.engine import MultiverseEngine
 from pipeline.async_worker import AsyncExtractionPipeline
 from pipeline.eviction_monitor import DEFAULT_ZONE3_TOKEN_LIMIT, EvictionMonitor
 from pipeline.triple_extractor import TripleExtractor
-from retrieval.reranker import CognitiveReranker, lexical_score
+from reasoning.post_mortem_consolidator import PeriodicConsolidation
+from retrieval.reranker import lexical_score
+from retrieval.stack import CROSS_ENCODER_MIN_LOGIT, RetrievalStack
+from retrieval.text import STOPWORDS as _STOPWORDS
+from retrieval.text import TOKEN_PATTERN as _TOKEN_PATTERN
 from storage.episodic_log import EpisodicWAL
+from storage.graph.constants import STATE_SUPERSEDED
 from storage.kuzu_graph import KuzuGraphEngine
+from storage.ports import GraphStore
 from storage.procedural_memory import ProceduralMemoryEngine
-from storage.vector_index import VectorIndex
+
+def _local_now() -> datetime:
+    """Return the current local time, honoring ``SYNAP_TZ`` when it is valid."""
+    tz_name = os.environ.get("SYNAP_TZ", "").strip()
+    if tz_name:
+        try:
+            return datetime.now(ZoneInfo(tz_name))
+        except ZoneInfoNotFoundError:
+            pass
+    return datetime.now().astimezone()
+
+
+def build_temporal_anchor(now: datetime | None = None) -> str:
+    """Return the per-turn temporal anchor.
+
+    The anchor reports only what the process can know: the local date and time
+    with their timezone. It never claims a city or region.
+    """
+    current = now or _local_now()
+    offset = current.strftime("%z")
+    utc_offset = f"UTC{offset[:3]}:{offset[3:]}" if offset else "UTC"
+    return (
+        f"[ANCLAJE TEMPORAL: Hoy es {current.strftime('%A %d de %B de %Y')}, "
+        f"fecha del sistema: {current.strftime('%Y-%m-%d')}, hora local "
+        f"{current.strftime('%H:%M')} ({current.tzname() or 'local'}, {utc_offset}), "
+        f"año {current.year}. El año {current.year} es el presente absoluto.]"
+    )
+
+
+#: Machine-generated grounding prefix the gateway prepends to every turn.
+_TEMPORAL_ANCHOR_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:\[ANCLAJE TEMPORAL:[^\]]*\]\s*)+"
+)
+
+
+def strip_temporal_anchor(text: str) -> str:
+    """Return the user text without the injected temporal anchor.
+
+    The anchor grounds the model in the current date; it is not part of the
+    question. Feeding it to the semantic retrieval dilutes the query embedding
+    and collapses the cross-encoder scores of every candidate, which silently
+    drops the seeds of the cross-universe dead-end transfer.
+    """
+    if not _TEMPORAL_ANCHOR_PATTERN.match(text):
+        return text
+    return _TEMPORAL_ANCHOR_PATTERN.sub("", text).strip()
+
 
 __all__ = [
+    "SYSTEM_MANIFEST",
     "BaseEmbedder",
     "ChatSession",
     "FastEmbedder",
     "LocalHashEmbedder",
     "OnnxEmbedder",
     "PreparedTurn",
-    "SYSTEM_MANIFEST",
     "build_embedder",
+    "strip_temporal_anchor",
 ]
 
+logger = logging.getLogger("synap.core.session")
+
 #: Immutable Zone 1 of every Synap prompt. Byte-identical across turns so the
-#: KV cache of the prefix stays resident.
-SYSTEM_MANIFEST: Final[str] = (
-    "SYNAP OPERATING PROTOCOL v1\n"
-    "Zone 1 immutable prefix | Zone 2 activated subgraph | Zone 3 rolling buffer | Zone 4 prompt\n"
-    "Extraction contract: MiniMaxTripleExtractionResponse\n"
-    "Dead ends are first-class citizens: never re-attempt a FAILED_DEAD_END path.\n"
-    "Evidence hierarchy: execution > static analysis > user input > generation.\n"
-    "Link integrity: NEVER fabricate or guess URLs from memory; only cite URLs verified by web_search or verify_source.\n"
-    "Scale triage: bulk data (>100 rows) must be algorithmically generated via script execution to disk; "
-    "long-form works (>10 pages/chapters) must be incrementally persisted to disk with checkpointed batches.\n"
-    "Autonomous execution: NEVER stall or seek permission with '¿procedo?' or 'avísame'; "
-    "persistently execute multi-tool investigation, verify tests, and deliver definitive outcomes.\n"
-    "Execution vs Advisory: When the user requests creating, implementing, or modifying project files, "
-    "invoke workspace_write directly on disk instead of printing pretend shell commands. For conceptual questions, "
-    "tutorials, or architecture inquiries ('¿cómo puedo hacerlo?', 'explícame'), explain clearly in chat with "
-    "Markdown code blocks without creating spurious files on disk unless explicitly instructed. "
-    "Do NOT touch or pre-create empty placeholder files before writing (to avoid triggering overwrite safety guards). "
-    "For books, large documents, or multi-step goals, NEVER stop after one chapter or step to ask for permission; "
-    "persistently chain tool calls or run an automated generator script until the entire goal is completed on disk.\n"
-    "Astute economy: For massive codebases (>100 files), triage by maps, test suites, and docs before targeted inspection."
-)
+#: KV cache of the prefix stays resident. It is the concatenation of the named
+#: fragments owned by :mod:`inference.prompt_fragments`; the extraction
+#: contract lives in the triple extractor, not in this identity prefix.
+SYSTEM_MANIFEST: Final[str] = "".join(MANIFEST_FRAGMENTS)
 
 #: Dimensionality of the concept embeddings.
 EMBEDDING_DIMENSIONS: Final[int] = 384
@@ -92,15 +136,25 @@ RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.25
 #: genuine EN/ES concept matches (>= 0.67).
 NEURAL_RETRIEVAL_MIN_SIMILARITY: Final[float] = 0.65
 
-#: Minimum ONNX Cross-Encoder logit required to retain a candidate concept.
-#: Unrelated pairs cluster around -11.0 to -11.4; true EN/ES concept matches
-#: score >= -8.5.
-CROSS_ENCODER_MIN_LOGIT: Final[float] = -9.5
-
 #: Default generation length of a reply (2048 tokens allows full scripts/explanations).
 DEFAULT_MAX_TOKENS: Final[int] = 2048
 
-_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]+")
+#: Target wall-clock budget of the synchronous fast path (see module docstring).
+FAST_PATH_BUDGET_MS: Final[float] = 50.0
+
+#: Hard limit that engages the degrade path. Optional enrichments are only
+#: dropped when the fast path is far beyond its target, so ordinary turns
+#: never lose context just because the machine is busy.
+FAST_PATH_DEGRADE_MS: Final[float] = 250.0
+
+#: Per-stage limits of the fast path. A stage that exceeds its limit is
+#: recorded in :attr:`PreparedTurn.degraded_stages` for the gateway telemetry;
+#: the mandatory stages still run so a usable prompt is always produced.
+FAST_PATH_RETRIEVAL_LIMIT_MS: Final[float] = 20.0
+FAST_PATH_ACTIVATION_LIMIT_MS: Final[float] = 10.0
+FAST_PATH_TRANSFER_LIMIT_MS: Final[float] = 5.0
+FAST_PATH_CONTEXT_LIMIT_MS: Final[float] = 10.0
+
 _ENTITY_SUBQUERY_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\b(?:[A-ZÁÉÍÓÚÑ][A-Za-zÁÉÍÓÚÑáéíóúñ0-9]*(?:-[A-Za-zÁÉÍÓÚÑáéíóúñ0-9]+)+|"
     r"[A-ZÁÉÍÓÚÑ][a-zA-Záéíóúñ0-9]+(?:\s+[A-ZÁÉÍÓÚÑ][a-zA-Záéíóúñ0-9]+)+|"
@@ -137,20 +191,6 @@ def _extract_entity_subqueries(text: str, max_subqueries: int = 4) -> list[str]:
         if len(subqueries) >= max_subqueries:
             break
     return subqueries
-
-#: Common Spanish and English stop-words that produce spurious hash overlaps.
-_STOPWORDS: Final[frozenset[str]] = frozenset({
-    "a", "an", "the", "in", "on", "at", "by", "for", "with", "about", "against",
-    "between", "into", "through", "during", "before", "after", "above", "below",
-    "to", "from", "up", "down", "of", "off", "over", "under", "again", "further",
-    "then", "once", "here", "there", "when", "where", "why", "how", "all", "any",
-    "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor",
-    "not", "only", "own", "same", "so", "than", "too", "very", "s", "t", "can",
-    "will", "just", "don", "should", "now", "de", "la", "el", "en", "un", "una",
-    "unos", "unas", "con", "por", "para", "como", "que", "los", "las", "y", "o",
-    "pero", "si", "su", "sus", "al", "del", "lo", "me", "te", "se", "nos", "mi",
-    "tu", "es", "son", "fue", "era", "das", "dame", "quiero",
-})
 
 
 class BaseEmbedder(Protocol):
@@ -249,7 +289,7 @@ class FastEmbedder:
         return array
 
 
-_ONNX_EMBEDDER_CACHE: dict[tuple[str, int], "OnnxEmbedder"] = {}
+_ONNX_EMBEDDER_CACHE: dict[tuple[str, int], OnnxEmbedder] = {}
 
 
 class OnnxEmbedder:
@@ -430,6 +470,9 @@ class PreparedTurn:
     activation_ms: float = 0.0
     transfer_ms: float = 0.0
     context_ms: float = 0.0
+    #: Stages that exceeded their limit or optional enrichments skipped because
+    #: the fast-path budget was spent, in execution order.
+    degraded_stages: tuple[str, ...] = ()
 
 
 class ChatSession:
@@ -446,7 +489,7 @@ class ChatSession:
         universe_id: str = "univ-default",
         db_path: str = "./data/kuzu_reasoning_graph",
         wal_path: str = "./data/episodic_wal.duckdb",
-        server_url: str = "http://127.0.0.1:8081",
+        server_url: str = GPU_MASTER_URL,
         offline_simulation: bool = False,
         embedder: BaseEmbedder | None = None,
     ) -> None:
@@ -459,48 +502,45 @@ class ChatSession:
         self.offline_simulation = offline_simulation
 
         if embedder is not None:
-            self.embedder: BaseEmbedder = embedder
+            selected_embedder: BaseEmbedder = embedder
         elif offline_simulation:
-            self.embedder = LocalHashEmbedder()
+            selected_embedder = LocalHashEmbedder()
         else:
-            self.embedder = build_embedder("auto")
-        self._retrieval_min_similarity: float = (
+            selected_embedder = build_embedder("auto")
+        min_similarity = (
             NEURAL_RETRIEVAL_MIN_SIMILARITY
-            if isinstance(self.embedder, (OnnxEmbedder, FastEmbedder))
+            if isinstance(selected_embedder, (OnnxEmbedder, FastEmbedder))
             else RETRIEVAL_MIN_SIMILARITY
         )
-        self._embedder_tag: str = (
-            f"onnx:{self.embedder.model_name}"
-            if isinstance(self.embedder, OnnxEmbedder)
-            else f"fast:{self.embedder.model_name}"
-            if isinstance(self.embedder, FastEmbedder)
-            else f"local:{type(self.embedder).__name__}"
+        embedder_tag = (
+            f"onnx:{selected_embedder.model_name}"
+            if isinstance(selected_embedder, OnnxEmbedder)
+            else f"fast:{selected_embedder.model_name}"
+            if isinstance(selected_embedder, FastEmbedder)
+            else f"local:{type(selected_embedder).__name__}"
         )
-        self.reranker = CognitiveReranker()
-        self.graph = KuzuGraphEngine(db_path)
-        self.vector_index = VectorIndex(dimensions=EMBEDDING_DIMENSIONS, capacity=100_000)
-        self._vector_index_path = f"{os.path.abspath(db_path)}.usearch"
-        self._embedder_tag_path = f"{self._vector_index_path}.embedder"
-        if os.path.isfile(self._vector_index_path) and os.path.isfile(self._embedder_tag_path):
-            try:
-                saved_tag = open(self._embedder_tag_path, "r", encoding="utf-8").read().strip()
-                if saved_tag == self._embedder_tag:
-                    self.vector_index.load(self._vector_index_path)
-            except Exception:
-                pass
+        self.graph: GraphStore = KuzuGraphEngine(db_path)
+        self.retrieval = RetrievalStack(
+            db_path,
+            graph=self.graph,
+            embedder=selected_embedder,
+            dimensions=EMBEDDING_DIMENSIONS,
+            min_similarity=min_similarity,
+            embedder_tag=embedder_tag,
+            lexical_guard=isinstance(selected_embedder, LocalHashEmbedder),
+        )
         self.wal = EpisodicWAL(wal_path)
-        self.multiverse = MultiverseEngine(self.graph, self.vector_index)
+        self.multiverse = MultiverseEngine(self.graph, self.retrieval.vector_index)
         self.procedural = ProceduralMemoryEngine(
             self.graph,
-            embedder=self.embedder,
-            index_path=f"{self._vector_index_path}.heuristics",
+            embedder=self.retrieval.embedder,
+            index_path=f"{self.retrieval.index_path}.heuristics",
         )
         self.eviction = EvictionMonitor(token_limit=DEFAULT_ZONE3_TOKEN_LIMIT)
-        self.assembler = ContextAssembler()
         worker_url = (
             None
             if offline_simulation
-            else os.getenv("SYNAP_WORKER_URL", "http://127.0.0.1:8082")
+            else os.getenv("SYNAP_WORKER_URL", CPU_WORKER_URL)
         )
         # Single dedicated background writer thread prevents KùzuDB checkpoint
         # transaction timeouts under heavy concurrent ingestion bursts.
@@ -510,6 +550,8 @@ class ChatSession:
             max_workers=1,
             extractor=TripleExtractor(worker_url=worker_url),
             reasoning_engine=self.multiverse.reasoning,
+            vector_index=self.retrieval.vector_index,
+            embed=self.retrieval.embedder.embed,
         )
         self.pipeline.start()
 
@@ -520,12 +562,28 @@ class ChatSession:
         # assistant turns never consume an ordinal.
         self._question_counts: dict[str, int] = {}
         self.multiverse.start_session(universe_id, f"Session {universe_id}")
-        self._indexed_concepts = 0
-        self.reindex_concepts()
+        self.sync_vector_index()
 
         self.client = self._build_client()
         self.turn_count = 0
         self.last_prepared: PreparedTurn | None = None
+        self._consolidation = PeriodicConsolidation()
+        self._last_consolidated_evictions = 0
+        self._consolidation_lock = threading.Lock()
+        self._consolidation_run_lock = threading.Lock()
+        # The gateway runs the fast path on a worker thread while tools and
+        # other requests keep using this shared session. ``_prepare_lock``
+        # serialises the fast path itself (it shares the reranker and the
+        # lazy embedder); ``_state_lock`` only covers the short mutations of
+        # the per-universe registry and the turn counters, so the event loop
+        # never waits for a whole retrieval.
+        self._prepare_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        # Evicted turns are handed to the extraction pipeline asynchronously:
+        # the WAL write happens later, in the workers. This bounded cache keeps
+        # them searchable in the meantime so a turn is never unrecoverable just
+        # because extraction is behind.
+        self._pending_evicted: deque[tuple[str, dict[str, Any]]] = deque(maxlen=512)
         self._closed = False
 
     # ------------------------------------------------------------------
@@ -533,28 +591,32 @@ class ChatSession:
     # ------------------------------------------------------------------
     def monitor_for(self, universe_id: str) -> EvictionMonitor:
         """Return (and create on demand) the rolling buffer of a universe."""
-        monitor = self._monitors.get(universe_id)
-        if monitor is None:
-            monitor = EvictionMonitor(token_limit=DEFAULT_ZONE3_TOKEN_LIMIT)
-            self._monitors[universe_id] = monitor
-            self._turn_counts.setdefault(universe_id, 0)
-        return monitor
+        with self._state_lock:
+            monitor = self._monitors.get(universe_id)
+            if monitor is None:
+                monitor = EvictionMonitor(token_limit=DEFAULT_ZONE3_TOKEN_LIMIT)
+                self._monitors[universe_id] = monitor
+                self._turn_counts.setdefault(universe_id, 0)
+            return monitor
 
     def use_universe(self, universe_id: str) -> str:
         """Make a universe active, creating it when it is unknown."""
         if not universe_id:
             raise ValueError("universe_id must be a non-empty string")
-        if universe_id not in self._monitors:
-            self.monitor_for(universe_id)
-            self.multiverse.start_session(universe_id, f"Session {universe_id}")
-        self.universe_id = universe_id
-        self.eviction = self._monitors[universe_id]
-        self.turn_count = self._turn_counts.get(universe_id, 0)
+        with self._state_lock:
+            if universe_id not in self._monitors:
+                self.monitor_for(universe_id)
+                self.multiverse.start_session(universe_id, f"Session {universe_id}")
+            self.universe_id = universe_id
+            self.eviction = self._monitors[universe_id]
+            self.turn_count = self._turn_counts.get(universe_id, 0)
         return universe_id
 
     def known_universes(self) -> list[str]:
         """Return the universes this session can serve."""
-        return sorted(set(self._monitors) | set(self.multiverse.list_universes()))
+        with self._state_lock:
+            local = set(self._monitors)
+        return sorted(local | set(self.multiverse.list_universes()))
 
     def reset_universe(self, universe_id: str) -> str:
         """Clear the rolling buffer and the turn counter of a universe.
@@ -564,29 +626,31 @@ class ChatSession:
         """
         if not universe_id:
             raise ValueError("universe_id must be a non-empty string")
-        monitor = self.monitor_for(universe_id)
-        monitor.clear()
-        self._turn_counts[universe_id] = 0
-        # A new conversation restarts the question ordinals at one.
-        self._question_counts[universe_id] = 0
-        if universe_id == self.universe_id:
-            self.turn_count = 0
-            self.eviction = monitor
+        with self._state_lock:
+            monitor = self.monitor_for(universe_id)
+            monitor.clear()
+            self._turn_counts[universe_id] = 0
+            # A new conversation restarts the question ordinals at one.
+            self._question_counts[universe_id] = 0
+            if universe_id == self.universe_id:
+                self.turn_count = 0
+                self.eviction = monitor
         return universe_id
 
     def rollback_last_exchange(self, universe_id: str | None = None) -> list[dict[str, Any]]:
         """Pop the last exchange from the rolling buffer of a universe."""
-        target = universe_id or self.universe_id
-        monitor = self.monitor_for(target)
-        removed = monitor.pop_last_exchange()
-        user_removed = sum(1 for t in removed if str(t.get("role", "")).upper() == "USER")
-        if target in self._question_counts:
-            self._question_counts[target] = max(0, self._question_counts[target] - user_removed)
-        if target in self._turn_counts:
-            self._turn_counts[target] = max(0, self._turn_counts[target] - len(removed))
-            if target == self.universe_id:
-                self.turn_count = self._turn_counts[target]
-        return removed
+        with self._state_lock:
+            target = universe_id or self.universe_id
+            monitor = self.monitor_for(target)
+            removed = monitor.pop_last_exchange()
+            user_removed = sum(1 for t in removed if str(t.get("role", "")).upper() == "USER")
+            if target in self._question_counts:
+                self._question_counts[target] = max(0, self._question_counts[target] - user_removed)
+            if target in self._turn_counts:
+                self._turn_counts[target] = max(0, self._turn_counts[target] - len(removed))
+                if target == self.universe_id:
+                    self.turn_count = self._turn_counts[target]
+            return removed
 
     def record_dead_end(
         self,
@@ -640,34 +704,66 @@ class ChatSession:
     # ------------------------------------------------------------------
     # Vector index maintenance
     # ------------------------------------------------------------------
-    def reindex_concepts(self) -> int:
-        """Embed the concepts of the graph into the vector index."""
-        rows = self.graph.fetch_query(
-            "MATCH (c:Concept) RETURN c.id, c.name, c.domain"
-        )
-        indexed = 0
+    def prune_vector_index(self) -> int:
+        """Drop dead concepts from the HNSW index and persist the result.
+
+        The index only grows through ``reindex_concepts``: a concept that is
+        superseded, invalidated or deleted from the graph would keep occupying
+        the top-k of every search. A concept stays indexed only while it exists
+        in the graph, is not superseded and its bi-temporal window is still
+        open. Dead ends stay indexed on purpose: they are retrievable negative
+        knowledge (cross-universe warnings) and the activation walk already
+        refuses to propagate through them. Keys that are already absent from
+        the index are skipped safely.
+
+        Returns the number of vectors removed.
+        """
+        index = self.retrieval.vector_index
+        now = int(time.time() * 1000)
+        try:
+            rows = self.graph.fetch_query(
+                "MATCH (c:Concept) "
+                "RETURN c.id, c.state, coalesce(c.valid_until, 0)"
+            )
+        except Exception:  # noqa: BLE001 - a closed graph must not break the turn
+            return 0
+
+        live: set[str] = set()
         for row in rows:
             concept_id = str(row[0])
-            if concept_id in self.vector_index:
+            state = str(row[1]) if row[1] is not None else ""
+            valid_until = int(row[2]) if row[2] is not None else 0
+            if state == STATE_SUPERSEDED:
                 continue
-            text = f"{row[1]} {row[2]}"
-            self.vector_index.add(concept_id, self.embedder.embed(text))
-            indexed += 1
-        self._indexed_concepts = len(self.vector_index)
-        if indexed > 0:
-            self._save_vector_index()
-        return indexed
+            if valid_until and valid_until <= now:
+                continue
+            live.add(concept_id)
 
-    def _save_vector_index(self) -> None:
-        """Persist the HNSW vector index and its embedder space tag to disk."""
-        if len(self.vector_index) == 0:
-            return
-        try:
-            self.vector_index.save(self._vector_index_path)
-            with open(self._embedder_tag_path, "w", encoding="utf-8") as handle:
-                handle.write(self._embedder_tag)
-        except Exception:
-            pass
+        # VectorIndex exposes no key iterator; the string-key mapping is the
+        # only way to find keys that are no longer backed by a live concept.
+        with index._lock:  # noqa: SLF001 - read under the index's own lock
+            indexed = list(index._key_to_id)
+        removed = 0
+        for key in indexed:
+            if key not in live and index.remove(key):
+                removed += 1
+        if removed:
+            # The stack tracks how many concepts it believes are indexed;
+            # after pruning it must match the graph total or ``sync_index``
+            # would re-add every dead concept on the next turn.
+            self.retrieval._indexed_concepts = len(rows)  # noqa: SLF001
+            if len(index):
+                self.retrieval.save()
+            else:
+                # ``RetrievalStack.save`` skips an empty index, which would
+                # leave the stale key mapping on disk.
+                index.save(self.retrieval.index_path)
+        return removed
+
+    def sync_vector_index(self) -> None:
+        """Index new concepts, then prune the dead vectors they leave behind."""
+        self.retrieval.sync_index()
+        self.prune_vector_index()
 
     def audit_invariants(self, universe_id: str | None = None) -> list[dict[str, Any]]:
         """Run deterministic symbolic forward-chaining rules over the graph."""
@@ -683,97 +779,9 @@ class ChatSession:
             for res in results
         ]
 
-    def _sync_index(self) -> None:
-        """Index the concepts created since the last synchronisation."""
-        total = self.graph.count_rows("Concept")
-        if total == self._indexed_concepts:
-            return
-        self.reindex_concepts()
-
     # ------------------------------------------------------------------
     # Reranking (CPU cross-encoder)
     # ------------------------------------------------------------------
-    def _rerank_concepts(
-        self,
-        query: str,
-        candidates: list[tuple[str, float]],
-        subqueries: Sequence[str] = (),
-    ) -> list[tuple[str, float]]:
-        """Re-score the retrieved concepts against the question and prune hash collisions."""
-        if not candidates:
-            return []
-        ids = [key for key, _ in candidates]
-        texts: dict[str, str] = {}
-        names_only: dict[str, str] = {}
-        try:
-            rows = self.graph.fetch_query(
-                "MATCH (c:Concept) WHERE c.id IN $ids RETURN c.id, c.name, c.domain",
-                {"ids": ids},
-            )
-            texts = {
-                str(row[0]): f"{row[1]} {row[2]} {row[0]}".strip() for row in rows
-            }
-            names_only = {
-                str(row[0]): f"{row[1]} {row[0]}".strip() for row in rows
-            }
-        except Exception:  # pragma: no cover - the graph is optional here
-            texts = {}
-            names_only = {}
-
-        # When using LocalHashEmbedder, verify lexical/stem overlap to eliminate
-        # accidental birthday-paradox hash collisions (e.g., "tailscale" vs "serializacion").
-        if isinstance(self.embedder, LocalHashEmbedder):
-            norm_q = "".join(
-                c
-                for c in unicodedata.normalize("NFKD", query)
-                if not unicodedata.combining(c)
-            ).lower()
-            q_tokens = {
-                t for t in _TOKEN_PATTERN.findall(norm_q) if len(t) > 1 and t not in _STOPWORDS
-            }
-            q_stems = {t[:5] for t in q_tokens if len(t) >= 5}
-            verified: list[tuple[str, float]] = []
-            for key, score in candidates:
-                raw_label = names_only.get(key, key)
-                norm_c = "".join(
-                    c
-                    for c in unicodedata.normalize("NFKD", raw_label)
-                    if not unicodedata.combining(c)
-                ).lower()
-                c_tokens = {
-                    t
-                    for part in _TOKEN_PATTERN.findall(norm_c)
-                    for t in part.split("_")
-                    if len(t) > 1 and t not in _STOPWORDS
-                }
-                c_stems = {t[:5] for t in c_tokens if len(t) >= 5}
-                if (q_tokens & c_tokens) or (q_stems & c_stems):
-                    verified.append((key, score))
-            candidates = verified
-            if not candidates:
-                return []
-
-        documents = [texts.get(key, key) for key, _ in candidates]
-        if self.reranker.is_cross_encoder:
-            best_scores = list(self.reranker.score(query, documents))
-            for subq in subqueries:
-                sub_scores = self.reranker.score(subq, documents)
-                for idx, sc in enumerate(sub_scores):
-                    if sc > best_scores[idx]:
-                        best_scores[idx] = sc
-            kept = [
-                (candidates[idx], best_scores[idx])
-                for idx in range(len(candidates))
-                if best_scores[idx] >= CROSS_ENCODER_MIN_LOGIT
-            ]
-            kept.sort(key=lambda item: -item[1])
-            return [cand for cand, _ in kept]
-
-        if len(candidates) <= 1:
-            return candidates
-        order = self.reranker.rerank_indices(query, documents, top_k=len(documents))
-        return [candidates[index] for index in order]
-
     def _hydrate_epoch_summaries(
         self,
         universe_id: str,
@@ -852,7 +860,33 @@ class ChatSession:
             )
         except Exception:
             return []
-        if not wal_hits:
+        # Turns evicted but not yet persisted by the extraction workers are
+        # still part of the durable intent: search the bounded pending cache
+        # with the same folded terms as the WAL query.
+        with self._state_lock:
+            pending = list(self._pending_evicted)
+        folded_terms = [term.lower() for term in dedup_terms]
+        pending_hits: list[dict[str, Any]] = []
+        for pending_universe, turn in pending:
+            if pending_universe != universe_id:
+                continue
+            content = str(turn.get("content", ""))
+            folded = "".join(
+                c
+                for c in unicodedata.normalize("NFKD", content)
+                if not unicodedata.combining(c)
+            ).lower()
+            if not any(term in folded for term in folded_terms):
+                continue
+            match = re.search(r"turn-(\d+)$", str(turn.get("id", "")))
+            pending_hits.append(
+                {
+                    "content": content,
+                    "role": str(turn.get("role", "USER")),
+                    "turn_index": int(match.group(1)) if match else 0,
+                }
+            )
+        if not pending_hits and not wal_hits:
             return []
 
         # Exclude turns still resident in Zone 3 rolling buffer (avoid duplication)
@@ -860,7 +894,11 @@ class ChatSession:
         active_contents = {str(t.get("content", ""))[:160] for t in active_turns}
         q_norm_set = {t.lower() for t in _TOKEN_PATTERN.findall(query) if len(t) >= 3}
         candidates: list[dict[str, Any]] = []
-        for hit in wal_hits:
+        seen_hits: set[str] = set()
+        for hit in pending_hits + wal_hits:
+            if str(hit.get("content", ""))[:160] in seen_hits:
+                continue
+            seen_hits.add(str(hit.get("content", ""))[:160])
             raw_content = str(hit.get("content", ""))
             if raw_content[:160] in active_contents:
                 continue
@@ -893,13 +931,12 @@ class ChatSession:
             return f"{prefix}{content[start:end]}{suffix}"
 
         snippets = [_clip_window(str(hit["content"])) for hit in candidates]
-        if self.reranker.is_cross_encoder:
-            best_scores = list(self.reranker.score(query, snippets))
+        if self.retrieval.reranker.is_cross_encoder:
+            best_scores = list(self.retrieval.reranker.score(query, snippets))
             for subq in subqueries:
-                sub_scores = self.reranker.score(subq, snippets)
+                sub_scores = self.retrieval.reranker.score(subq, snippets)
                 for i, sc in enumerate(sub_scores):
-                    if sc > best_scores[i]:
-                        best_scores[i] = sc
+                    best_scores[i] = max(best_scores[i], sc)
             scored = [
                 (candidates[i], snippets[i], best_scores[i])
                 for i in range(len(candidates))
@@ -932,82 +969,57 @@ class ChatSession:
             )
         return hydrated
 
-    def _rerank_turns(
-        self,
-        query: str,
-        turns: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Keep the rolling-buffer turns within the <50ms fast-path SLA.
-
-        When the buffer holds <= 50 turns, preserves complete chronological
-        history. Above 50 turns, retains the 30 most recent turns for
-        conversational continuity and selects the 20 most relevant earlier
-        buffer turns via the sub-millisecond lexical scorer (avoiding running
-        the neural Cross-Encoder over hundreds of rolling turns per query).
-        """
-        if len(turns) <= 1:
-            return turns
-        ordered = sorted(turns, key=lambda turn: int(turn.get("timestamp", 0)))
-        if len(ordered) <= 50:
-            return ordered
-        recent = ordered[-30:]
-        older = ordered[:-30]
-        older_docs = [str(turn.get("content", "")) for turn in older]
-        scores = lexical_score(query, older_docs)
-        top_older_idx = sorted(
-            range(len(older)),
-            key=lambda idx: (-scores[idx], idx),
-        )[:20]
-        selected = [older[idx] for idx in top_older_idx] + recent
-        selected.sort(key=lambda turn: int(turn.get("timestamp", 0)))
-        return selected
-
     # ------------------------------------------------------------------
     # Fast path
     # ------------------------------------------------------------------
+    @staticmethod
+    def _fast_path_budget_spent(started: float) -> bool:
+        """Return whether the hard fast-path limit has been exceeded since ``started``."""
+        return (time.perf_counter() - started) * 1000.0 >= FAST_PATH_DEGRADE_MS
+
     def prepare_turn(
         self,
         user_text: str,
         universe_id: str | None = None,
     ) -> PreparedTurn:
         """Run the synchronous fast path of a turn (< 50 ms budget)."""
+        with self._prepare_lock:
+            return self._prepare_turn_locked(user_text, universe_id)
+
+    def _prepare_turn_locked(
+        self,
+        user_text: str,
+        universe_id: str | None = None,
+    ) -> PreparedTurn:
         if self._closed:
             raise RuntimeError("the session is closed")
         self.ensure_live_inference()
         target = universe_id or self.universe_id
         monitor = self.monitor_for(target)
         started = time.perf_counter()
+        degraded_stages: list[str] = []
+        # The gateway prepends machine metadata (the temporal anchor) to the
+        # turn: only the question itself may feed the semantic retrieval, or
+        # the diluted query loses every seed below the reranker threshold.
+        semantic_query = strip_temporal_anchor(user_text) or user_text
 
-        embedding = self.embedder.embed(user_text)
         retrieval_started = time.perf_counter()
-        merged_hits: dict[str, float] = {}
-        for key, score in self.vector_index.search(embedding, top_k=RETRIEVAL_TOP_K):
-            if score > merged_hits.get(key, -1.0):
-                merged_hits[key] = float(score)
-
-        # Multi-entity retrieval: when a question mentions multiple distinct entities
-        # (e.g. cross-span synthesis), search each entity sub-query so a single
+        # Multi-entity retrieval: when a question mentions several distinct
+        # entities, the stack searches each entity sub-query so a single
         # averaged sentence embedding cannot drown out secondary entities.
-        subqueries = _extract_entity_subqueries(user_text)
-        for subq in subqueries:
-            sub_emb = self.embedder.embed(subq)
-            for key, score in self.vector_index.search(sub_emb, top_k=5):
-                if score > merged_hits.get(key, -1.0):
-                    merged_hits[key] = float(score)
-
-        retrieved = sorted(
-            (
-                (key, score)
-                for key, score in merged_hits.items()
-                if score >= self._retrieval_min_similarity
-            ),
-            key=lambda item: -item[1],
+        subqueries = _extract_entity_subqueries(semantic_query)
+        retrieved = self.retrieval.retrieve(
+            semantic_query, top_k=RETRIEVAL_TOP_K, subqueries=subqueries
         )
         # The cross-encoder re-scores the retrieved concepts against the
         # question (and extracted entity sub-queries) and prunes spurious nodes.
-        ranked = self._rerank_concepts(user_text, retrieved, subqueries=subqueries)
+        ranked = self.retrieval.rerank_concepts(
+            semantic_query, retrieved, subqueries=subqueries
+        )
         seed_scores = {key: score for key, score in ranked}
         retrieval_ms = (time.perf_counter() - retrieval_started) * 1000.0
+        if retrieval_ms > FAST_PATH_RETRIEVAL_LIMIT_MS:
+            degraded_stages.append("retrieval")
 
         activation_started = time.perf_counter()
         activated = (
@@ -1016,22 +1028,42 @@ class ChatSession:
             else []
         )
         activation_ms = (time.perf_counter() - activation_started) * 1000.0
+        if activation_ms > FAST_PATH_ACTIVATION_LIMIT_MS:
+            degraded_stages.append("activation")
 
         transfer_started = time.perf_counter()
         seed_candidates = list(seed_scores.keys())
         activated_candidates = [str(item["node_id"]) for item in activated]
         candidates = list(dict.fromkeys(seed_candidates + activated_candidates))
         transfer = self.multiverse.transfer_context(
-            target, candidates, include_local=True, user_text=user_text
+            target, candidates, include_local=True, user_text=semantic_query
         )
         transfer_ms = (time.perf_counter() - transfer_started) * 1000.0
+        if transfer_ms > FAST_PATH_TRANSFER_LIMIT_MS:
+            degraded_stages.append("transfer")
 
         context_started = time.perf_counter()
-        buffer_turns = self._rerank_turns(user_text, monitor.get_active_buffer())
+        buffer_turns = self.retrieval.rerank_turns(user_text, monitor.get_active_buffer())
+        # WAL/epoch hydration and procedural recall are optional enrichments:
+        # once the total budget is spent they are skipped (empty values) so the
+        # mandatory retrieval, activation and assembly still finish in time.
+        # Evicted-turn recovery is the memory guarantee, not an optional
+        # extra: under budget pressure it is narrowed to one snippet instead
+        # of being skipped, because losing it loses the conversation thread.
+        hydrated_wal: list[dict[str, Any]] = []
+        wal_snippets = 1
+        if self._fast_path_budget_spent(started):
+            degraded_stages.append("wal_hydration")
+        else:
+            wal_snippets = 3
         hydrated_wal = self._hydrate_evicted_wal_snippets(
-            target, user_text, subqueries, buffer_turns, max_snippets=3
+            target, semantic_query, subqueries, buffer_turns, max_snippets=wal_snippets
         )
-        hydrated_epochs = self._hydrate_epoch_summaries(target, user_text, limit=10)
+        hydrated_epochs: list[dict[str, Any]] = []
+        if self._fast_path_budget_spent(started):
+            degraded_stages.append("epoch_hydration")
+        else:
+            hydrated_epochs = self._hydrate_epoch_summaries(target, semantic_query, limit=10)
         extra_context = hydrated_epochs + hydrated_wal
         warning_by_id = {
             str(w.get("concept_id", "")): w
@@ -1057,21 +1089,33 @@ class ChatSession:
             for w in transfer.warnings
             if str(w.get("concept_id", "")) not in active_ids
         ]
-        procedural_heuristics = self.procedural.retrieve_heuristics(user_text)
-        # Proactive grounding: the consolidated experiences of the past
-        # sessions that match this question are injected as directives, so
-        # the model starts from what was learned instead of rediscovering it.
-        procedural_experiences = self.procedural.retrieve_experiences(user_text)
-        prompt = self.assembler.assemble_context(
+        procedural_heuristics: list[dict[str, Any]] = []
+        procedural_experiences: list[dict[str, Any]] = []
+        if self._fast_path_budget_spent(started):
+            degraded_stages.append("procedural_recall")
+        else:
+            procedural_heuristics = self.procedural.retrieve_heuristics(user_text)
+            # Proactive grounding: the consolidated experiences of the past
+            # sessions that match this question are injected as directives, so
+            # the model starts from what was learned instead of rediscovering it.
+            procedural_experiences = self.procedural.retrieve_experiences(user_text)
+
+        effective_user_text = user_text
+        if "[ANCLAJE TEMPORAL:" not in user_text:
+            effective_user_text = f"{build_temporal_anchor()}\n{user_text}"
+
+        prompt = self.retrieval.assembler.assemble_context(
             SYSTEM_MANIFEST,
             activated + warning_rows + extra_context,
             buffer_turns,
-            user_text,
+            effective_user_text,
             procedural_heuristics=procedural_heuristics,
             procedural_experiences=procedural_experiences,
         )
-        zone_counts = self.assembler.validate_budget(prompt, strict=False)
+        zone_counts = self.retrieval.assembler.validate_budget(prompt, strict=False)
         context_ms = (time.perf_counter() - context_started) * 1000.0
+        if context_ms > FAST_PATH_CONTEXT_LIMIT_MS:
+            degraded_stages.append("context")
 
         fast_path_ms = (time.perf_counter() - started) * 1000.0
         return PreparedTurn(
@@ -1090,6 +1134,7 @@ class ChatSession:
             activation_ms=activation_ms,
             transfer_ms=transfer_ms,
             context_ms=context_ms,
+            degraded_stages=tuple(degraded_stages),
         )
 
     # ------------------------------------------------------------------
@@ -1115,7 +1160,7 @@ class ChatSession:
         target = prepared.universe_id or self.universe_id
         self._record_turn("USER", prepared.user_text, target)
         self._record_turn("ASSISTANT", reply, target)
-        self._sync_index()
+        self.sync_vector_index()
 
     async def stream_raw(
         self,
@@ -1166,26 +1211,69 @@ class ChatSession:
 
     def _record_turn(self, role: str, content: str, universe_id: str) -> None:
         """Record a turn in the rolling buffer and dispatch evicted turns."""
-        monitor = self.monitor_for(universe_id)
-        count = self._turn_counts.get(universe_id, 0)
-        turn_id = f"{universe_id}:turn-{count:04d}"
-        self._turn_counts[universe_id] = count + 1
-        if universe_id == self.universe_id:
-            self.turn_count = count + 1
-        # Only the questions of the user carry an ordinal: the tool
-        # observations and the intermediate assistant turns of the ReAct
-        # loop are not questions and must not shift the numbering.
-        question_index: int | None = None
-        if role.upper() == "USER":
-            question_index = self._question_counts.get(universe_id, 0) + 1
-            self._question_counts[universe_id] = question_index
-        evicted = monitor.add_turn(
-            turn_id, role, content, int(time.time() * 1000), question_index
-        )
+        with self._state_lock:
+            monitor = self.monitor_for(universe_id)
+            count = self._turn_counts.get(universe_id, 0)
+            turn_id = f"{universe_id}:turn-{count:04d}"
+            self._turn_counts[universe_id] = count + 1
+            if universe_id == self.universe_id:
+                self.turn_count = count + 1
+            # Only the questions of the user carry an ordinal: the tool
+            # observations and the intermediate assistant turns of the ReAct
+            # loop are not questions and must not shift the numbering.
+            question_index: int | None = None
+            if role.upper() == "USER":
+                question_index = self._question_counts.get(universe_id, 0) + 1
+                self._question_counts[universe_id] = question_index
+            evicted = monitor.add_turn(
+                turn_id, role, content, int(time.time() * 1000), question_index
+            )
         if evicted:
+            self._pending_evicted.extend((universe_id, turn) for turn in evicted)
             # Non-blocking hand-off: the pipeline digests the turns in the
             # background while the user keeps typing.
             self.pipeline.enqueue_evicted_turns(universe_id, evicted)
+            self._maybe_consolidate(monitor.evicted_turns, universe_id)
+
+    def _maybe_consolidate(self, evicted_turns: int, universe_id: str) -> None:
+        """Schedule a deterministic mid-session consolidation when due.
+
+        The close-time consolidation still refines the lessons with the CPU
+        synthesis; the periodic one only runs the deterministic extraction so
+        it never competes with the conversation for the worker pool.
+        """
+        with self._consolidation_lock:
+            if not self._consolidation.due(
+                evicted_turns, self._last_consolidated_evictions
+            ):
+                return
+            self._last_consolidated_evictions = evicted_turns
+        self.pipeline.submit_background(
+            lambda: self._consolidate_in_background(universe_id)
+        )
+
+    def _consolidate_in_background(self, universe_id: str) -> None:
+        """Run one deterministic consolidation off the inference thread."""
+        from reasoning.post_mortem_consolidator import PostMortemConsolidator
+
+        if not self._consolidation_run_lock.acquire(blocking=False):
+            return
+        try:
+            report = PostMortemConsolidator(session=self).consolidate_sync(
+                universe_id=universe_id, synthesize=False
+            )
+            if report.error:
+                logger.warning("periodic consolidation: %s", report.error)
+            else:
+                logger.debug(
+                    "periodic consolidation stored %d heuristics from %d events",
+                    report.count,
+                    report.events_analysed,
+                )
+        except Exception as exc:  # noqa: BLE001 - background maintenance never fails the session
+            logger.warning("periodic consolidation failed: %s", exc)
+        finally:
+            self._consolidation_run_lock.release()
 
     # ------------------------------------------------------------------
     # Universe management
@@ -1204,7 +1292,7 @@ class ChatSession:
             "buffer_tokens": self.eviction.current_token_count(),
             "buffered_turns": len(self.eviction.get_active_buffer()),
             "evicted_turns": self.eviction.evicted_turns,
-            "indexed_concepts": len(self.vector_index),
+            "indexed_concepts": len(self.retrieval),
             "concepts": self.graph.count_rows("Concept"),
             "correlation_edges": self.graph.count_rows("CORRELATES_WITH"),
             "episodic_events": self.graph.count_rows("EpisodicEvent"),
@@ -1231,12 +1319,12 @@ class ChatSession:
             return
         self._closed = True
         self.pipeline.shutdown(wait=True)
-        self._save_vector_index()
+        self.retrieval.save()
         self.procedural.save_heuristic_index()
         self.wal.close()
         self.graph.close()
 
-    def __enter__(self) -> "ChatSession":
+    def __enter__(self) -> ChatSession:
         return self
 
     def __exit__(self, *_exc_info: object) -> None:

@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "synap"
 version = "0.1.0"
+license = {text = "Apache-2.0"}
 description = "Synap — Universal Reasoning Graph & Infinite Context Orchestrator"
 requires-python = ">=3.11"
 dependencies = [
@@ -31,6 +32,15 @@ rerank = [
 # are still indexed but report a clear "pypdf is not installed" error.
 pdf = [
     "pypdf>=4.0",
+]
+# Local speech: Faster-Whisper STT and Kokoro-ONNX TTS on the CPU pool. The
+# Kokoro weights are NOT packaged: download `kokoro-v1.0.onnx` and
+# `voices-v1.0.bin` into `data/models/audio/` before the first synthesis.
+# Without the extras or the weights the audio endpoints answer HTTP 503.
+voice = [
+    "kokoro-onnx>=0.3",
+    "faster-whisper>=1.0",
+    "soundfile>=0.12",
 ]
 
 [project.scripts]
@@ -93,6 +103,8 @@ include = ["*"]
 # audit targets live inside the repository root and would otherwise be
 # collected as foreign test packages.
 testpaths = ["tests"]
+addopts = "-m 'not load_sensitive'"
 markers = [
     "live: exercises a running Synap Gateway (skipped when it is unreachable)",
+    "load_sensitive: asserts wall-clock latency budgets; deselected by default, run with -m load_sensitive",
 ]

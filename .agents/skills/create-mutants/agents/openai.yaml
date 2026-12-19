@@ -1,0 +1,4 @@
+interface:
+  display_name: "Create Mutants"
+  short_description: "Generate realistic one-token defects in Python code"
+  default_prompt: "Use $create-mutants to list the mutants of the pricing function."

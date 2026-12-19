@@ -29,9 +29,9 @@ flowchart TD
     end
 
     subgraph Cognitive_Core ["Inference Core (RTX 4060 Ti - 16 GB)"]
-        ZONE1["Zone 1: Static Prefix (4k Tokens)<br/>100% Invariant KV Cache"]
-        ZONE2["Zone 2: Subgraph & Biometric Context<br/>[USER: Cesar] + Heuristics"]
-        ZONE3["Zone 3: Rolling Buffer (31,520 Tokens)<br/>Chronological Transcripts"]
+        ZONE1["Zone 1: Static Prefix (2k Tokens)<br/>100% Invariant KV Cache"]
+        ZONE2["Zone 2: Subgraph & Biometric Context<br/>[USER: &lt;name&gt;] + Heuristics"]
+        ZONE3["Zone 3: Rolling Buffer (17,664 Tokens)<br/>Chronological Transcripts"]
         LLM["Qwen 2.5 14B Q4_K_M<br/>Autoregressive Engine"]
     end
 

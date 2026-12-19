@@ -1,4 +1,4 @@
-"""Deterministic 60k context assembler (Synap, Phase 3).
+"""Deterministic 32k context assembler (Synap, Phase 3).
 
 The assembler renders the four functional zones of the working context:
 
@@ -74,10 +74,6 @@ DEAD_END_HEADING: Final[str] = "### ⚠️ KNOWN DEAD-ENDS"
 
 #: Node state of a disproven path.
 DEAD_END_STATE: Final[str] = "FAILED_DEAD_END"
-
-#: Total deterministic working-context budget aligned to the 32,768-token native
-#: Qwen 2.5 window (with 768 tokens of BPE tokenization safety margin).
-TOTAL_CONTEXT_TOKENS: Final[int] = 32_000
 
 #: Conservative token overhead of the ``[ROLE] `` prefix of a buffered turn.
 _TURN_OVERHEAD_TOKENS: Final[int] = 6
@@ -338,21 +334,6 @@ class ContextAssembler:
         lines.append("")
         return "\n".join(lines)
 
-    def _fit_rows(
-        self,
-        rows: Sequence[Mapping[str, Any]],
-        dead_ends: Sequence[Mapping[str, Any]],
-        budget_tokens: int,
-    ) -> list[dict[str, Any]]:
-        """Return the longest prefix of ``rows`` that fits the budget."""
-        kept = [dict(row) for row in rows]
-        while kept:
-            candidate = self._render_subgraph_text(kept, dead_ends)
-            if self.count_tokens(candidate) <= budget_tokens:
-                break
-            kept.pop()
-        return kept
-
     # ------------------------------------------------------------------
     # Zone 3
     # ------------------------------------------------------------------
@@ -498,7 +479,7 @@ class ContextAssembler:
         """Return the per-zone token accounting of a rendered prompt.
 
         Raises :class:`ContextBudgetError` when the prompt exceeds the
-        deterministic input budget (52,000 tokens by default).
+        deterministic input budget (32,000 tokens by default).
         """
         zones: dict[str, int] = {}
         for index in (1, 2, 3, 4):

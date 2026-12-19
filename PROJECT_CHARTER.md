@@ -5,7 +5,7 @@
 The modern paradigm of large language model (LLM) reasoning relies on an unsustainable brute-force premise: expanding context windows indefinitely (128k to 2M tokens) and feeding unstructured chronological turns back into the model's self-attention layers. On workstation-class hardware, this approach causes severe prefill latencies (TTFT > 10s), explosive VRAM exhaustion, quadratic computational complexity, and cognitive dilution (attenuation of critical causal reasoning in long context).
 
 **Synap** is chartered to solve this bottleneck. We engineer an **infinite-context reasoning engine** that models human cognitive architecture:
-1. A lean, high-velocity **Prefrontal Working Context (60k tokens)** maintained at fixed boundaries to optimize GPU prefix caching and low Time to First Token (TTFT).
+1. A lean, high-velocity **Prefrontal Working Context (32k tokens)** maintained at fixed boundaries to optimize GPU prefix caching and low Time to First Token (TTFT).
 2. An **In-Process Universal Knowledge Graph** acting as long-term episodic and semantic memory, continuously populated by background relational extraction workers.
 3. A **Spreading Activation Engine** that retrieves relevant subgraphs based on associative graph walks, Hebbian edge decay, and penalty-weighted dead ends.
 4. A **Multiverse Branching Architecture** that treats each user session as an isolated universe while enabling cross-universe transfer of validated decisions and failure warnings.
@@ -24,9 +24,9 @@ The modern paradigm of large language model (LLM) reasoning relies on an unsusta
 +----------------------------------------------------------------------------------------------------+
                                                   vs.
 +----------------------------------------------------------------------------------------------------+
-|                                 AGY: COGNITIVE GRAPH ABSTRACTION                                   |
-| [Active Window: Fixed 60k Tokens]                                                                  |
-|  - Immutable Prefix (~4k) + Dynamic Injected Subgraph (~16k) + Rolling Buffer (~32k) + Scratchpad  |
+|                                SYNAP: COGNITIVE GRAPH ABSTRACTION                                  |
+| [Active Window: Fixed 32k Tokens]                                                                  |
+|  - Immutable Prefix (~2k) + Dynamic Injected Subgraph (~8k) + Rolling Buffer (~17.7k) + Scratchpad (~4k) |
 |                                                  ^                                                 |
 |                                       Spreading Activation (<50ms)                                 |
 |                                                  |                                                 |

@@ -1,0 +1,868 @@
+import { escapeHtml, renderMarkdown } from "./modules/markdown.js";
+import { enhanceCodeBlocks, renderMath } from "./modules/rendering.js";
+import { formatBytes, highlightText, toolIcon } from "./modules/display.js";
+import { detectLoop } from "./modules/streaming.js";
+import { createAttachmentController } from "./modules/attachments.js";
+import { copyToClipboard } from "./modules/clipboard.js";
+import { createCommandCards } from "./modules/command-cards.js";
+import { createComposer } from "./modules/composer.js";
+import { createConversationRenderer } from "./modules/conversation.js";
+import { SLASH_COMMANDS, createSlashMenu } from "./modules/slash-menu.js";
+import { createSpeechOutput } from "./modules/speech-output.js";
+import { createTurnSender } from "./modules/turn-sender.js";
+import { createStatusRefresher } from "./modules/status.js";
+import { createShellController } from "./modules/shell.js";
+import { renderToolCall, updateToolCall } from "./modules/tool-render.js";
+import { createFrameHandler } from "./modules/sse-frames.js";
+import { createGoalStream } from "./modules/goal-stream.js";
+import { createMessageActions } from "./modules/message-actions.js";
+import { createMessageNodeRenderer } from "./modules/message-node.js";
+import { createStreamView } from "./modules/stream-view.js";
+import { createUniverseList } from "./modules/universe-list.js";
+import { createThreadList } from "./modules/thread-list.js";
+import { renderDeadEnds, renderFinishNote, renderTelemetry } from "./modules/message-meta.js";
+import { deleteThreadOnServer, fetchThread, groupThreads, int, loadStoredThreads, normalizeMessage, saveStoredThreads, syncThreadToServer, threadTitle } from "./modules/threads.js";
+
+(function () {
+  "use strict";
+
+  const state = {
+    universe: "univ-default",
+    threads: [],
+    activeThreadId: null,
+    messages: [],
+    streaming: false,
+    controller: null,
+    frame: null,
+    pendingAttachments: [],
+    searchQuery: "",
+    ttsEnabled: false,
+  };
+
+  const el = {
+    sidebar: document.getElementById("sidebar"),
+    scrim: document.getElementById("scrim"),
+    menuBtn: document.getElementById("menu-btn"),
+    newChat: document.getElementById("new-chat"),
+    threadGroups: document.getElementById("thread-groups"),
+    threadSearchInput: document.getElementById("thread-search-input"),
+    threadSearchClear: document.getElementById("thread-search-clear"),
+    threadCount: document.getElementById("thread-count"),
+    universeList: document.getElementById("universe-list"),
+    universeInput: document.getElementById("universe-input"),
+    universeAdd: document.getElementById("universe-add"),
+    activeUniverse: document.getElementById("active-universe"),
+    gwStatus: document.getElementById("gw-status"),
+    gwModel: document.getElementById("gw-model"),
+    connStatus: document.getElementById("conn-status"),
+    statConcepts: document.getElementById("stat-concepts"),
+    statEdges: document.getElementById("stat-edges"),
+    statEvents: document.getElementById("stat-events"),
+    statDecisions: document.getElementById("stat-decisions"),
+    stream: document.getElementById("stream"),
+    threadView: document.getElementById("thread-view"),
+    empty: document.getElementById("empty-state"),
+    chips: document.getElementById("chips"),
+    prompt: document.getElementById("prompt"),
+    sendBtn: document.getElementById("send-btn"),
+    lengthPreset: document.getElementById("length-preset"),
+    universesToggle: document.getElementById("universes-toggle"),
+    universesBody: document.getElementById("universes-body"),
+    attachBtn: document.getElementById("attach-btn"),
+    micBtn: document.getElementById("mic-btn"),
+    ttsToggleBtn: document.getElementById("tts-toggle-btn"),
+    fileInput: document.getElementById("file-input"),
+    attachmentsPreview: document.getElementById("attachments-preview"),
+    composer: document.querySelector(".composer"),
+    slashMenu: document.getElementById("slash-menu"),
+    pillGpu: document.getElementById("pill-gpu"),
+    pillCpu: document.getElementById("pill-cpu"),
+  };
+
+  /* ---------------------------------------------------------------- utils */
+  if (window.marked) {
+    marked.setOptions({ gfm: true, breaks: true });
+    marked.use({
+      renderer: {
+        html(token) {
+          const text = typeof token === "string" ? token : (token && token.text) || "";
+          return escapeHtml(text);
+        },
+        link(arg1, arg2, arg3) {
+          let href = "";
+          let title = "";
+          let text = "";
+          if (typeof arg1 === "object" && arg1 !== null) {
+            href = String(arg1.href || "").trim();
+            title = String(arg1.title || "").trim();
+            text = String(arg1.text || arg1.raw || href).trim();
+          } else {
+            href = String(arg1 || "").trim();
+            title = String(arg2 || "").trim();
+            text = String(arg3 || href).trim();
+          }
+          const safe = /^(https?:|mailto:|#|\/)/i.test(href) ? href : "#";
+          return '<a href="' + escapeHtml(safe) + '" target="_blank" rel="noopener noreferrer"' +
+            (title ? ' title="' + escapeHtml(title) + '"' : "") + ">" + escapeHtml(text || href || "link") + "</a>";
+        },
+      },
+    });
+  }
+
+  /* ---------------------------------------------------------------- math */
+  /* ---------------------------------------------------------------- scroll */
+  const streamView = createStreamView({
+    state,
+    stream: el.stream,
+    renderMath,
+    enhanceCodeBlocks,
+  });
+
+  /* ---------------------------------------------------------------- threads */
+  function loadThreads() {
+    state.threads = loadStoredThreads();
+  }
+
+  function saveThreads() {
+    saveStoredThreads(state.threads);
+  }
+
+  /* ---------------------------------------------------------------- sync */
+  // localStorage is the instant, optimistic cache; the gateway keeps the
+  // authoritative copy so conversations survive a reload and are shared
+  // between tabs and devices on the local network.
+  async function syncThreadsFromServer() {
+    try {
+      const response = await fetch("/api/threads", { headers: { Accept: "application/json" } });
+      if (!response.ok) return;
+      const payload = await response.json();
+      const remote = Array.isArray(payload.threads) ? payload.threads : [];
+      if (!remote.length) return;
+      let changed = false;
+      remote.forEach(function (summary) {
+        const local = state.threads.find(function (thread) { return thread.id === summary.id; });
+        if (local) {
+          if (int(summary.updated_at) > int(local.updated_at)) {
+            changed = true;
+          }
+          return;
+        }
+        changed = true;
+      });
+      if (!changed) return;
+      // Pull the full records of the threads that are unknown locally.
+      for (const summary of remote) {
+        const known = state.threads.some(function (thread) { return thread.id === summary.id; });
+        if (known) continue;
+        const full = await fetchThread(summary.id, state.universe);
+        if (full) {
+          state.threads.push(full);
+        } else {
+          state.threads.push({
+            id: summary.id,
+            universe_id: summary.universe_id || state.universe,
+            title: summary.title || "New chat",
+            messages: [],
+            created_at: int(summary.created_at),
+            updated_at: int(summary.updated_at),
+          });
+        }
+      }
+      state.threads.sort(function (a, b) { return int(b.updated_at) - int(a.updated_at); });
+      saveThreads();
+      threadList.renderThreads();
+    } catch (error) {
+      /* the local cache stays authoritative while the gateway is unreachable */
+    }
+  }
+
+  function activeThread() {
+    for (let index = 0; index < state.threads.length; index += 1) {
+      if (state.threads[index].id === state.activeThreadId) return state.threads[index];
+    }
+    return null;
+  }
+
+  function createThread() {
+    const now = Date.now();
+    const thread = {
+      id: "chat-" + now,
+      universe_id: state.universe,
+      title: "New chat",
+      messages: [],
+      max_tokens: -1,
+      created_at: now,
+      updated_at: now,
+    };
+    state.threads.unshift(thread);
+    state.activeThreadId = thread.id;
+    state.messages = thread.messages;
+    el.lengthPreset.value = "-1";
+    saveThreads();
+    syncThreadToServer(thread);
+    threadList.renderThreads();
+    conversationRenderer.renderConversation();
+    el.prompt.value = "";
+    composer.autoGrow();
+    el.prompt.focus();
+    return thread;
+  }
+
+  function deleteThread(threadId) {
+    const thread = state.threads.find(function (item) { return item.id === threadId; });
+    if (!thread) return;
+    if (!window.confirm('Delete "' + thread.title + '"?')) return;
+    state.threads = state.threads.filter(function (item) { return item.id !== threadId; });
+    if (state.activeThreadId === threadId) {
+      const next = state.threads[0];
+      state.activeThreadId = next ? next.id : null;
+      state.messages = next ? next.messages : [];
+      if (next) {
+        el.lengthPreset.value = next.max_tokens !== undefined ? String(next.max_tokens) : "-1";
+      }
+    }
+    saveThreads();
+    deleteThreadOnServer(threadId);
+    threadList.renderThreads();
+    conversationRenderer.renderConversation();
+  }
+
+  function selectThread(threadId) {
+    const thread = state.threads.find(function (item) { return item.id === threadId; });
+    if (!thread) return;
+    state.activeThreadId = thread.id;
+    state.messages = thread.messages;
+    if (thread.universe_id && thread.universe_id !== state.universe) {
+      shell.setUniverse(thread.universe_id, { silent: true });
+    }
+    el.lengthPreset.value = thread.max_tokens !== undefined ? String(thread.max_tokens) : "-1";
+    threadList.renderThreads();
+    conversationRenderer.renderConversation();
+    if (window.innerWidth <= 860) shell.toggleSidebar(false);
+  }
+
+  function searchThreads(query) {
+    const clean = query.trim().toLowerCase();
+    if (!clean) return [];
+
+    const matches = [];
+    state.threads.forEach(function (thread) {
+      const title = String(thread.title || "");
+      const univ = String(thread.universe_id || "");
+      const messages = Array.isArray(thread.messages) ? thread.messages : [];
+      let score = 0;
+      let snippet = "";
+
+      const titleIdx = title.toLowerCase().indexOf(clean);
+      if (titleIdx !== -1) {
+        score += 10;
+      }
+      if (univ.toLowerCase().indexOf(clean) !== -1) {
+        score += 5;
+      }
+
+      for (let i = 0; i < messages.length; i += 1) {
+        const msg = messages[i];
+        const content = String(msg.display_content || msg.content || "");
+        const idx = content.toLowerCase().indexOf(clean);
+        if (idx !== -1) {
+          score += 2;
+          if (!snippet || score <= 2) {
+            const start = Math.max(0, idx - 25);
+            const end = Math.min(content.length, idx + clean.length + 35);
+            let s = content.slice(start, end).replace(/\s+/g, " ");
+            if (start > 0) s = "…" + s;
+            if (end < content.length) s = s + "…";
+            snippet = s;
+          }
+        }
+      }
+
+      if (score > 0) {
+        matches.push({
+          thread: thread,
+          score: score,
+          snippet: snippet,
+        });
+      }
+    });
+
+    matches.sort(function (a, b) {
+      if (b.score !== a.score) return b.score - a.score;
+      return (b.thread.updated_at || 0) - (a.thread.updated_at || 0);
+    });
+
+    return matches;
+  }
+
+  const speechOutput = createSpeechOutput();
+
+  const threadList = createThreadList({
+    el,
+    state,
+    escapeHtml,
+    highlightText,
+    groupThreads,
+    searchThreads,
+    selectThread,
+    deleteThread,
+  });
+
+  /* ---------------------------------------------------------------- render */
+  const messageActions = createMessageActions({
+    activeThread,
+    el,
+    renderConversation: () => conversationRenderer.renderConversation(),
+    saveThreads,
+    state,
+    streamAssistantTurn,
+    syncThreadToServer,
+  });
+
+  const messageNodeRenderer = createMessageNodeRenderer({
+    activeThread,
+    continueGeneration,
+    messageActions,
+    renderConversation: () => conversationRenderer.renderConversation(),
+    renderFinishNote,
+    speakText: speechOutput.speak,
+    state,
+  });
+
+  const composer = createComposer({ state, el });
+  const conversationRenderer = createConversationRenderer({
+    el,
+    state,
+    messageNodeRenderer,
+    streamView,
+  });
+
+  /* ---------------------------------------------------------------- sidebar */
+  const shell = createShellController({
+    el,
+    state,
+    activeThread,
+    saveThreads,
+    syncThreadToServer,
+    speakText: speechOutput.speak,
+    renderThreads: threadList.renderThreads,
+  });
+
+  const universeList = createUniverseList({
+    el,
+    state,
+    setUniverse: shell.setUniverse,
+    toggleSidebar: shell.toggleSidebar,
+  });
+
+  el.universesToggle.addEventListener("click", function () {
+    const collapsed = el.universesBody.classList.toggle("collapsed");
+    el.universesToggle.textContent = collapsed ? "▸" : "▾";
+    el.universesToggle.title = collapsed ? "Expand universes" : "Collapse universes";
+  });
+
+  el.newChat.addEventListener("click", function () {
+    createThread();
+    resetServerBuffer();
+  });
+
+  if (el.threadSearchInput) {
+    el.threadSearchInput.addEventListener("input", function () {
+      state.searchQuery = el.threadSearchInput.value;
+      threadList.renderThreads();
+    });
+
+    el.threadSearchInput.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        el.threadSearchInput.value = "";
+        state.searchQuery = "";
+        threadList.renderThreads();
+        el.threadSearchInput.blur();
+      }
+    });
+  }
+
+  if (el.threadSearchClear) {
+    el.threadSearchClear.addEventListener("click", function () {
+      el.threadSearchInput.value = "";
+      state.searchQuery = "";
+      threadList.renderThreads();
+      el.threadSearchInput.focus();
+    });
+  }
+
+  window.addEventListener("keydown", function (event) {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      if (window.innerWidth <= 860) shell.toggleSidebar(true);
+      if (el.threadSearchInput) {
+        el.threadSearchInput.focus();
+        el.threadSearchInput.select();
+      }
+    }
+  });
+
+  el.lengthPreset.addEventListener("change", function () {
+    const thread = activeThread();
+    if (thread) {
+      thread.max_tokens = parseInt(el.lengthPreset.value, 10);
+      saveThreads();
+      syncThreadToServer(thread);
+    }
+  });
+
+  async function resetServerBuffer() {
+    try {
+      await fetch("/api/universes/" + encodeURIComponent(state.universe) + "/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (error) {
+      /* the buffer reset is advisory */
+    }
+  }
+
+  el.universeAdd.addEventListener("click", async function () {
+    const value = el.universeInput.value.trim();
+    if (!value) return;
+    const universe = value.startsWith("univ-") ? value : "univ-" + value;
+    el.universeInput.value = "";
+    try {
+      const response = await fetch("/api/universes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ universe_id: universe }),
+      });
+      if (!response.ok) throw new Error("creation failed");
+      const payload = await response.json();
+      universeList.renderUniverses(payload.universes || []);
+      shell.setUniverse(universe);
+    } catch (error) {
+      shell.setUniverse(universe);
+      statusRefresher.refreshUniverses();
+    }
+  });
+
+  el.universeInput.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      el.universeAdd.click();
+    }
+  });
+
+  /* ---------------------------------------------------------------- uploads & attachments */
+  const attachments = createAttachmentController({
+    state,
+    el,
+    escapeHtml,
+    formatBytes,
+    autoGrow: composer.autoGrow,
+  });
+
+  el.attachBtn.addEventListener("click", function () {
+    el.fileInput.click();
+  });
+
+  el.fileInput.addEventListener("change", function (e) {
+    const files = Array.from(e.target.files || []);
+    files.forEach(uploadFile);
+    el.fileInput.value = "";
+  });
+
+  ["dragenter", "dragover"].forEach(function (eventName) {
+    el.composer.addEventListener(eventName, function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      el.composer.classList.add("drag-over");
+    });
+  });
+
+  ["dragleave", "drop"].forEach(function (eventName) {
+    el.composer.addEventListener(eventName, function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      el.composer.classList.remove("drag-over");
+    });
+  });
+
+  el.composer.addEventListener("drop", function (e) {
+    if (e.dataTransfer && e.dataTransfer.files) {
+      Array.from(e.dataTransfer.files).forEach(uploadFile);
+    }
+  });
+
+  el.prompt.addEventListener("paste", function (e) {
+    const items = (e.clipboardData || window.clipboardData).items || [];
+    for (let i = 0; i < items.length; i += 1) {
+      if (items[i].kind === "file") {
+        const file = items[i].getAsFile();
+        if (file) {
+          uploadFile(file);
+          e.preventDefault();
+        }
+      }
+    }
+  });
+
+  /* ---------------------------------------------------------------- health */
+  const statusRefresher = createStatusRefresher({ el, renderUniverses: universeList.renderUniverses });
+
+  /* ---------------------------------------------------------------- chat */
+  async function streamAssistantTurn(thread, assistant, node) {
+    const content = node.querySelector(".content");
+    const bubble = node.querySelector(".bubble");
+    let toolHost = node.querySelector(".tool-host");
+    if (!toolHost) {
+      toolHost = document.createElement("div");
+      toolHost.className = "tool-host";
+      bubble.insertBefore(toolHost, content);
+    }
+
+    node.classList.add("streaming");
+    composer.setStreaming(true);
+    streamView.scrollToBottom(true);
+
+    const controller = new AbortController();
+    state.controller = controller;
+    let loopDetected = false;
+
+    try {
+      const response = await fetch("/v1/chat/completions", {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          "X-Synap-Universe": state.universe,
+        },
+        body: JSON.stringify({
+          model: "synap-reasoning-engine",
+          messages: thread.messages
+            .filter(function (message) { return message.role === "user" || message.role === "assistant"; })
+            .map(function (message) { return { role: message.role, content: message.content }; }),
+          stream: true,
+          temperature: 0.2,
+          max_tokens: generationBudget(),
+        }),
+      });
+
+      if (!response.ok || !response.body) {
+        throw new Error("gateway responded with " + response.status);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      const keepBottom = streamView.isNearBottom();
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        pending += decoder.decode(value, { stream: true });
+
+        let boundary = pending.indexOf("\n\n");
+        while (boundary !== -1) {
+          const frame = pending.slice(0, boundary);
+          pending = pending.slice(boundary + 2);
+          const payload = frame
+            .split("\n")
+            .filter(function (line) { return line.startsWith("data:"); })
+            .map(function (line) { return line.slice(5).trim(); })
+            .join("");
+          if (payload) {
+            frameHandler.handleFrame(
+              payload,
+              content,
+              bubble,
+              function (meta) { assistant.telemetry = meta; },
+              function (reason, meta) {
+                assistant.finish_reason = reason;
+                assistant.telemetry = meta;
+              },
+              toolHost
+            );
+          }
+          boundary = pending.indexOf("\n\n");
+        }
+        if (!loopDetected && detectLoop(content.dataset.raw || "")) {
+          loopDetected = true;
+          assistant.stopped_reason = "loop";
+          if (state.controller) state.controller.abort();
+          break;
+        }
+        streamView.scrollToBottom(keepBottom);
+      }
+    } catch (error) {
+      if (error && error.name === "AbortError") {
+        if (!loopDetected) {
+          assistant.stopped_reason = "user";
+        }
+      } else {
+        content.innerHTML =
+          '<p style="color:#fca5a5">The gateway is unreachable: ' +
+          escapeHtml(error && error.message ? error.message : "unknown error") +
+          "</p>";
+      }
+    } finally {
+      node.classList.remove("streaming");
+      state.controller = null;
+      composer.setStreaming(false);
+      assistant.content = content.dataset.raw || "";
+      thread.updated_at = Date.now();
+      saveThreads();
+      syncThreadToServer(thread);
+      if (state.ttsEnabled && assistant.content) {
+        speechOutput.speak(assistant.content);
+      }
+      if (assistant.telemetry) {
+        const bar = bubble.querySelector(".telemetry");
+        if (!bar) renderTelemetry(bubble, assistant.telemetry, state.universe);
+      }
+      if (assistant.stopped_reason === "loop") {
+        renderFinishNote(
+          bubble,
+          "loop",
+          "⚠️ Loop detected: generation automatically stopped to prevent token burn."
+        );
+      } else if (assistant.finish_reason === "length") {
+        renderFinishNote(
+          bubble,
+          "length",
+          "⚠️ Token limit reached — ",
+          function () { continueGeneration(thread); }
+        );
+      } else if (assistant.finish_reason === "stop") {
+        const done = document.createElement("div");
+        done.className = "finish-note";
+        done.innerHTML = '<span class="done">✓ complete</span>';
+        bubble.appendChild(done);
+      }
+      renderMath(content);
+      enhanceCodeBlocks(content);
+      streamView.scrollToBottom(false);
+      statusRefresher.refreshStats();
+      statusRefresher.refreshUniverses();
+    }
+  }
+
+  const slashMenu = createSlashMenu({
+    menu: el.slashMenu,
+    prompt: el.prompt,
+    commands: SLASH_COMMANDS,
+    escapeHtml,
+    autoGrow: composer.autoGrow,
+  });
+
+  const commandCards = createCommandCards({
+    marked: window.marked,
+    saveThreads,
+    slashCommands: SLASH_COMMANDS,
+  });
+
+  const goalStream = createGoalStream({
+    composer,
+    marked: window.marked,
+    saveThreads,
+    state,
+    streamView,
+  });
+
+  setInterval(statusRefresher.refreshClusterStatus, 8000);
+
+  const turnSender = createTurnSender({
+    activeThread,
+    attachments,
+    composer,
+    createThread,
+    el,
+    messageNodeRenderer,
+    renderAttachmentPreview: attachments.renderAttachmentPreview,
+    renderConversation: conversationRenderer.renderConversation,
+    renderThreads: threadList.renderThreads,
+    saveThreads,
+    showClusterStatus: commandCards.showClusterStatus,
+    showGraphStats: commandCards.showGraphStats,
+    showHelpCard: commandCards.showHelpCard,
+    slashMenu,
+    state,
+    streamAssistantTurn,
+    streamGoalTurn: goalStream.streamGoalTurn,
+    syncThreadToServer,
+    threadTitle,
+  });
+
+
+  function generationBudget() {
+    const value = parseInt(el.lengthPreset.value, 10);
+    return Number.isFinite(value) && value !== 0 ? value : -1;
+  }
+
+  function continueGeneration(thread) {
+    if (state.streaming) return;
+    turnSender.send("Continue exactly where you stopped, without repeating the text you already produced.");
+  }
+
+  const frameHandler = createFrameHandler({
+    scheduleRender: streamView.scheduleRender,
+  });
+
+  /* ---------------------------------------------------------------- input */
+  el.prompt.addEventListener("input", function () {
+    composer.autoGrow();
+    slashMenu.update();
+  });
+  el.prompt.addEventListener("keydown", function (event) {
+    if (slashMenu.visible()) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        slashMenu.move(1);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        slashMenu.move(-1);
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+        if (el.prompt.value.startsWith("/") && !el.prompt.value.includes(" ")) {
+          event.preventDefault();
+          slashMenu.select();
+          return;
+        }
+      }
+      if (event.key === "Escape") {
+        slashMenu.hide();
+        return;
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      turnSender.send(el.prompt.value);
+    }
+  });
+
+  document.addEventListener("click", function (e) {
+    if (el.composer && !el.composer.contains(e.target)) {
+      slashMenu.hide();
+    }
+  });
+
+  el.sendBtn.addEventListener("click", function () {
+    if (state.streaming) {
+      if (state.controller) state.controller.abort();
+      return;
+    }
+    turnSender.send(el.prompt.value);
+  });
+
+  Array.prototype.forEach.call(el.chips.children, function (chip) {
+    chip.addEventListener("click", function () {
+      el.prompt.value = chip.textContent;
+      composer.autoGrow();
+      turnSender.send(chip.textContent);
+    });
+  });
+
+  /* ---------------------------------------------------------------- sensory audio (STT / TTS) */
+  let mediaRecorder = null;
+  let audioChunks = [];
+  let isRecording = false;
+
+
+  async function toggleRecording() {
+    if (isRecording) {
+      if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        mediaRecorder.stop();
+      }
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioChunks = [];
+      mediaRecorder = new MediaRecorder(stream);
+      mediaRecorder.ondataavailable = function (e) {
+        if (e.data.size > 0) audioChunks.push(e.data);
+      };
+      mediaRecorder.onstop = async function () {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        isRecording = false;
+        if (el.micBtn) {
+          el.micBtn.classList.remove("recording");
+          el.micBtn.title = "Speak to Synap (Faster-Whisper STT)";
+        }
+        if (!audioChunks.length) return;
+
+        const audioBlob = new Blob(audioChunks, { type: "audio/webm" });
+        el.connStatus.innerHTML = '<i class="dot"></i>TRANSCRIBING';
+        el.connStatus.className = "pill";
+
+        try {
+          const resp = await fetch("/api/audio/transcribe", {
+            method: "POST",
+            headers: { "Content-Type": "audio/webm" },
+            body: audioBlob
+          });
+          const data = await resp.json();
+          if (data && data.text) {
+            el.prompt.value = (el.prompt.value ? el.prompt.value + " " : "") + data.text;
+            composer.autoGrow();
+            el.prompt.focus();
+          }
+        } catch (err) {
+          console.error("Transcription error:", err);
+        } finally {
+          composer.setStreaming(false);
+        }
+      };
+
+      mediaRecorder.start();
+      isRecording = true;
+      if (el.micBtn) {
+        el.micBtn.classList.add("recording");
+        el.micBtn.title = "Listening... Click to stop";
+      }
+      el.connStatus.innerHTML = '<i class="dot"></i>LISTENING';
+      el.connStatus.className = "pill";
+    } catch (err) {
+      alert("Microphone access denied or not available: " + (err && err.message ? err.message : err));
+    }
+  }
+
+  if (el.micBtn) {
+    el.micBtn.addEventListener("click", toggleRecording);
+  }
+
+  if (el.ttsToggleBtn) {
+    el.ttsToggleBtn.addEventListener("click", function () {
+      state.ttsEnabled = !state.ttsEnabled;
+      el.ttsToggleBtn.classList.toggle("active", state.ttsEnabled);
+      el.ttsToggleBtn.title = state.ttsEnabled
+        ? "Voice Output Active (Kokoro-82M) — Click to Mute"
+        : "Voice Output Muted — Click to Enable (Kokoro-82M)";
+    });
+  }
+
+  /* ---------------------------------------------------------------- boot */
+  loadThreads();
+  if (state.threads.length) {
+    const latest = state.threads[0];
+    state.activeThreadId = latest.id;
+    state.messages = latest.messages;
+    if (latest.universe_id) state.universe = latest.universe_id;
+    el.lengthPreset.value = latest.max_tokens !== undefined ? String(latest.max_tokens) : "-1";
+  } else {
+    createThread();
+  }
+  threadList.renderThreads();
+  conversationRenderer.renderConversation();
+  syncThreadsFromServer();
+  statusRefresher.refreshHealth();
+  statusRefresher.refreshUniverses();
+  statusRefresher.refreshStats();
+  statusRefresher.refreshClusterStatus();
+  setInterval(statusRefresher.refreshHealth, 15000);
+  setInterval(statusRefresher.refreshStats, 10000);
+  setInterval(statusRefresher.refreshClusterStatus, 8000);
+  el.prompt.focus();
+})();

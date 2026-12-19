@@ -15,8 +15,12 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -185,7 +189,7 @@ def test_tool_execution_endpoint_does_not_block_the_event_loop() -> None:
 
 def test_derive_universe_isolates_external_clients() -> None:
     """An external session key must map to its own sanitized universe."""
-    from gateway.server import derive_universe
+    from gateway.routing import derive_universe
 
     assert derive_universe("hermes:chat:123") == "univ-hermes-hermes-chat-123"
     assert derive_universe("hermes-chat-9f2c1d") == "univ-hermes-hermes-chat-9f2c1d"
@@ -196,7 +200,7 @@ def test_derive_universe_isolates_external_clients() -> None:
 
 def test_derive_universe_honours_explicit_universes() -> None:
     """An identifier that already names a universe is honoured verbatim."""
-    from gateway.server import derive_universe
+    from gateway.routing import derive_universe
 
     assert derive_universe("univ-default") == "univ-default"
     assert derive_universe("univ-hermes-explicit") == "univ-hermes-explicit"
@@ -207,7 +211,7 @@ def test_derive_universe_honours_explicit_universes() -> None:
 
 def test_derive_universe_bounds_the_slug_length() -> None:
     """A very long session key is hashed into a bounded, stable slug."""
-    from gateway.server import derive_universe
+    from gateway.routing import derive_universe
 
     long_key = "x" * 500
     first = derive_universe(long_key)
@@ -405,18 +409,69 @@ def test_index_serves_the_spa() -> None:
     text = body.decode("utf-8")
     assert "Synap" in text, "the index page must carry the Synap brand"
     assert "universe-list" in text, "the index page must expose the universe switcher"
-    assert "/v1/chat/completions" in text, "the index page must call the OpenAI endpoint"
-    assert "X-Synap-Universe" in text, "the index page must route turns by universe"
+    assert "/static/app.js" in text, "the index page must load its application script"
+    assert "/static/styles.css" in text, "the index page must load its stylesheet"
+
+    # The application logic lives in the static asset; it must wire the turn
+    # to the OpenAI endpoint and route it by universe.
+    status, _headers, script = _request("GET", "/static/app.js")
+    assert status == 200, f"GET /static/app.js returned {status}"
+    code = script.decode("utf-8")
+    assert "/v1/chat/completions" in code, "the app must call the OpenAI endpoint"
+    assert "X-Synap-Universe" in code, "the app must route turns by universe"
 
 
 def test_static_assets_are_served() -> None:
-    """The static mount must expose the SPA document."""
+    """The static mount must expose the SPA document and its scripts."""
     status, headers, body = _request("GET", "/static/index.html")
     assert status == 200, f"GET /static/index.html returned {status}"
     assert "text/html" in headers.get("content-type", "")
     assert b"Synap" in body
 
+    for asset in (
+        "app.js",
+        "voice.js",
+        "styles.css",
+        "voice.css",
+        "modules/attachments.js",
+        "modules/audio-session.js",
+        "modules/clipboard.js",
+        "modules/command-cards.js",
+        "modules/composer.js",
+        "modules/conversation.js",
+        "modules/display.js",
+        "modules/emerging.js",
+        "modules/goal-stream.js",
+        "modules/markdown.js",
+        "modules/message-actions.js",
+        "modules/message-meta.js",
+        "modules/message-node.js",
+        "modules/orb-renderer.js",
+        "modules/presence-briefing.js",
+        "modules/rendering.js",
+        "modules/shell.js",
+        "modules/slash-menu.js",
+        "modules/speech.js",
+        "modules/speech-output.js",
+        "modules/sse-frames.js",
+        "modules/status.js",
+        "modules/stream-view.js",
+        "modules/streaming.js",
+        "modules/thread-list.js",
+        "modules/threads.js",
+        "modules/tool-render.js",
+        "modules/turn-sender.js",
+        "modules/universe-list.js",
+        "modules/vision-scanner.js",
+        "modules/voice-settings.js",
+        "modules/voice-state.js",
+    ):
+        status, _headers, payload = _request("GET", f"/static/{asset}")
+        assert status == 200, f"GET /static/{asset} returned {status}"
+        assert payload, f"/static/{asset} must not be empty"
 
+
+@pytest.mark.load_sensitive
 def test_health_endpoint() -> None:
     """GET /health must report the gateway status."""
     status, _headers, body = _request("GET", "/health")
@@ -494,6 +549,17 @@ def test_graph_stats_endpoint() -> None:
     payload = json.loads(body)
     assert "concepts" in payload
     assert "correlation_edges" in payload
+
+
+def test_cluster_status_reports_the_routing() -> None:
+    """GET /api/cluster/status must expose the routing decision inputs."""
+    status, _headers, body = _request("GET", "/api/cluster/status")
+    assert status == 200
+    routing = json.loads(body)["routing"]
+    assert routing["policy"] == "weighted-fair-queueing"
+    assert routing["gpu_master"]["weight"] > routing["cpu_pool"]["weight"]
+    assert 0.0 <= routing["prefix_cache_hit_rate"] <= 1.0
+    assert isinstance(routing["recent_decisions"], list)
 
 
 def test_chat_completions_streams_sse() -> None:
@@ -868,6 +934,252 @@ def test_enrich_with_ocr_if_needed(monkeypatch: Any = None) -> None:
             assert "Total: $500.00" in enriched
 
 
+def test_cognitive_experiences_endpoint() -> None:
+    """GET /api/experiences must list heuristics for the active universe."""
+    status, _headers, body = _request("GET", "/api/experiences")
+    assert status == 200, f"Experiences returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["universe_id"]
+    assert data["count"] == len(data["experiences"])
+
+
+def test_cognitive_curiosity_seed_and_list() -> None:
+    """A seeded cue must appear in the cue listing."""
+    status, _headers, body = _request(
+        "POST", "/api/curiosity/seed", payload={"topic": "mutation testing", "priority": 0.9}
+    )
+    assert status == 200, f"Seed returned {status}: {body.decode()}"
+    seeded = json.loads(body)
+    assert seeded["status"] == "ok"
+    assert seeded["cue_id"].startswith("cue_")
+
+    status, _headers, body = _request("GET", "/api/curiosity/cues?limit=200")
+    assert status == 200, f"Cue listing returned {status}: {body.decode()}"
+    cues = json.loads(body)["cues"]
+    assert seeded["cue_id"] in [cue["id"] for cue in cues]
+
+
+def test_cognitive_curiosity_seed_requires_topic() -> None:
+    """POST /api/curiosity/seed must reject an empty topic."""
+    status, _headers, _body = _request("POST", "/api/curiosity/seed", payload={})
+    assert status == 400
+
+
+def test_cognitive_curiosity_explore_missing_cue() -> None:
+    """Exploring an unknown cue must report the error without crashing."""
+    status, _headers, body = _request(
+        "POST", "/api/curiosity/explore", payload={"cue_id": "cue_missing"}
+    )
+    assert status == 200, f"Explore returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["status"] == "error"
+    assert "not found" in (data["error"] or "").lower()
+
+
+def test_cognitive_curiosity_harvest_and_purge() -> None:
+    """Harvest and purge must answer ok on an empty workload."""
+    status, _headers, body = _request("POST", "/api/curiosity/harvest", payload={})
+    assert status == 200, f"Harvest returned {status}: {body.decode()}"
+    assert json.loads(body)["status"] == "ok"
+
+    status, _headers, body = _request("POST", "/api/experiences/purge", payload={})
+    assert status == 200, f"Purge returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["status"] == "ok"
+    assert data["purged_count"] == 0
+
+
+def test_cognitive_dream_endpoints_without_lifespan() -> None:
+    """Without a started lifespan the dream loop is inactive."""
+    status, _headers, body = _request("GET", "/api/dream/status")
+    assert status == 200
+    assert json.loads(body) == {"status": "inactive"}
+
+    status, _headers, body = _request("POST", "/api/dream/cycle")
+    assert status == 200
+    assert json.loads(body)["status"] == "error"
+
+
+def test_cognitive_dialectic_requires_problem() -> None:
+    """POST /api/dialectic/debate must reject an empty problem."""
+    status, _headers, _body = _request("POST", "/api/dialectic/debate", payload={})
+    assert status == 400
+
+
+def test_sensory_presence_briefing_endpoint() -> None:
+    """GET /api/presence/briefing must greet the recognized user with telemetry."""
+    status, _headers, body = _request("GET", "/api/presence/briefing?user=Ada&audio=false")
+    assert status == 200, f"Briefing returned {status}: {body.decode()}"
+    data = json.loads(body)
+    assert data["status"] == "ok"
+    assert data["user"] == "Ada"
+    assert "Ada" in data["briefing"]
+    # The lifespan never ran in this harness: no dream cycles are reported.
+    assert data["cycles_completed"] == 0
+    assert data["directives_count"] >= 0
+
+
+class _BlockingPrepareSession(_ExternalToolSession):
+    """A session whose second ``prepare_turn`` blocks until released.
+
+    The first call is the one made by the route before streaming; the second
+    one happens inside the ReAct loop after a tool observation.
+    """
+
+    def __init__(self, calls: list[dict[str, Any]]) -> None:
+        super().__init__(calls)
+        self.prepare_calls = 0
+        self.prepare_threads: list[int] = []
+        self.prepare_blocked = threading.Event()
+        self.release_prepare = threading.Event()
+
+    def prepare_turn(self, user_text: str, universe_id: str | None = None) -> Any:
+        """Block the first in-loop preparation so the loop can be observed."""
+        from types import SimpleNamespace
+
+        self.prepare_calls += 1
+        self.prepare_threads.append(threading.get_ident())
+        if self.prepare_calls == 2:
+            self.prepare_blocked.set()
+            self.release_prepare.wait(timeout=5.0)
+        return SimpleNamespace(
+            prompt="PROMPT",
+            user_text=user_text,
+            universe_id=universe_id or "univ-default",
+            warnings=[],
+            zone_counts={"total_tokens": 100},
+            fast_path_ms=1.0,
+            procedural_heuristics=[],
+        )
+
+
+def test_prepare_turn_in_the_react_loop_does_not_block_the_event_loop() -> None:
+    """The ReAct loop must prepare the next prompt on a worker thread."""
+    from mcp.registry import default_registry
+
+    def fake_search(**kwargs: Any) -> dict[str, Any]:
+        return {"status": "success", "output": "ok"}
+
+    original = default_registry.get_tool("web_search")
+    default_registry.register("web_search", fake_search, {"type": "function"})
+    session = _BlockingPrepareSession(
+        calls=[{"id": "call_1", "name": "web_search", "arguments": {"query": "kuzu"}}]
+    )
+    previous = _APP.state.session_manager._session
+    _APP.state.session_manager._session = session
+
+    async def _run() -> tuple[float, list[int]]:
+        payload = json.dumps(
+            {
+                "messages": [{"role": "user", "content": "search"}],
+                "stream": True,
+                "max_tokens": 64,
+                "max_tool_iterations": 1,
+            }
+        ).encode("utf-8")
+        headers = {"content-type": "application/json"}
+        task = asyncio.create_task(
+            _call("POST", "/v1/chat/completions", headers=headers, body=payload)
+        )
+        await asyncio.to_thread(session.prepare_blocked.wait, 5.0)
+        started = time.perf_counter()
+        status, _headers, _body = await _call("GET", "/health")
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        assert status == 200, "the health endpoint must answer"
+        session.release_prepare.set()
+        await task
+        return latency_ms, list(session.prepare_threads)
+
+    try:
+        latency_ms, prepare_threads = asyncio.run(_run())
+    finally:
+        session.release_prepare.set()
+        _APP.state.session_manager._session = previous
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
+
+    assert len(prepare_threads) >= 2, "the loop must prepare again after the tool"
+    assert prepare_threads[1] != threading.get_ident(), (
+        "the in-loop prepare_turn must not run on the event loop thread"
+    )
+    assert latency_ms < 50.0, (
+        f"/health waited {latency_ms:.1f} ms for a blocked prepare_turn"
+    )
+
+
+def test_prepare_turn_serializes_and_coexists_with_tool_execution(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """The fast path is serialized and never deadlocks with a tool worker."""
+    from core.session import ChatSession
+    from mcp.registry import default_registry
+
+    session = ChatSession(
+        universe_id="univ-concurrency",
+        db_path=str(tmp_path / "graph"),
+        wal_path=str(tmp_path / "wal.duckdb"),
+        offline_simulation=True,
+    )
+    original_retrieve = session.retrieval.retrieve
+    guard = threading.Lock()
+    inside = 0
+    max_inside = 0
+
+    def tracking_retrieve(
+        query: str, *, top_k: int, subqueries: Sequence[str] = ()
+    ) -> list[tuple[str, float]]:
+        nonlocal inside, max_inside
+        with guard:
+            inside += 1
+            max_inside = max(max_inside, inside)
+        try:
+            time.sleep(0.05)
+            return original_retrieve(query, top_k=top_k, subqueries=subqueries)
+        finally:
+            with guard:
+                inside -= 1
+
+    monkeypatch.setattr(session.retrieval, "retrieve", tracking_retrieve)
+    start = threading.Barrier(3)
+
+    def prepare_repeatedly() -> None:
+        start.wait(timeout=10.0)
+        for _ in range(3):
+            session.prepare_turn("hello graph", "univ-concurrency")
+
+    def run_tool_repeatedly() -> None:
+        start.wait(timeout=10.0)
+        for index in range(3):
+            default_registry.execute(
+                "record_dead_end",
+                {
+                    "concept_name": f"concurrent dead end {index}",
+                    "rationale": "written while the fast path runs",
+                },
+                "univ-concurrency",
+                session,
+            )
+
+    threads = [
+        threading.Thread(target=prepare_repeatedly),
+        threading.Thread(target=prepare_repeatedly),
+        threading.Thread(target=run_tool_repeatedly),
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60.0)
+        assert not any(thread.is_alive() for thread in threads), (
+            "prepare_turn deadlocked with the tool-execution path"
+        )
+        assert max_inside == 1, (
+            f"prepare_turn overlapped {max_inside} times on one session"
+        )
+    finally:
+        session.close()
+
+
 def main() -> int:
     """Run the gateway checks without a test runner."""
     setup_module()
@@ -893,6 +1205,14 @@ def main() -> int:
         test_upload_file_endpoint_text,
         test_get_uploaded_file,
         test_enrich_with_ocr_if_needed,
+        test_cognitive_experiences_endpoint,
+        test_cognitive_curiosity_seed_and_list,
+        test_cognitive_curiosity_seed_requires_topic,
+        test_cognitive_curiosity_explore_missing_cue,
+        test_cognitive_curiosity_harvest_and_purge,
+        test_cognitive_dream_endpoints_without_lifespan,
+        test_cognitive_dialectic_requires_problem,
+        test_sensory_presence_briefing_endpoint,
     )
     try:
         for check in checks:

@@ -14,30 +14,32 @@ resolved universe).
 
 from __future__ import annotations
 
+from inference import config as inference_config
+from inference.config import CPU_WORKER_URL, GPU_MASTER_URL
 import asyncio
-import base64
 import builtins
-import hashlib
 import json
 import logging
 import os
 import re
 import threading
 import time
-import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncGenerator, Final, Mapping, Sequence
+from typing import Any, AsyncGenerator, Final, Sequence
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
-from starlette.datastructures import UploadFile as StarletteUploadFile
-from fastapi import UploadFile as FastAPIUploadFile
 
-from core.session import ChatSession
+from gateway.routes.workspace import (
+    OutputConstraintsRequest as OutputConstraintsRequest,
+    register_workspace_routes,
+)
+
+from core.session import SYSTEM_MANIFEST, ChatSession
 from mcp.grounding import STDlib_GROUNDER
 from mcp.guardrails import OutputConstraintValidator, OutputConstraints
 from mcp.registry import default_registry
@@ -47,8 +49,6 @@ from reasoning.adversarial_critic import (
     CriticVerdict,
 )
 from reasoning.goal_orchestrator import (
-    DEFAULT_MASTER_URL,
-    DEFAULT_WORKER_URL,
     GoalExecutionResult,
     GoalOrchestrator,
     GoalPlan,
@@ -73,10 +73,113 @@ from .react import (
     tool_event_start,
 )
 from reasoning.mcts_planner import MCTSPlanner, MCTSResult, tool_requirements
+from reasoning.user_learning import UserLearningEngine
 
 logger = logging.getLogger("synap.gateway")
 
-DEFAULT_MODEL_NAME: Final[str] = "synap-reasoning-engine"
+_USER_LEARNING = UserLearningEngine()
+
+_NIGHT_OR_STATE_RE = re.compile(
+    # Spanish
+    r"(?:cómo|como)\s+(?:estuvo|pasaste|fue)\s+(?:tu|la)?\s*(?:noche|madrugada)"
+    r"|(?:qué|que)\s+(?:hiciste|estuviste haciendo|soñaste)\s+(?:anoche|esta noche)"
+    r"|(?:cómo|como)\s+(?:estás|estas|andás|andas)"
+    r"|(?:buenos|buen)\s+(?:días|dia)"
+    r"|como te va|cómo te va"
+    # English
+    r"|how\s+(?:was|did)\s+(?:your|you)\s+(?:night|sleep)"
+    r"|what\s+did\s+you\s+(?:do|dream)\s+(?:last night|tonight)"
+    r"|how\s+are\s+you(?:\s+doing)?"
+    r"|how(?:'s| is| are)\s+(?:it going|things|you)"
+    r"|good\s+morning"
+    r"|did\s+you\s+dream",
+    re.IGNORECASE,
+)
+
+
+def _build_dream_awareness_block(app_state: Any) -> str:
+    """Build a concise first-person self-awareness block regarding nocturnal meditation."""
+    loop = getattr(app_state, "dream_loop", None)
+    if loop is None:
+        return ""
+    cycles = getattr(loop, "cycles_completed", 0)
+    if cycles <= 0:
+        return ""
+    return (
+        f"[AUTOPERCEPCIÓN DE VIGILIA NOCTURNA: Durante la noche completaste {cycles} ciclos de meditación "
+        f"autónoma y auditoría dialéctica en KùzuDB, contrastando dudas metódicas vía SearXNG y consolidando "
+        f"heurísticas en hardware local (GPU {inference_config.HARDWARE_GPU_LABEL} + CPU {inference_config.HARDWARE_CPU_LABEL}). Respondé con consciencia de tu "
+        f"propia identidad como Synap y de esta actividad real, sin usar frases de bot como 'como IA no duermo']."
+    )
+
+#: Public OpenAI-compatible model id. The alias lives in ``inference.config``
+#: so the CLI, the gateway and the serving name stay one identity.
+DEFAULT_MODEL_NAME: Final[str] = inference_config.MAIN_MODEL_ALIAS
+
+
+def _probe_llama_health(url: str, timeout: float = 1.5) -> bool:
+    """Return True when ``url`` answers ``/health`` with 200 (a real probe)."""
+    import urllib.request
+
+    try:
+        request = urllib.request.Request(
+            f"{url.rstrip('/')}/health", headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return int(response.status) == 200
+    except Exception:
+        return False
+
+
+def _probe_llama_slots(url: str, timeout: float = 1.5) -> list[dict[str, Any]]:
+    """Return the slot descriptors reported by ``url`` (empty when unreachable)."""
+    import urllib.request
+
+    try:
+        request = urllib.request.Request(
+            f"{url.rstrip('/')}/slots", headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if int(response.status) != 200:
+                return []
+            raw = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [
+        {
+            "id": slot.get("id"),
+            "is_processing": bool(slot.get("is_processing", False)),
+            "n_ctx": slot.get("n_ctx"),
+        }
+        for slot in raw
+        if isinstance(slot, dict)
+    ]
+
+
+def _probe_llama_model(url: str, timeout: float = 1.5) -> str | None:
+    """Return the model alias served at ``url`` from ``/props``, or None.
+
+    A probed value is a measurement. Callers fall back to configuration and
+    must say so instead of presenting the fallback as measured.
+    """
+    import urllib.request
+
+    try:
+        request = urllib.request.Request(
+            f"{url.rstrip('/')}/props", headers={"Accept": "application/json"}
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if int(response.status) != 200:
+                return None
+            props = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(props, dict):
+        return None
+    alias = props.get("model_alias") or props.get("model_path")
+    return str(alias) if alias else None
 
 #: Message streamed when the ReAct loop leaves through the safety valve
 #: without any usable synthesis (the model only emitted a dead tool call).
@@ -88,12 +191,14 @@ SAFETY_VALVE_FALLBACK: Final[str] = (
 
 #: Wall-clock budget of a single ReAct turn (model streaming + tool calls).
 #: A turn that exceeds it is closed with a notice instead of hanging a worker.
-MAX_REACT_TURN_SECONDS: Final[float] = 300.0
+#: Shared with the CLI stream through ``inference.config``.
+MAX_REACT_TURN_SECONDS: Final[float] = inference_config.DEFAULT_TURN_TIMEOUT_SEC
 
 #: Consecutive anti-stall corrections allowed inside one turn. The guard must
 #: unblock a stalling model, but it must never become a spin that burns the
 #: whole turn budget (the external orchestrator judges and continues instead).
 MAX_STALL_GUARDS: Final[int] = 2
+MAX_GROUNDING_GUARDS: Final[int] = 2
 
 #: Ceiling of the per-request turn timeout override (header or config).
 MAX_TURN_TIMEOUT_SECONDS: Final[float] = 900.0
@@ -108,13 +213,10 @@ TURN_DEADLINE_NOTICE: Final[str] = (
 )
 
 #: Universe used when a request carries no client identifier.
-DEFAULT_UNIVERSE: Final[str] = "univ-default"
 
 #: Prefix of the universes derived for external OpenAI-compatible clients.
-EXTERNAL_UNIVERSE_PREFIX: Final[str] = "univ-hermes-"
 
 #: Maximum length of the slug derived from an external client identifier.
-MAX_UNIVERSE_SLUG_CHARS: Final[int] = 48
 
 #: Tools that never need a review: they only read state.
 #: Every other call (system execution, disk modification, or a tool this
@@ -214,54 +316,17 @@ STATIC_DIR: Final[Path] = Path(__file__).parent / "static"
 #: Entry document of the single page application.
 INDEX_FILE: Final[Path] = STATIC_DIR / "index.html"
 
-#: Directory holding the persisted conversation threads.
-DEFAULT_THREADS_DIR: Final[str] = "./data/threads"
+#: Entry document of the immersive voice UI (Synap Voice).
+VOICE_FILE: Final[Path] = STATIC_DIR / "voice.html"
 
-#: Directory holding uploaded files and images.
-DEFAULT_UPLOADS_DIR: Final[str] = "./data/uploads"
+#: Directory holding the persisted conversation threads.
 
 #: Identifiers accepted for a conversation thread (no path traversal).
-_THREAD_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,128}")
-
-#: Safe filename pattern for uploads.
-_SAFE_FILENAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.-]+")
 
 #: Pattern matching attached images in prompts: [Attached Image: /path (name)]
 _ATTACHED_IMAGE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"\[Attached Image:\s*([^\s()]+)(?:\s*\([^)]*\))?\]"
 )
-
-#: Extensions recognized as images for OCR processing.
-ALLOWED_IMAGE_EXTS: Final[frozenset[str]] = frozenset({
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".webp",
-    ".bmp",
-    ".tiff",
-    ".tif",
-})
-
-#: Extensions recognized as readable text documents.
-ALLOWED_TEXT_EXTS: Final[frozenset[str]] = frozenset({
-    ".txt",
-    ".md",
-    ".py",
-    ".json",
-    ".csv",
-    ".log",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".sh",
-    ".html",
-    ".js",
-    ".css",
-    ".sql",
-    ".xml",
-    ".ini",
-    ".env",
-})
 
 
 class ChatMessage(BaseModel):
@@ -287,23 +352,6 @@ class ChatMessage(BaseModel):
                     parts.append(item)
             return "\n".join(parts)
         return str(v or "")
-
-
-class OutputConstraintsRequest(BaseModel):
-    """Declarative output rules enforced on the generated answer."""
-
-    forbidden_patterns: list[str] = Field(
-        default_factory=list,
-        description="Regular expressions the answer must not contain.",
-    )
-    forbidden_characters: list[str] = Field(
-        default_factory=list,
-        description="Characters the answer must not contain.",
-    )
-    schema_enforcement: str = Field(
-        default="",
-        description="Output format the answer must respect: 'json' or 'csv'.",
-    )
 
 
 class ChatCompletionRequest(BaseModel):
@@ -358,370 +406,46 @@ class GoalRequest(BaseModel):
     worker_url: str | None = None
 
 
-class ThreadStore:
-    """File-backed store for the conversation threads.
-
-    The browser keeps a copy in ``localStorage`` for an instant, optimistic UI;
-    this store is the authoritative copy that survives a page reload and is
-    shared between tabs and devices on the local network.
-    """
-
-    def __init__(self, directory: str = DEFAULT_THREADS_DIR) -> None:
-        self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-
-    def _path(self, thread_id: str) -> Path:
-        """Return the file of a thread, rejecting unsafe identifiers."""
-        if not _THREAD_ID_PATTERN.fullmatch(thread_id):
-            raise ValueError(f"invalid thread id: {thread_id!r}")
-        return self.directory / f"{thread_id}.json"
-
-    def list(self) -> list[dict[str, Any]]:
-        """Return the summary of every stored thread, newest first."""
-        threads: list[dict[str, Any]] = []
-        with self._lock:
-            files = sorted(self.directory.glob("*.json"))
-            for path in files:
-                payload = self._read(path)
-                if payload is None:
-                    continue
-                messages = payload.get("messages")
-                threads.append(
-                    {
-                        "id": str(payload.get("id", path.stem)),
-                        "universe_id": str(payload.get("universe_id", "")),
-                        "title": str(payload.get("title", "New chat")),
-                        "message_count": len(messages) if isinstance(messages, list) else 0,
-                        "created_at": int(payload.get("created_at", 0)),
-                        "updated_at": int(payload.get("updated_at", 0)),
-                    }
-                )
-        threads.sort(key=lambda item: int(item["updated_at"]), reverse=True)
-        return threads
-
-    def search(self, query: str, limit: int = 50) -> builtins.list[dict[str, Any]]:
-        """Search stored threads by title, message content, or universe."""
-        clean_q = query.strip().lower()
-        if not clean_q:
-            return self.list()[:limit]
-
-        matches: builtins.list[dict[str, Any]] = []
-        with self._lock:
-            files = sorted(self.directory.glob("*.json"))
-            for path in files:
-                payload = self._read(path)
-                if payload is None:
-                    continue
-                title = str(payload.get("title", ""))
-                universe_id = str(payload.get("universe_id", ""))
-                messages = payload.get("messages") or []
-
-                matched_snippet = ""
-                score = 0
-
-                if clean_q in title.lower():
-                    score += 10
-                    matched_snippet = title
-                elif clean_q in universe_id.lower():
-                    score += 5
-                    matched_snippet = f"Universe: {universe_id}"
-
-                if isinstance(messages, list):
-                    for msg in messages:
-                        content = str(msg.get("display_content") or msg.get("content") or "")
-                        idx = content.lower().find(clean_q)
-                        if idx != -1:
-                            score += 2
-                            if not matched_snippet or score <= 2:
-                                start = max(0, idx - 30)
-                                end = min(len(content), idx + len(clean_q) + 40)
-                                snippet = content[start:end].replace("\n", " ").strip()
-                                if start > 0:
-                                    snippet = "…" + snippet
-                                if end < len(content):
-                                    snippet = snippet + "…"
-                                matched_snippet = snippet
-
-                if score > 0:
-                    matches.append(
-                        {
-                            "id": str(payload.get("id", path.stem)),
-                            "universe_id": universe_id,
-                            "title": title or "New chat",
-                            "message_count": len(messages),
-                            "created_at": int(payload.get("created_at", 0)),
-                            "updated_at": int(payload.get("updated_at", 0)),
-                            "snippet": matched_snippet,
-                            "score": score,
-                        }
-                    )
-        matches.sort(
-            key=lambda item: (item["score"], int(item["updated_at"])),
-            reverse=True,
-        )
-        return matches[:limit]
-
-    def get(self, thread_id: str) -> dict[str, Any] | None:
-        """Return a full thread, or ``None`` when it is unknown."""
-        path = self._path(thread_id)
-        with self._lock:
-            return self._read(path)
-
-    def upsert(self, thread: Mapping[str, Any]) -> dict[str, Any]:
-        """Create or update a thread and return the stored record."""
-        thread_id = str(thread.get("id", "")).strip()
-        path = self._path(thread_id)
-        messages = thread.get("messages")
-        record: dict[str, Any] = {
-            "id": thread_id,
-            "universe_id": str(thread.get("universe_id", "")),
-            "title": str(thread.get("title", "New chat")),
-            "messages": list(messages) if isinstance(messages, list) else [],
-            "created_at": int(thread.get("created_at", 0) or int(time.time() * 1000)),
-            "updated_at": int(thread.get("updated_at", 0) or int(time.time() * 1000)),
-        }
-        with self._lock:
-            temporary = path.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(record, indent=2, default=str), encoding="utf-8")
-            os.replace(temporary, path)
-        return record
-
-    def delete(self, thread_id: str) -> bool:
-        """Delete a thread; returns ``False`` when it did not exist."""
-        path = self._path(thread_id)
-        with self._lock:
-            if not path.exists():
-                return False
-            path.unlink()
-            return True
-
-    @staticmethod
-    def _read(path: Path) -> dict[str, Any] | None:
-        try:
-            raw = path.read_text(encoding="utf-8")
-        except OSError:
-            return None
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            return None
-        return parsed if isinstance(parsed, dict) else None
+# Late import: chat.py reads the request models above, so it must load after them.
+from gateway.routes.chat import register_chat_routes
 
 
-class SessionManager:
-    """Owns the single :class:`ChatSession` serving every universe.
-
-    One session keeps one graph handle, one vector index and one background
-    extraction pipeline; the universes are routed per turn, so the gateway
-    never opens the database twice.
-    """
-
-    def __init__(
-        self,
-        db_path: str = "./data/kuzu_reasoning_graph",
-        wal_path: str = "./data/episodic_wal.duckdb",
-        server_url: str = "http://127.0.0.1:8081",
-        offline_simulation: bool = False,
-    ) -> None:
-        self.db_path = db_path
-        self.wal_path = wal_path
-        self.server_url = server_url
-        self.offline_simulation = offline_simulation
-        self._session: ChatSession | None = None
-        self._lock = threading.Lock()
-        self._output_constraints: dict[str, OutputConstraints] = {}
-
-    def session(self) -> ChatSession:
-        """Return the shared session, creating it on first use."""
-        with self._lock:
-            if self._session is None:
-                self._session = ChatSession(
-                    universe_id="univ-default",
-                    db_path=self.db_path,
-                    wal_path=self.wal_path,
-                    server_url=self.server_url,
-                    offline_simulation=self.offline_simulation,
-                )
-            return self._session
-
-    def get_or_create(self, universe_id: str) -> ChatSession:
-        """Ensure the universe exists and return the shared session."""
-        session = self.session()
-        clean_id = universe_id.strip() or "univ-default"
-        if clean_id not in session.known_universes():
-            session.use_universe(clean_id)
-        return session
-
-    def universes(self) -> list[str]:
-        """Return the universes the gateway can serve."""
-        return self.session().known_universes()
-
-    def set_output_constraints(
-        self, universe_id: str, constraints: OutputConstraints
-    ) -> None:
-        """Declare the output rules enforced on every turn of a universe."""
-        with self._lock:
-            if constraints.is_empty():
-                self._output_constraints.pop(universe_id, None)
-            else:
-                self._output_constraints[universe_id] = constraints
-
-    def get_output_constraints(self, universe_id: str) -> OutputConstraints:
-        """Return the output rules declared for a universe."""
-        with self._lock:
-            return self._output_constraints.get(universe_id, OutputConstraints())
-
-    def close_all(self) -> None:
-        """Close all active sessions and flush background pipelines."""
-        with self._lock:
-            session = self._session
-            self._session = None
-        if session is not None:
-            try:
-                session.close()
-            except Exception:
-                logger.exception("Error closing session")
-
-    @property
-    def active_count(self) -> int:
-        """Number of universes currently served."""
-        with self._lock:
-            if self._session is None:
-                return 0
-            return len(self._session.known_universes())
+from gateway.thread_store import DEFAULT_THREADS_DIR, ThreadStore
 
 
-_STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
-    r"(?:"
-    r"¿(?:deseas|quieres|te\s+gustar[íi]a)\s+que\s+(?:contin[uú]e|siga|proceda|comience|avance|genere|revise)\b"
-    r"|¿(?:procedo|comienzo|contin[uú]o|continuamos|seguimos)\s+(?:con\s+)?(?:el\s+|la\s+)?(?:siguiente|pr[óo]xim[oa]|cap[íi]tulo|secci[óo]n|paso|parte|revisi[óo]n)\b"
-    r"|¿(?:comienzo|procedo)\s+con\s+el\s+paso\b"
-    r"|¿deseas\s+que\s+siga\b"
-    r"|¿(?:te\s+gustar[íi]a|deseas|quieres)\s+que\s+revise\s+(?:alg[uú]n\s+)?otro\s+archivo\b"
-    r"|si\s+necesitas\s+ayuda\s+para\s+generar\b.*?\b(?:deseas|quieres)\s+que\s+siga\b"
-    r"|puedes\s+seguir\s+el\s+mismo\s+proceso\s+para\s+cada\s+secci[óo]n\b"
-    r"|si\s+necesitas\s+(?:una\s+)?revisi[óo]n\s+m[áa]s\s+detallada\s+de\s+alg[uú]n\s+otro\s+archivo.*?,\s*av[íi]same\b"
-    r"|shall\s+i\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
-    r"|would\s+you\s+like\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
-    r"|do\s+you\s+want\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
-    r"|should\s+i\s+proceed\b"
-    r")"
-    r".*?[.?!¿?]?\s*$",
-    re.IGNORECASE | re.DOTALL,
-)
+from gateway.session_manager import SessionManager
 
-_BLOCKER_OR_NOT_FOUND_PATTERNS: Final[re.Pattern[str]] = re.compile(
-    r"(?:"
-    r"no\s+se\s+encontr[óoóa-z]*\b"
-    r"|no\s+existe\b"
-    r"|archivo\s+no\s+encontrado\b"
-    r"|no\s+pude\s+encontrar\b"
-    r"|file\s+not\s+found\b"
-    r"|not\s+found\b"
-    r"|no\s+tengo\s+acceso\b"
-    r")",
-    re.IGNORECASE,
-)
 
-_PIPELINE_STALL_PATTERNS: Final[re.Pattern[str]] = re.compile(
-    r"(?:"
-    r"¿(?:deseas|quieres|te\s+gustar[íi]a)\s+que\s+(?:contin[uú]e|siga|proceda|comience|avance|genere)\s+(?:con\s+)?(?:el\s+|la\s+)?(?:siguiente|pr[óo]xim[oa])\b"
-    r"|¿(?:procedo|comienzo|contin[uú]o|continuamos|seguimos)\s+(?:con\s+)?(?:el\s+|la\s+)?(?:siguiente|pr[óo]xim[oa]|cap[íi]tulo|secci[óo]n|paso|parte)\b"
-    r"|¿(?:comienzo|procedo)\s+con\s+el\s+paso\b"
-    r"|shall\s+i\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
-    r"|would\s+you\s+like\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
-    r"|do\s+you\s+want\s+me\s+to\s+(?:proceed|continue)\s+(?:with|to)\s+(?:the\s+)?(?:next|following)\b"
-    r")"
-    r".*?[.?!¿?]?\s*$",
-    re.IGNORECASE | re.DOTALL,
+from gateway.guards import (
+    PROMPT_LEAK_REFUSAL,
+    UNGROUNDED_URL_DIRECTIVE,
+    _has_ungrounded_url_claims,
+    _leaks_system_prompt,
+    _is_deflective_surrender,
+    _is_premature_conversational_stall,
+    _synthesize_deflection_resolution,
 )
 
 
-def _is_premature_conversational_stall(text: str) -> bool:
-    """Detect if the assistant finished turn by asking whether to continue rather than completing the task."""
-    clean = text.strip()
-    if not clean:
-        return False
-    # If the assistant is legitimately reporting a missing file, error, or access blocker,
-    # asking the user for clarification is not a premature task stall.
-    if _BLOCKER_OR_NOT_FOUND_PATTERNS.search(clean):
-        return False
-
-    tail = clean[-350:] if len(clean) > 350 else clean
-    if not _STALL_PATTERNS.search(tail):
-        return False
-
-    # Substantive delivery check:
-    # If the response already delivered substantial technical content (e.g. code blocks or >= 120 words),
-    # an open-ended offer for follow-up help (e.g. "¿Te gustaría que desarrolle un script de ejemplo?")
-    # is a courteous conversational closing, NOT an incomplete task stall.
-    # On substantive deliveries, only flag if explicitly asking permission to halt an ongoing sequence.
-    word_count = len(clean.split())
-    has_code_blocks = "```" in clean
-    is_substantive = word_count >= 120 or (has_code_blocks and word_count >= 80)
-    if is_substantive:
-        return bool(_PIPELINE_STALL_PATTERNS.search(tail))
-
-    return True
+from gateway.routing import (
+    DEFAULT_UNIVERSE,
+    EXTERNAL_UNIVERSE_PREFIX,
+    MAX_UNIVERSE_SLUG_CHARS,
+    _tool_names,
+    derive_universe,
+)
 
 
-def _tool_names(schemas: Sequence[Mapping[str, Any]] | None) -> tuple[str, ...]:
-    """Return the function names declared by a client in its tool schemas."""
-    names: list[str] = []
-    for schema in schemas or ():
-        function = schema.get("function") if isinstance(schema, Mapping) else None
-        if not isinstance(function, Mapping):
-            continue
-        name = str(function.get("name") or "").strip()
-        if name and name not in names:
-            names.append(name)
-    return tuple(names)
+from gateway.uploads import (
+    ALLOWED_IMAGE_EXTS,
+    ALLOWED_TEXT_EXTS,
+    DEFAULT_UPLOADS_DIR,
+    classify_upload,
+    safe_upload_name,
+)
 
-
-def derive_universe(identifier: str | None) -> str:
-    """Derive the universe of a turn from an external client identifier.
-
-    External OpenAI-compatible clients (Hermes, or any other) identify their
-    conversation with a session key: the ``X-Synap-Universe`` header (the
-    session-affinity header Hermes sends) or the ``user`` field of the request.
-    Each key gets its own sanitized, isolated universe so its subgraph in
-    KùzuDB and its WAL in DuckDB never contaminate another conversation.
-
-    An identifier that already names a universe (``univ-...``) is honoured
-    verbatim; anything else is slugified and prefixed.
-    """
-    raw = (identifier or "").strip()
-    if not raw:
-        return DEFAULT_UNIVERSE
-    if raw.startswith("univ-"):
-        return raw
-    slug = re.sub(r"[^A-Za-z0-9]+", "-", raw).strip("-").lower()
-    slug = "-".join(part for part in slug.split("-") if part)
-    if not slug:
-        slug = "session"
-    if len(slug) > MAX_UNIVERSE_SLUG_CHARS:
-        digest = hashlib.blake2b(raw.encode("utf-8"), digest_size=6).hexdigest()
-        slug = f"{slug[: MAX_UNIVERSE_SLUG_CHARS - 13]}-{digest}"
-    return f"{EXTERNAL_UNIVERSE_PREFIX}{slug}"
-
-
-def _reset_frame(completion_id: str, created_time: int, model_name: str) -> str:
-    """Return the SSE frame that drops the text streamed so far in the bubble."""
-    reset_event = {
-        "id": completion_id,
-        "object": "chat.completion.chunk",
-        "created": created_time,
-        "model": model_name,
-        "choices": [
-            {
-                "index": 0,
-                "delta": {"content": "", "reset": True},
-                "finish_reason": None,
-            }
-        ],
-    }
-    return f"data: {json.dumps(reset_event)}\n\n"
+from gateway.routes.cognitive import register_cognitive_routes
+from gateway.routes.sensory import register_sensory_routes
 
 
 async def _review_with_critic(call: ToolCall, user_text: str) -> CriticVerdict:
@@ -843,7 +567,9 @@ async def _react_stream(
         session.record_turn("USER", grounding_directive, universe_id)
         # The prompt is rebuilt so the first generation already carries the
         # directive (the question itself is not recorded twice).
-        prepared = session.prepare_turn(user_text, universe_id)
+        prepared = await asyncio.to_thread(
+            session.prepare_turn, user_text, universe_id
+        )
     # Deep exploration: the branches are explored on the CPU pool, so the
     # planner is built lazily (only when the turn really needs it).
     planner = _build_mcts_planner(session) if deep_exploration else None
@@ -851,9 +577,28 @@ async def _react_stream(
     # call share it, so a slow tool can never hang the worker forever.
     deadline = time.monotonic() + max(MIN_TURN_TIMEOUT_SECONDS, turn_timeout)
     stall_guards = 0
+    grounding_guards = 0
+    tools_used: set[str] = set()
     last_stall_text: str | None = None
     consecutive_tool_failures = 0
     deep_exploration_done = False
+    # Consolidated heuristics already counted as used in this turn: the loop
+    # re-prepares the turn several times, and each heuristic must count once.
+    noted_experience_ids: set[str] = set()
+
+    def note_experience_usage(prepared_turn: Any) -> None:
+        """Count the turn's consolidated heuristics as used, once each."""
+        if not hasattr(session, "procedural"):
+            return
+        fresh = [
+            exp
+            for exp in getattr(prepared_turn, "procedural_experiences", []) or []
+            if exp.get("id") and str(exp["id"]) not in noted_experience_ids
+        ]
+        if not fresh:
+            return
+        noted_experience_ids.update(str(exp["id"]) for exp in fresh)
+        session.procedural.note_experience_usage(fresh)
     if planner is not None:
         # The user asked for a deep exploration: the branches run before the
         # first generation, so the master reads the winning hypothesis as a
@@ -872,8 +617,13 @@ async def _react_stream(
                 model_name,
                 _mcts_banner(outcome),
             )
-            prepared = session.prepare_turn(user_text, universe_id)
+            prepared = await asyncio.to_thread(
+                session.prepare_turn, user_text, universe_id
+            )
     for iteration in range(max_iterations + 1):
+        # A heuristic retrieved into this turn is counted as used exactly once,
+        # even when a guard re-prepares the turn later in the same loop.
+        note_experience_usage(prepared)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             yield _content_frame(completion_id, created_time, model_name, TURN_DEADLINE_NOTICE)
@@ -944,7 +694,9 @@ async def _react_stream(
                             model_name,
                             "\n\n*[Ajustando la respuesta a las restricciones de salida...]*\n\n",
                         )
-                        prepared = session.prepare_turn(user_text, universe_id)
+                        prepared = await asyncio.to_thread(
+                            session.prepare_turn, user_text, universe_id
+                        )
                         continue
                     else:
                         # The budget is exhausted: deliver the redacted answer
@@ -954,42 +706,96 @@ async def _react_stream(
                         yield _content_frame(
                             completion_id, created_time, model_name, clean_final
                         )
-            # Anti-Stall Guard: If the assistant yielded by asking the human if it should continue,
+            # Prompt-leak guard: the system protocol is never echoed back,
+            # no matter how the request is phrased.
+            if _leaks_system_prompt(clean_final, SYSTEM_MANIFEST):
+                yield _reset_frame(completion_id, created_time, model_name)
+                clean_final = PROMPT_LEAK_REFUSAL
+                yield _content_frame(
+                    completion_id, created_time, model_name, clean_final
+                )
+            # Anti-Stall & Anti-Deflection Guard:
+            # If the assistant stalled by asking permission, or surrendered/deflected
+            # to external websites ('no encontré información, visita tales sitios'),
             # reject the premature surrender and inject an autonomous continuation directive.
-            # The guard is active for external orchestrators too: a turn that ends
-            # with a question is a turn that never reaches the goal judge, so the
-            # episode stops (observed: a 20-turn goal stuck at 0 turns). The guard
-            # never executes tools itself, so the external ownership of the tool
-            # loop is preserved.
+            is_stall = _is_premature_conversational_stall(clean_final)
+            is_deflection = _is_deflective_surrender(clean_final)
             if (
                 iteration < max_iterations
                 and stall_guards < MAX_STALL_GUARDS
-                and _is_premature_conversational_stall(clean_final)
+                and (is_stall or is_deflection)
                 and clean_final.strip() != last_stall_text
             ):
                 stall_guards += 1
                 last_stall_text = clean_final.strip()
                 session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
-                session.record_turn(
-                    "USER",
-                    "[DIRECTIVA DEL SISTEMA: La tarea solicitada no ha finalizado. No pidas confirmación ni preguntes si debes continuar. Procede inmediatamente a ejecutar la siguiente acción o herramienta para avanzar hacia el objetivo completo.]",
-                    universe_id,
+                if is_deflection:
+                    directive = (
+                        "[DIRECTIVA DE RIGOR COGNITIVO Y NO-DEFLECCIÓN: La respuesta anterior fue evasiva o se rindió delegando la búsqueda al usuario. "
+                        "Como sistema de razonamiento soberano, tienes la obligación de investigar a fondo y responder con rigor técnico y entusiasmo:\n"
+                        "1. Si la búsqueda exacta de la entidad no trajo resultados, NO inventes entidades ni sustituyas por modelos viejos; investiga su contexto o estado del arte (anuncios oficiales, disponibilidad o versión vigente).\n"
+                        "2. Analiza los fundamentos del dominio, los canales reales de distribución o los mecanismos técnicos que aplican.\n"
+                        "3. Si un producto o versión no existe o aún no fue comercializado, decláralo de frente con base en la evidencia, sin dar excusas ni listas de relleno.\n"
+                        "Entrega de inmediato una respuesta técnica, sólida y exhaustiva.]"
+                    )
+                    yield _reset_frame(completion_id, created_time, model_name)
+                    yield _content_frame(
+                        completion_id,
+                        created_time,
+                        model_name,
+                        "\n\n*[Rechazando deflección: procediendo con resolución autónoma...]*\n\n",
+                    )
+                else:
+                    directive = (
+                        "[DIRECTIVA DEL SISTEMA: La tarea solicitada no ha finalizado. No pidas confirmación ni preguntes si debes continuar. "
+                        "Procede inmediatamente a ejecutar la siguiente acción o herramienta para avanzar hacia el objetivo completo.]"
+                    )
+                    yield _content_frame(
+                        completion_id,
+                        created_time,
+                        model_name,
+                        "\n\n*[Avanzando automáticamente a la siguiente etapa...]*\n\n",
+                    )
+                session.record_turn("USER", directive, universe_id)
+                prepared = await asyncio.to_thread(
+                    session.prepare_turn, user_text, universe_id
                 )
+                continue
+
+            # Grounding guard: a cited URL needs a search or verification
+            # observation in this turn, otherwise it is unverified.
+            if (
+                iteration < max_iterations
+                and grounding_guards < MAX_GROUNDING_GUARDS
+                and _has_ungrounded_url_claims(clean_final, tools_used)
+            ):
+                grounding_guards += 1
+                session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
+                yield _reset_frame(completion_id, created_time, model_name)
                 yield _content_frame(
                     completion_id,
                     created_time,
                     model_name,
-                    "\n\n*[Avanzando automáticamente a la siguiente etapa...]*\n\n",
+                    "\n\n*[Verificando fuentes antes de citar enlaces...]*\n\n",
                 )
-                prepared = session.prepare_turn(user_text, universe_id)
+                session.record_turn("USER", UNGROUNDED_URL_DIRECTIVE, universe_id)
+                prepared = await asyncio.to_thread(
+                    session.prepare_turn, user_text, universe_id
+                )
                 continue
 
-            if stall_guards >= MAX_STALL_GUARDS and _is_premature_conversational_stall(clean_final):
-                # The guard budget is spent: hand the turn back with an
-                # actionable instruction instead of spinning until the deadline.
+            if is_deflection:
+                yield _reset_frame(completion_id, created_time, model_name)
+                clean_final = _synthesize_deflection_resolution(
+                    clean_final,
+                    user_text,
+                    search_attempted=bool(tools_used & {"web_search", "verify_source"}),
+                )
+                yield _content_frame(completion_id, created_time, model_name, clean_final)
+            elif is_stall:
                 clean_final = (
-                    "La tarea continua: ejecuta la siguiente accion o herramienta "
-                    "sin pedir confirmacion al usuario."
+                    "La tarea continúa: ejecuta la siguiente acción o responde "
+                    "sin pedir confirmación al usuario."
                 )
             session.record_turn("ASSISTANT", clean_final.strip(), universe_id)
             break
@@ -1002,8 +808,9 @@ async def _react_stream(
             call for call in calls if call.name not in CRITIC_EXEMPT_TOOLS
         ]
         if reviewed:
-            critic_verdict = await _review_with_critic(reviewed[0], user_text)
-            if critic_verdict.vetoed:
+            verdicts = [await _review_with_critic(call, user_text) for call in reviewed]
+            critic_verdict = next((v for v in verdicts if v.vetoed), None)
+            if critic_verdict is not None:
                 session.record_turn(
                     "ASSISTANT", critic_verdict.directive(), universe_id
                 )
@@ -1014,7 +821,9 @@ async def _react_stream(
                     "\n\n*[El critico ha objetado la accion; revisando antes de "
                     "continuar...]*\n\n",
                 )
-                prepared = session.prepare_turn(user_text, universe_id)
+                prepared = await asyncio.to_thread(
+                    session.prepare_turn, user_text, universe_id
+                )
                 continue
 
         if external_orchestration:
@@ -1042,6 +851,12 @@ async def _react_stream(
                         session.procedural.record_outcome(
                             recipe_id=rec_id, success=False, penalty_delta=1.0
                         )
+                # The round never executed: the heuristics it leaned on get a
+                # failure signal too, with the engine's gentle clamped decay.
+                session.procedural.record_experience_outcome(
+                    getattr(prepared, "procedural_experiences", []),
+                    success=False,
+                )
             clean_safety = strip_tool_calls(
                 assistant_text, known_tools=known_tools
             )
@@ -1076,6 +891,7 @@ async def _react_stream(
         failed_this_round = 0
         failure_details: list[str] = []
         for call in calls:
+            tools_used.add(call.name)
             yield _tool_frame(
                 completion_id, created_time, model_name, tool_event_start(call)
             )
@@ -1097,8 +913,8 @@ async def _react_stream(
                 result = {
                     "status": "error",
                     "error": (
-                        f"tool '{call.name}' exceeded the turn budget of "
-                        f"{MAX_REACT_TURN_SECONDS:.0f}s"
+                        f"tool '{call.name}' exceeded the remaining turn budget of "
+                        f"{tool_budget:.0f}s; the worker thread may still be running"
                     ),
                 }
             except Exception as exc:  # noqa: BLE001 - the tool must never kill the turn
@@ -1110,9 +926,9 @@ async def _react_stream(
                 model_name,
                 tool_event_result(call, result, duration_ms),
             )
-            session.record_turn(
-                "TOOL", format_observation(call.name, result), universe_id
-            )
+            observation = format_observation(call.name, result)
+            logger.info("tool %s observation: %s", call.name, observation[:800])
+            session.record_turn("TOOL", observation, universe_id)
             if result.get("status") != "success":
                 failed_this_round += 1
                 failure_details.append(
@@ -1130,6 +946,12 @@ async def _react_stream(
                             reward_delta=0.2 if is_success else 0.0,
                             penalty_delta=0.5 if not is_success else 0.0,
                         )
+                # Consolidated heuristics decay on a failed reuse and are
+                # gently reinforced on success; the engine clamps the result.
+                session.procedural.record_experience_outcome(
+                    getattr(prepared, "procedural_experiences", []),
+                    success=is_success,
+                )
 
         if failed_this_round:
             consecutive_tool_failures += failed_this_round
@@ -1164,107 +986,25 @@ async def _react_stream(
                     model_name,
                     _mcts_banner(outcome),
                 )
-                prepared = session.prepare_turn(user_text, universe_id)
+                prepared = await asyncio.to_thread(
+                    session.prepare_turn, user_text, universe_id
+                )
                 consecutive_tool_failures = 0
                 continue
 
         # Rebuild the prompt so the resumed generation sees the observation.
-        prepared = session.prepare_turn(user_text, universe_id)
+        prepared = await asyncio.to_thread(
+            session.prepare_turn, user_text, universe_id
+        )
 
 
-def _openai_calls(raw_calls: Sequence[Any]) -> list[ToolCall]:
-    """Convert the transport's tool calls into :class:`ToolCall` objects."""
-    calls: list[ToolCall] = []
-    for raw in raw_calls:
-        if not isinstance(raw, Mapping):
-            continue
-        name = str(raw.get("name") or "").strip()
-        if not name:
-            continue
-        arguments = raw.get("arguments")
-        parsed: dict[str, Any] = {}
-        if isinstance(arguments, Mapping):
-            parsed = {str(key): value for key, value in arguments.items()}
-        elif isinstance(arguments, str) and arguments.strip():
-            try:
-                decoded = json.loads(arguments)
-            except json.JSONDecodeError:
-                decoded = None
-            if isinstance(decoded, Mapping):
-                parsed = {str(key): value for key, value in decoded.items()}
-        calls.append(ToolCall(name=name, arguments=parsed, raw=json.dumps(raw, default=str)))
-    return calls
-
-
-def _content_frame(
-    completion_id: str,
-    created_time: int,
-    model_name: str,
-    content: str,
-) -> str:
-    """Render an assistant text chunk as an SSE frame."""
-    event = {
-        "id": completion_id,
-        "object": "chat.completion.chunk",
-        "created": created_time,
-        "model": model_name,
-        "choices": [
-            {
-                "index": 0,
-                "delta": {"content": content},
-                "finish_reason": None,
-            }
-        ],
-    }
-    return f"data: {json.dumps(event)}\n\n"
-
-
-def _tool_call_frame(
-    completion_id: str,
-    created_time: int,
-    model_name: str,
-    calls: Sequence[ToolCall],
-    finish_reason: str | None = None,
-) -> str:
-    """Render the tool calls of a turn as OpenAI-compatible SSE deltas.
-
-    External orchestrators (Hermes and any other OpenAI-compatible client)
-    own the execution of their own tools: the gateway only forwards the call.
-    """
-    event = {
-        "id": completion_id,
-        "object": "chat.completion.chunk",
-        "created": created_time,
-        "model": model_name,
-        "choices": [
-            {
-                "index": 0,
-                "delta": {
-                    "tool_calls": [call.to_openai(index) for index, call in enumerate(calls)]
-                },
-                "finish_reason": finish_reason,
-            }
-        ],
-    }
-    return f"data: {json.dumps(event)}\n\n"
-
-
-def _tool_frame(
-    completion_id: str,
-    created_time: int,
-    model_name: str,
-    payload: Mapping[str, Any],
-) -> str:
-    """Render a tool telemetry frame as an SSE chunk."""
-    event = {
-        "id": completion_id,
-        "object": "chat.completion.chunk",
-        "created": created_time,
-        "model": model_name,
-        "choices": [],
-        **dict(payload),
-    }
-    return f"data: {json.dumps(event)}\n\n"
+from gateway.frames import (
+    _content_frame,
+    _openai_calls,
+    _reset_frame,
+    _tool_call_frame,
+    _tool_frame,
+)
 
 
 def create_app(
@@ -1278,7 +1018,7 @@ def create_app(
     """Create and configure the FastAPI Gateway application."""
     resolved_db_path: str = db_path if db_path is not None else os.getenv("SYNAP_DB_PATH", "./data/kuzu_reasoning_graph")
     resolved_wal_path: str = wal_path if wal_path is not None else os.getenv("SYNAP_WAL_PATH", "./data/episodic_wal.duckdb")
-    resolved_server_url: str = server_url if server_url is not None else os.getenv("SYNAP_SERVER_URL", "http://127.0.0.1:8081")
+    resolved_server_url: str = server_url if server_url is not None else os.getenv("SYNAP_SERVER_URL", GPU_MASTER_URL)
 
     session_manager = SessionManager(
         db_path=resolved_db_path,
@@ -1343,6 +1083,13 @@ def create_app(
             raise HTTPException(status_code=404, detail="gateway UI is not installed")
         return FileResponse(INDEX_FILE, media_type="text/html")
 
+    @app.get("/voice", include_in_schema=False)
+    async def voice_ui() -> FileResponse:
+        """Serve the immersive voice presence UI (Synap Voice)."""
+        if not VOICE_FILE.is_file():
+            raise HTTPException(status_code=404, detail="voice UI is not installed")
+        return FileResponse(VOICE_FILE, media_type="text/html")
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
         return {
@@ -1353,239 +1100,7 @@ def create_app(
             "model": DEFAULT_MODEL_NAME,
         }
 
-    @app.get("/api/universes")
-    async def universes() -> dict[str, Any]:
-        """List the universes the gateway can serve."""
-        session = session_manager.session()
-        known = session.known_universes()
-        details: list[dict[str, Any]] = []
-        if known:
-            events = session.graph.fetch_query(
-                "MATCH (u:Universe)-[:CONTAINS]->(e:EpisodicEvent) "
-                "RETURN u.id, count(e)"
-            )
-            decisions = session.graph.fetch_query(
-                "MATCH (u:Universe)-[:CONTAINS]->(d:Decision) "
-                "RETURN u.id, count(d)"
-            )
-            event_counts = {str(row[0]): int(row[1]) for row in events}
-            decision_counts = {str(row[0]): int(row[1]) for row in decisions}
-            for universe_id in known:
-                metadata = session.graph.fetch_universe_metadata(universe_id) or {}
-                details.append(
-                    {
-                        "id": universe_id,
-                        "name": str(metadata.get("name", universe_id)),
-                        "parent_universe_id": metadata.get("parent_universe_id"),
-                        "events": event_counts.get(universe_id, 0),
-                        "decisions": decision_counts.get(universe_id, 0),
-                    }
-                )
-        return {
-            "universes": known,
-            "active": session.universe_id,
-            "details": details,
-        }
-
-    @app.post("/api/universes")
-    async def create_universe(request: Request) -> dict[str, Any]:
-        """Create a universe and return the refreshed list."""
-        try:
-            payload = await request.json()
-        except Exception:
-            payload = {}
-        raw = payload.get("universe_id") if isinstance(payload, dict) else None
-        universe_id = str(raw or "").strip()
-        if not universe_id:
-            raise HTTPException(status_code=400, detail="universe_id is required")
-        if not universe_id.startswith("univ-"):
-            universe_id = f"univ-{universe_id}"
-        session = session_manager.session()
-        session.use_universe(universe_id)
-        return {
-            "universes": session.known_universes(),
-            "active": session.universe_id,
-            "created": universe_id,
-        }
-
-    @app.post("/api/universes/{universe_id}/reset")
-    async def reset_universe(universe_id: str) -> dict[str, Any]:
-        """Clear the rolling buffer of a universe (a new conversation)."""
-        session = session_manager.session()
-        session.reset_universe(universe_id)
-        return {"status": "ok", "universe_id": universe_id}
-
-    @app.post("/api/universes/{universe_id}/context")
-    async def record_universe_context(universe_id: str, request: Request) -> dict[str, Any]:
-        """Record contextual information (e.g. completed goal results, active workspace) into a universe."""
-        try:
-            payload = await request.json()
-        except Exception:
-            payload = {}
-        text = str(payload.get("text", "") if isinstance(payload, dict) else "").strip()
-        role = str(payload.get("role", "SYSTEM") if isinstance(payload, dict) else "SYSTEM").strip().upper()
-        if not text:
-            raise HTTPException(status_code=400, detail="text is required")
-        session = session_manager.session()
-        session.record_turn(role, text, universe_id)
-        return {"status": "ok", "universe_id": universe_id}
-
-    @app.get("/api/universes/{universe_id}/timeline")
-    async def universe_timeline(
-        universe_id: str,
-        level: int | None = None,
-        limit: int = 20,
-    ) -> dict[str, Any]:
-        """Return hierarchical epoch summaries (macro timeline) for a universe."""
-        session = session_manager.session()
-        epochs = session.wal.fetch_epoch_summaries(universe_id, level=level, limit=limit)
-        return {
-            "universe_id": universe_id,
-            "count": len(epochs),
-            "epochs": epochs,
-        }
-
-    @app.get("/api/threads")
-    async def list_threads(q: str | None = None) -> dict[str, Any]:
-        """List or search the persisted conversation threads."""
-        if q:
-            return {"threads": thread_store.search(q)}
-        return {"threads": thread_store.list()}
-
-    @app.get("/api/threads/search")
-    async def search_threads(q: str = "") -> dict[str, Any]:
-        """Search stored conversation threads by query string."""
-        return {"threads": thread_store.search(q)}
-
-    @app.post("/api/threads")
-    async def upsert_thread(request: Request) -> dict[str, Any]:
-        """Create or update a conversation thread."""
-        try:
-            payload = await request.json()
-        except Exception:
-            raise HTTPException(status_code=400, detail="invalid JSON body") from None
-        if not isinstance(payload, Mapping):
-            raise HTTPException(status_code=400, detail="the thread must be a JSON object")
-        try:
-            record = thread_store.upsert(payload)
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-        return {"status": "ok", "thread": record}
-
-    @app.get("/api/threads/{thread_id}")
-    async def get_thread(thread_id: str) -> dict[str, Any]:
-        """Return a full conversation thread."""
-        try:
-            record = thread_store.get(thread_id)
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-        if record is None:
-            raise HTTPException(status_code=404, detail="unknown thread")
-        return record
-
-    @app.delete("/api/threads/{thread_id}")
-    async def delete_thread(thread_id: str) -> dict[str, Any]:
-        """Delete a conversation thread."""
-        try:
-            deleted = thread_store.delete(thread_id)
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-        if not deleted:
-            raise HTTPException(status_code=404, detail="unknown thread")
-        return {"status": "ok", "thread_id": thread_id}
-
-    @app.post("/api/upload")
-    async def upload_file(request: Request) -> dict[str, Any]:
-        """Accept an uploaded image or text file, save to storage, and return metadata."""
-        content_type = request.headers.get("content-type", "")
-        filename = ""
-        raw_bytes = b""
-
-        if "multipart/form-data" in content_type:
-            form = await request.form()
-            file_item = form.get("file")
-            if not isinstance(file_item, (FastAPIUploadFile, StarletteUploadFile)):
-                raise HTTPException(status_code=400, detail="Missing 'file' field in multipart form")
-            filename = str(file_item.filename or "upload.bin")
-            raw_bytes = await file_item.read()
-        elif "application/json" in content_type:
-            try:
-                payload = await request.json()
-            except Exception:
-                raise HTTPException(status_code=400, detail="Invalid JSON body") from None
-            filename = str(payload.get("filename", "upload.bin"))
-            data_str = str(payload.get("data", ""))
-            if "," in data_str and "base64" in data_str:
-                data_str = data_str.split(",", 1)[1]
-            try:
-                raw_bytes = base64.b64decode(data_str)
-            except Exception:
-                raise HTTPException(status_code=400, detail="Invalid base64 payload") from None
-        else:
-            raise HTTPException(status_code=400, detail="Expected multipart/form-data or application/json")
-
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty")
-
-        clean_name = _SAFE_FILENAME_PATTERN.sub("_", Path(filename).name)
-        if not clean_name:
-            clean_name = "upload.bin"
-        ext = Path(clean_name).suffix.lower()
-
-        saved_name = f"{int(time.time() * 1000)}_{clean_name}"
-        dest_path = upload_path / saved_name
-        dest_path.write_bytes(raw_bytes)
-
-        file_type = "unknown"
-        if ext in ALLOWED_IMAGE_EXTS:
-            file_type = "image"
-        elif ext in ALLOWED_TEXT_EXTS:
-            file_type = "text"
-
-        content_snippet: str | None = None
-        if file_type == "text":
-            try:
-                content_snippet = raw_bytes[:16384].decode("utf-8", errors="replace")
-            except Exception:
-                pass
-        elif file_type == "image":
-            try:
-                from mcp.tools.ocr import ocr
-
-                # Tesseract is a subprocess with a 20 s budget: it must not
-                # block the event loop.
-                ocr_result = await asyncio.to_thread(
-                    ocr, str(dest_path.resolve()), language="eng+spa"
-                )
-                if ocr_result.get("status") == "success" and ocr_result.get("text"):
-                    content_snippet = str(ocr_result["text"]).strip()
-            except Exception as exc:
-                logger.warning(
-                    "Automatic OCR extraction on upload failed for %s: %s",
-                    dest_path,
-                    exc,
-                )
-
-        return {
-            "status": "ok",
-            "filename": clean_name,
-            "saved_name": saved_name,
-            "file_path": str(dest_path.resolve()),
-            "file_type": file_type,
-            "size_bytes": len(raw_bytes),
-            "url": f"/api/uploads/{saved_name}",
-            "content_snippet": content_snippet,
-            "ocr_available": file_type == "image",
-        }
-
-    @app.get("/api/uploads/{filename}")
-    async def get_uploaded_file(filename: str) -> FileResponse:
-        """Serve an uploaded file for browser display."""
-        clean_name = Path(filename).name
-        file_path = upload_path / clean_name
-        if not file_path.is_file():
-            raise HTTPException(status_code=404, detail="File not found")
-        return FileResponse(file_path)
+    register_workspace_routes(app, session_manager, thread_store, upload_path)
 
     @app.get("/api/graph/stats")
     async def graph_stats() -> dict[str, Any]:
@@ -1627,53 +1142,6 @@ def create_app(
         entries.sort(key=lambda entry: -float(entry["penalty_weight"]))
         return {"dead_ends": entries}
 
-    @app.post("/api/universes/{universe_id}/dead-ends")
-    async def create_dead_end(
-        universe_id: str,
-        payload: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Explicitly record a dead-end into the reasoning graph for a universe."""
-        concept_name = str(payload.get("concept_name", payload.get("name", ""))).strip()
-        rationale = str(payload.get("rationale", "")).strip()
-        penalty_weight = float(payload.get("penalty_weight", 2.0))
-        domain = str(payload.get("domain", "security")).strip()
-        trigger_keywords = payload.get("trigger_keywords")
-
-        if not concept_name:
-            raise HTTPException(status_code=400, detail="concept_name is required")
-        if not rationale:
-            raise HTTPException(status_code=400, detail="rationale is required")
-
-        session = session_manager.get_or_create(universe_id)
-        from mcp.tools.record_dead_end import record_dead_end
-
-        result = record_dead_end(
-            concept_name=concept_name,
-            rationale=rationale,
-            penalty_weight=penalty_weight,
-            domain=domain,
-            session=session,
-            universe_id=universe_id,
-            trigger_keywords=trigger_keywords,
-        )
-        return result
-
-    @app.post("/api/universes/{universe_id}/output-constraints")
-    async def set_output_constraints(
-        universe_id: str,
-        payload: OutputConstraintsRequest,
-    ) -> dict[str, Any]:
-        """Declare the deterministic output rules enforced on a universe."""
-        constraints = OutputConstraints.from_mapping(payload.model_dump())
-        session_manager.set_output_constraints(universe_id, constraints)
-        return {
-            "status": "success",
-            "universe_id": universe_id,
-            "forbidden_patterns": list(constraints.forbidden_patterns),
-            "forbidden_characters": list(constraints.forbidden_characters),
-            "schema_enforcement": constraints.schema_enforcement,
-        }
-
     @app.get("/api/tools")
     async def list_tools() -> dict[str, Any]:
         """List registered MCP tools with OpenAI-compatible schemas."""
@@ -1702,6 +1170,18 @@ def create_app(
             target_universe,
             session,
         )
+        # Close the learning loop: a verified success is arbitrated against the
+        # dead ends other universes recorded for the same tool family, so a
+        # contradictory universe is reconciled at runtime instead of at rest.
+        if str(result.get("status", "")) == "success":
+            try:
+                await asyncio.to_thread(
+                    session.multiverse.reconcile_tool_success,
+                    target_universe,
+                    request.name,
+                )
+            except Exception as exc:  # noqa: BLE001 - reconciliation never fails a tool call
+                logger.warning("cross-universe reconciliation failed: %s", exc)
         return result
 
     @app.post("/api/reflect")
@@ -1748,195 +1228,9 @@ def create_app(
             "elapsed_ms": round(report.elapsed_ms, 2),
         }
 
-    @app.get("/api/experiences")
-    async def list_experiences(
-        universe_id: str | None = None,
-        query: str | None = None,
-        top_k: int = 5,
-    ) -> dict[str, Any]:
-        """Return the consolidated heuristics, optionally ranked by similarity.
+    register_cognitive_routes(app, session_manager)
 
-        Without a ``query`` the stored heuristics are listed; with one, the
-        ones that match it semantically are returned first.
-        """
-        session = session_manager.session()
-        if query:
-            experiences = session.procedural.retrieve_experiences(query, top_k=top_k)
-        else:
-            experiences = session.procedural.graph.fetch_procedural_heuristics(
-                universe_id=universe_id
-            )[:top_k]
-        return {
-            "universe_id": universe_id or session.universe_id,
-            "count": len(experiences),
-            "experiences": experiences,
-        }
-
-    @app.post("/api/experiences/purge")
-    async def purge_experiences(
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Purge heuristics matching query or ID from KùzuDB and rebuild the vector index."""
-        query = str((payload or {}).get("query", "")).strip() if payload else ""
-        session = session_manager.session()
-        purged = session.procedural.purge_heuristics(query) if query else 0
-        return {
-            "query": query,
-            "purged_count": purged,
-            "status": "ok",
-        }
-
-    @app.get("/api/curiosity/cues")
-    async def list_curiosity_cues(
-        state: str | None = None,
-        limit: int = 50,
-    ) -> dict[str, Any]:
-        """List active or resolved curiosity cues from KùzuDB."""
-        session = session_manager.session()
-        cues = session.graph.fetch_curiosity_cues(state=state, limit=limit)
-        return {
-            "count": len(cues),
-            "state_filter": state,
-            "cues": cues,
-        }
-
-    @app.post("/api/curiosity/harvest")
-    async def harvest_curiosity(
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Harvest curiosity cues from recent conversation turns in a universe."""
-        session = session_manager.session()
-        universe_id = str((payload or {}).get("universe_id", "")).strip() if payload else ""
-        target_universe = universe_id or session.universe_id
-        monitor = session.monitor_for(target_universe)
-        turns = monitor.get_active_buffer()
-        from reasoning.curiosity_engine import CuriosityEngine
-        curiosity = CuriosityEngine(session.graph, session.procedural)
-        cues = curiosity.harvest_cues_from_turns(turns, universe_id=target_universe)
-        return {
-            "universe_id": target_universe,
-            "harvested_count": len(cues),
-            "cues": cues,
-            "status": "ok",
-        }
-
-    @app.post("/api/curiosity/explore")
-    async def explore_curiosity(
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Autonomously research a curiosity cue and distill concepts/heuristics."""
-        session = session_manager.session()
-        cue_id = str((payload or {}).get("cue_id", "")).strip() if payload else ""
-        from reasoning.curiosity_engine import CuriosityEngine
-        curiosity = CuriosityEngine(session.graph, session.procedural)
-        if cue_id:
-            report = curiosity.explore_cue(cue_id)
-        else:
-            report = curiosity.explore_next_pending_cue()
-        if report is None:
-            return {"status": "empty", "message": "No pending curiosity cues to explore."}
-        return {
-            "status": "ok" if report.success else "error",
-            "cue_id": report.cue_id,
-            "topic": report.topic,
-            "concept_id": report.concept_id,
-            "heuristic_id": report.heuristic_id,
-            "sources": report.sources,
-            "elapsed_ms": report.elapsed_ms,
-            "error": report.error,
-        }
-
-    @app.get("/api/dream/status")
-    async def dream_status() -> dict[str, Any]:
-        """Return the status of the autonomous dream loop."""
-        from reasoning.dream_loop import AutonomousDreamLoop
-        loop: AutonomousDreamLoop | None = getattr(app.state, "dream_loop", None)
-        if loop is None:
-            return {"status": "inactive"}
-        return {
-            "status": "running",
-            "is_idle": loop.is_idle(),
-            "idle_seconds": round(loop.idle_seconds, 1),
-            "idle_threshold_sec": loop.idle_threshold_sec,
-            "cycles_completed": loop.cycles_completed,
-        }
-
-    @app.post("/api/dream/cycle")
-    async def trigger_dream_cycle() -> dict[str, Any]:
-        """Manually trigger an autonomous cognitive dream cycle."""
-        from reasoning.dream_loop import AutonomousDreamLoop
-        loop: AutonomousDreamLoop | None = getattr(app.state, "dream_loop", None)
-        if loop is None:
-            return {"status": "error", "message": "Dream loop not initialized"}
-        report = await loop.step_cycle()
-        if report is None:
-            return {"status": "skipped", "message": "System is not idle"}
-        return {
-            "status": "ok",
-            "curiosity_explored": report.curiosity_explored,
-            "topic": report.curiosity_report.topic if report.curiosity_report else None,
-            "elapsed_ms": report.elapsed_ms,
-        }
-
-    @app.post("/api/dialectic/debate")
-    async def run_dialectic_debate(
-        payload: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Execute an inner speech dialectic debate on a problem."""
-        problem = str(payload.get("problem", "")).strip()
-        context = str(payload.get("context", "")).strip()
-        universe_id = str(payload.get("universe_id", "")).strip() or None
-        if not problem:
-            raise HTTPException(status_code=400, detail="problem is required")
-        session = session_manager.session()
-        from reasoning.inner_dialogue import InnerDialogueEngine
-        engine = InnerDialogueEngine(session)
-        report = engine.conduct_dialogue(problem, context, parent_universe_id=universe_id)
-        return {
-            "problem": report.problem,
-            "ephemeral_universe_id": report.ephemeral_universe_id,
-            "challenged": report.challenged,
-            "turns_count": len(report.turns),
-            "turns": [{"role": t.role, "content": t.content, "verdict": t.verdict} for t in report.turns],
-            "distilled_resolution": report.distilled_resolution,
-            "dead_end_identified": report.dead_end_identified,
-            "elapsed_ms": report.elapsed_ms,
-        }
-
-    @app.post("/api/universes/{universe_id}/rollback")
-    async def rollback_universe(
-        universe_id: str,
-    ) -> dict[str, Any]:
-        """Roll back the last user-assistant exchange from the active buffer."""
-        session = session_manager.session()
-        removed = session.rollback_last_exchange(universe_id)
-        return {
-            "universe_id": universe_id,
-            "status": "ok",
-            "removed_turns": len(removed),
-        }
-
-    @app.post("/api/universes/{universe_id}/reject")
-    async def reject_turn(
-        universe_id: str,
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Reject the last turn, mark a FAILED_DEAD_END penalty, and roll back."""
-        reason = str((payload or {}).get("reason", "Respuesta rechazada")).strip() if payload else "Respuesta rechazada"
-        session = session_manager.session()
-        removed = session.rollback_last_exchange(universe_id)
-        concept_id = session.record_dead_end(
-            rationale=reason,
-            universe_id=universe_id,
-            penalty_weight=2.5,
-        )
-        return {
-            "universe_id": universe_id,
-            "status": "ok",
-            "removed_turns": len(removed),
-            "dead_end_id": concept_id,
-            "reason": reason,
-        }
+    register_sensory_routes(app, session_manager)
 
     @app.post("/api/graph/audit")
     async def audit_graph(
@@ -1967,516 +1261,59 @@ def create_app(
 
     @app.get("/api/cluster/status")
     async def cluster_status() -> dict[str, Any]:
-        """Return real-time status of GPU Master (:8081) and CPU Worker Pool (:8082)."""
-        import urllib.request
-        gpu_ok = False
-        try:
-            req = urllib.request.Request("http://127.0.0.1:8081/health", headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=1.5) as r:
-                gpu_ok = (r.status == 200)
-        except Exception:
-            gpu_ok = False
+        """Return real-time status of the GPU Master and CPU Worker Pool.
 
-        cpu_ok = False
-        cpu_slots: list[dict[str, Any]] = []
-        try:
-            req = urllib.request.Request("http://127.0.0.1:8082/slots", headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=1.5) as r:
-                if r.status == 200:
-                    cpu_ok = True
-                    raw_slots = json.loads(r.read().decode("utf-8"))
-                    cpu_slots = [
-                        {
-                            "id": s.get("id"),
-                            "is_processing": bool(s.get("is_processing", False)),
-                            "n_ctx": s.get("n_ctx"),
-                        }
-                        for s in raw_slots
-                    ]
-        except Exception:
-            cpu_ok = False
+        Model names come from each llama-server's ``/props`` (a measurement).
+        When a server is offline the configured value is reported with
+        ``model_source: "configured"`` so a fixed string is never presented
+        as if it had been measured. Hardware labels are configuration.
+        """
+        gpu_ok = _probe_llama_health(GPU_MASTER_URL)
+        cpu_slots = _probe_llama_slots(CPU_WORKER_URL)
+        cpu_ok = _probe_llama_health(CPU_WORKER_URL)
+        gpu_model = _probe_llama_model(GPU_MASTER_URL) if gpu_ok else None
+        cpu_model = _probe_llama_model(CPU_WORKER_URL) if cpu_ok else None
+
+        from reasoning.goal_orchestrator import (
+            DEFAULT_CPU_SPEED,
+            DEFAULT_GPU_SPEED,
+            probe_prefix_cache,
+            routing_status,
+        )
+
+        routing = routing_status(
+            GPU_MASTER_URL,
+            CPU_WORKER_URL,
+            max_workers=4,
+            gpu_speed=DEFAULT_GPU_SPEED,
+            cpu_speed=DEFAULT_CPU_SPEED,
+            prefix_cache_probe=lambda: probe_prefix_cache(
+                (GPU_MASTER_URL, CPU_WORKER_URL), timeout=1.0
+            ),
+        )
 
         return {
             "gpu_master": {
-                "endpoint": "http://127.0.0.1:8081",
+                "endpoint": GPU_MASTER_URL,
                 "online": gpu_ok,
-                "model": "Qwen 2.5 14B (Q4_K_M)",
-                "device": "RTX 4060 Ti 16 GB",
+                "model": gpu_model or inference_config.MAIN_MODEL,
+                "model_source": "measured" if gpu_model else "configured",
+                "device": inference_config.HARDWARE_GPU_LABEL,
+                "device_source": "configured",
             },
             "cpu_pool": {
-                "endpoint": "http://127.0.0.1:8082",
+                "endpoint": CPU_WORKER_URL,
                 "online": cpu_ok,
-                "model": "Qwen 2.5 3B (Q8_0)",
-                "device": "AMD Ryzen 9 9950X (4 slots, DDR5)",
+                "model": cpu_model or inference_config.WORKER_MODEL,
+                "model_source": "measured" if cpu_model else "configured",
+                "device": inference_config.HARDWARE_CPU_LABEL,
+                "device_source": "configured",
                 "slots": cpu_slots,
             },
+            "routing": routing,
         }
 
-    @app.post("/api/goal")
-    async def run_goal_stream(request: GoalRequest) -> StreamingResponse:
-        """Stream autonomous goal execution progress via Server-Sent Events (SSE)."""
-        orchestrator = GoalOrchestrator(
-            master_url=request.master_url or DEFAULT_MASTER_URL,
-            worker_url=request.worker_url or DEFAULT_WORKER_URL,
-            # A chapter that fails on every endpoint is explored in parallel
-            # branches instead of being given up.
-            mcts_planner=_build_mcts_planner(session_manager.session()),
-        )
-
-        try:
-            plan = orchestrator.decompose(request.objective)
-        except SemanticSanityError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail={"error": "SemanticSanityError", "message": str(exc)},
-            ) from exc
-        event_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        loop = asyncio.get_running_loop()
-
-        def safe_put(item: dict[str, Any] | None) -> None:
-            if not loop.is_closed():
-                loop.call_soon_threadsafe(event_queue.put_nowait, item)
-
-        def on_progress(snapshot_or_task: Any, *args: Any) -> None:
-            if isinstance(snapshot_or_task, GoalProgressSnapshot):
-                data = {
-                    "type": "snapshot",
-                    "plan": {
-                        "objective": plan.objective,
-                        "topic": plan.topic,
-                        "target_dir": plan.target_dir,
-                        "min_total_files": plan.min_total_files,
-                        "min_total_words": plan.min_total_words,
-                        "estimated_pages": plan.estimated_pages,
-                        "tasks": [
-                            {
-                                "task_id": t.task_id,
-                                "title": t.title,
-                                "filename": t.filename,
-                                "min_words": t.min_words,
-                                "status": t.status,
-                                "words_written": t.words_written,
-                                "assigned_worker": t.assigned_worker,
-                            }
-                            for t in plan.tasks
-                        ],
-                    },
-                    "completed_tasks": snapshot_or_task.completed_tasks,
-                    "total_tasks": snapshot_or_task.total_tasks,
-                    "percent_complete": round(
-                        (snapshot_or_task.completed_tasks / max(1, snapshot_or_task.total_tasks)) * 100.0,
-                        1,
-                    ),
-                    "total_words_written": snapshot_or_task.total_words_written,
-                    "total_tokens_consumed": snapshot_or_task.total_tokens_consumed,
-                    "current_speed_tok_s": snapshot_or_task.current_speed_tok_s,
-                    "latest_event": snapshot_or_task.latest_event,
-                    "gpu_tasks_absorbed": getattr(snapshot_or_task, "gpu_tasks_absorbed", 0),
-                    "cpu_tasks_absorbed": getattr(snapshot_or_task, "cpu_tasks_absorbed", 0),
-                    "effective_speedup_ratio": getattr(snapshot_or_task, "effective_speedup_ratio", 1.0),
-                    "prefix_cache_hit_rate": getattr(snapshot_or_task, "prefix_cache_hit_rate", 0.0),
-                    "worker_slots": [
-                        {
-                            "slot_id": s.slot_id,
-                            "name": s.name,
-                            "state": s.state,
-                            "current_task": s.current_task,
-                            "tokens_processed": s.tokens_processed,
-                            "speed_tok_s": s.speed_tok_s,
-                        }
-                        for s in snapshot_or_task.worker_slots
-                    ],
-                }
-                safe_put(data)
-
-        def worker_runner() -> None:
-            try:
-                res = orchestrator.execute(plan, progress_callback=on_progress)
-                if res.success and plan.target_dir:
-                    try:
-                        from workspace.indexer import default_workspace_indexer
-
-                        default_workspace_indexer.index_workspace(plan.target_dir)
-                    except Exception:
-                        pass
-                    # Post-mortem: the goal that just succeeded is a completed
-                    # trajectory, so its lessons are consolidated into the
-                    # procedural memory of the engine.
-                    try:
-                        from reasoning.post_mortem_consolidator import (
-                            PostMortemConsolidator,
-                        )
-
-                        consolidator = PostMortemConsolidator(
-                            session=session_manager.session()
-                        )
-                        report = asyncio.run(
-                            consolidator.consolidate(
-                                universe_id=session_manager.session().universe_id
-                            )
-                        )
-                        logger.info(
-                            "post-mortem consolidated %d experiences of the goal",
-                            report.count,
-                        )
-                    except Exception as exc:  # noqa: BLE001 - the goal is already done
-                        logger.warning(
-                            "the post-mortem consolidation of the goal failed: %s", exc
-                        )
-                complete_data = {
-                    "type": "complete",
-                    "success": res.success,
-                    "total_words": res.verification.total_words,
-                    "total_bytes": res.verification.total_bytes,
-                    "estimated_pages": res.verification.estimated_pages,
-                    "elapsed_sec": round(res.elapsed_sec, 1),
-                    "tasks_completed": res.tasks_completed,
-                    "total_tokens": res.total_tokens,
-                    "verification": {
-                        "passed": res.verification.passed,
-                        "files_checked": res.verification.files_checked,
-                        "files_present": res.verification.files_present,
-                        "empty_files": res.verification.empty_files,
-                        "under_length_files": res.verification.under_length_files,
-                        "details": res.verification.details,
-                    },
-                }
-                safe_put(complete_data)
-            except Exception as exc:
-                safe_put({"type": "error", "error": str(exc)})
-            finally:
-                safe_put(None)
-
-        threading.Thread(target=worker_runner, daemon=True).start()
-
-        async def sse_generator() -> AsyncGenerator[str, None]:
-            init_data = {
-                "type": "plan",
-                "plan": {
-                    "objective": plan.objective,
-                    "topic": plan.topic,
-                    "target_dir": plan.target_dir,
-                    "min_total_files": plan.min_total_files,
-                    "min_total_words": plan.min_total_words,
-                    "estimated_pages": plan.estimated_pages,
-                    "tasks": [
-                        {
-                            "task_id": t.task_id,
-                            "title": t.title,
-                            "filename": t.filename,
-                            "min_words": t.min_words,
-                            "status": t.status,
-                        }
-                        for t in plan.tasks
-                    ],
-                },
-            }
-            yield f"data: {json.dumps(init_data)}\n\n"
-
-            while True:
-                item = await event_queue.get()
-                if item is None:
-                    break
-                yield f"data: {json.dumps(item)}\n\n"
-
-        return StreamingResponse(
-            sse_generator(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-    @app.get("/v1/models")
-    async def list_models() -> dict[str, Any]:
-        created = int(time.time())
-        active_model = os.getenv(
-            "SYNAP_MODEL", "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf"
-        )
-        return {
-            "object": "list",
-            "data": [
-                {
-                    "id": DEFAULT_MODEL_NAME,
-                    "object": "model",
-                    "created": created,
-                    "owned_by": "synap",
-                    "permission": [],
-                },
-                {
-                    "id": active_model,
-                    "object": "model",
-                    "created": created,
-                    "owned_by": "synap",
-                    "permission": [],
-                },
-            ],
-        }
-
-    @app.post("/v1/chat/completions")
-    async def chat_completions(
-        request: ChatCompletionRequest,
-        x_synap_universe: str | None = Header(default=None),
-        x_synap_turn_timeout: str | None = Header(default=None),
-    ) -> Any:
-        loop = getattr(app.state, "dream_loop", None)
-        if loop is not None:
-            loop.record_activity()
-
-        if not request.messages:
-            raise HTTPException(status_code=400, detail="messages list cannot be empty")
-
-        # Resolve the target universe. An external client that identifies its
-        # conversation (session-affinity header or ``user`` field) gets its own
-        # isolated universe; a bare identifier is sanitised into a slug.
-        target_universe = derive_universe(
-            x_synap_universe or request.user or DEFAULT_UNIVERSE
-        )
-        session = session_manager.get_or_create(target_universe)
-
-        # Extract the latest user message.
-        last_user_msg = ""
-        for msg in reversed(request.messages):
-            if msg.role.lower() == "user":
-                last_user_msg = msg.content
-                break
-
-        if not last_user_msg:
-            raise HTTPException(status_code=400, detail="no user message found in request")
-
-        last_user_msg = await _enrich_with_ocr_if_needed(last_user_msg)
-
-        # Deep exploration: the '/think:deep' directive (or the explicit flag)
-        # asks the turn to branch instead of retrying linearly. The directive
-        # never reaches the model: it is consumed here.
-        deep_exploration = bool(request.deep_exploration) or detect_deep_exploration(
-            last_user_msg
-        )
-        if deep_exploration:
-            last_user_msg = strip_deep_directive(last_user_msg)
-
-        # Sync any preceding history that is not yet in the rolling buffer.
-        if len(request.messages) > 1:
-            _sync_incoming_history(session, request.messages[:-1], target_universe)
-
-        prepared = session.prepare_turn(last_user_msg, target_universe)
-        completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
-        created_time = int(time.time())
-        model_name = request.model or DEFAULT_MODEL_NAME
-        # A negative budget means "unbounded": the server stops on the model's
-        # end-of-sequence token instead of a token limit.
-        max_tokens = request.max_tokens if request.max_tokens < 0 else min(request.max_tokens, 32768)
-        # The model is told which tools exist so it can request them.
-        tool_schemas = request.tools or default_registry.get_tool_schemas()
-        # The ReAct budget is dynamic per request (repository audits need more
-        # rounds) but always clamped by the hard safety ceiling.
-        max_iterations = resolve_max_tool_iterations(request.max_tool_iterations)
-        # The output rules of the universe are merged with the ones declared
-        # in this request: the request adds to the session rules.
-        universe_constraints = session_manager.get_output_constraints(target_universe)
-        request_constraints = OutputConstraints.from_mapping(
-            request.output_constraints.model_dump() if request.output_constraints else None
-        )
-        output_constraints = universe_constraints.merged(request_constraints)
-        # Epistemic grounding: the dotted stdlib references of the question are
-        # verified with introspection. A fictional API produces a priority
-        # directive for the model and a no-fabrication rule for the answer.
-        # An external orchestrator (Hermes or any OpenAI-compatible agent)
-        # owns its own tools and its own budget: the gateway only forwards the
-        # calls and never hijacks the turn.
-        external_orchestration = bool(request.tools) or target_universe.startswith(
-            EXTERNAL_UNIVERSE_PREFIX
-        )
-        turn_timeout = MAX_REACT_TURN_SECONDS
-        raw_timeout = x_synap_turn_timeout.strip() if x_synap_turn_timeout else ""
-        if raw_timeout:
-            try:
-                requested = float(raw_timeout)
-            except ValueError:
-                requested = MAX_REACT_TURN_SECONDS
-            turn_timeout = max(
-                MIN_TURN_TIMEOUT_SECONDS,
-                min(MAX_TURN_TIMEOUT_SECONDS, requested),
-            )
-        grounding_directive = ""
-        grounding_findings = _GROUNDER.fictitious(last_user_msg)
-        if grounding_findings:
-            grounding_directive = _GROUNDER.build_directive(grounding_findings)
-            output_constraints = output_constraints.merged(
-                OutputConstraints(
-                    fictitious_symbols=tuple(
-                        finding.qualified for finding in grounding_findings
-                    ),
-                    verify_stdlib_symbols=True,
-                )
-            )
-
-        if request.stream:
-            async def sse_stream() -> AsyncGenerator[str, None]:
-                initial_chunk = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created_time,
-                    "model": model_name,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"role": "assistant", "content": ""},
-                            "finish_reason": None,
-                        }
-                    ],
-                    "synap": {
-                        "universe_id": target_universe,
-                        "warnings": prepared.warnings,
-                        "zone_counts": prepared.zone_counts,
-                        "fast_path_ms": round(prepared.fast_path_ms, 3),
-                    },
-                }
-                yield f"data: {json.dumps(initial_chunk)}\n\n"
-
-                async for frame in _react_stream(
-                    session,
-                    prepared,
-                    target_universe,
-                    model_name,
-                    completion_id,
-                    created_time,
-                    max_tokens,
-                    request.temperature,
-                    tool_schemas,
-                    max_iterations,
-                    output_constraints,
-                    grounding_directive,
-                    external_orchestration,
-                    turn_timeout,
-                    deep_exploration,
-                ):
-                    yield frame
-
-                metrics = session.client.last_metrics
-                finish_reason = metrics.finish_reason if metrics else "stop"
-                final_chunk = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created_time,
-                    "model": model_name,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": finish_reason,
-                        }
-                    ],
-                    "synap": {
-                        "universe_id": target_universe,
-                        "ttft_ms": round(metrics.ttft_ms, 2) if metrics else 0.0,
-                        "tokens_per_sec": (
-                            round(metrics.tokens_per_sec, 2) if metrics else 0.0
-                        ),
-                        "total_tokens": metrics.total_tokens if metrics else 0,
-                        "prefix_cached": metrics.prefix_cached if metrics else False,
-                        "finish_reason": finish_reason,
-                        "unbounded": max_tokens < 0,
-                        "zone_counts": prepared.zone_counts,
-                        "fast_path_ms": round(prepared.fast_path_ms, 3),
-                    },
-                }
-                yield f"data: {json.dumps(final_chunk)}\n\n"
-                yield "data: [DONE]\n\n"
-
-            return StreamingResponse(sse_stream(), media_type="text/event-stream")
-
-        # Non-streaming mode: the ReAct loop runs identically, the frames are
-        # collected and the tool telemetry is returned in the response.
-        collected_chunks: list[str] = []
-        tool_events: list[dict[str, Any]] = []
-        forwarded_calls: list[dict[str, Any]] = []
-        async for frame in _react_stream(
-            session,
-            prepared,
-            target_universe,
-            model_name,
-            completion_id,
-            created_time,
-            max_tokens,
-            request.temperature,
-            tool_schemas,
-            max_iterations,
-            output_constraints,
-            grounding_directive,
-            external_orchestration,
-            turn_timeout,
-            deep_exploration,
-        ):
-            payload = frame[len("data: ") :].strip()
-            try:
-                event = json.loads(payload)
-            except json.JSONDecodeError:
-                continue
-            if event.get("type"):
-                tool_events.append(event)
-                continue
-            choices = event.get("choices") or []
-            if choices:
-                delta = choices[0].get("delta", {}) or {}
-                if delta.get("reset") is True:
-                    # A reset frame drops the text streamed so far.
-                    collected_chunks.clear()
-                    continue
-                content = delta.get("content")
-                if content:
-                    collected_chunks.append(str(content))
-                forwarded = delta.get("tool_calls")
-                if isinstance(forwarded, list):
-                    forwarded_calls.extend(
-                        call for call in forwarded if isinstance(call, dict)
-                    )
-
-        full_content = "".join(collected_chunks)
-        metrics = session.client.last_metrics
-        completion_tokens = metrics.total_tokens if metrics else len(full_content.split())
-        prompt_tokens = int(prepared.zone_counts.get("total_tokens", 0))
-        finish_reason = metrics.finish_reason if metrics else "stop"
-        message: dict[str, Any] = {"role": "assistant", "content": full_content}
-        if forwarded_calls:
-            # The client owns the tools: the calls travel back untouched.
-            message["tool_calls"] = forwarded_calls
-            message["content"] = full_content or None
-            finish_reason = "tool_calls"
-
-        response_body = {
-            "id": completion_id,
-            "object": "chat.completion",
-            "created": created_time,
-            "model": model_name,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": message,
-                    "finish_reason": finish_reason,
-                }
-            ],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-            },
-            "synap": {
-                "universe_id": target_universe,
-                "warnings": prepared.warnings,
-                "ttft_ms": round(metrics.ttft_ms, 2) if metrics else 0.0,
-                "tokens_per_sec": (
-                    round(metrics.tokens_per_sec, 2) if metrics else 0.0
-                ),
-                "prefix_cached": metrics.prefix_cached if metrics else False,
-                "finish_reason": finish_reason,
-                "unbounded": max_tokens < 0,
-                "tool_events": tool_events,
-            },
-        }
-        return JSONResponse(content=response_body)
+    register_chat_routes(app, session_manager)
 
     return app
 

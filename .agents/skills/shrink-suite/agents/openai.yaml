@@ -1,0 +1,4 @@
+interface:
+  display_name: "Shrink Suite"
+  short_description: "Find redundant tests without losing any killed mutant"
+  default_prompt: "Use $shrink-suite to show which tests overlap and which are essential."

@@ -13,6 +13,11 @@ synapse that has not co-activated decays purely exponentially. This keeps the
 cycle stable -- an unconditional bonus would saturate every edge at 1.0 after
 a handful of cycles -- and lets stale synapses fall below the prune
 threshold, which is what the compaction pass collects.
+
+The previous ``co_occurrences`` counts (the baseline the gate compares
+against) are kept per universe and persisted through the graph store, so a
+restarted process still knows which pairs co-activated since its last cycle
+and interleaved universes never overwrite each other's baseline.
 """
 
 from __future__ import annotations
@@ -21,7 +26,8 @@ import math
 import threading
 from typing import Any, Final, Mapping
 
-from storage.kuzu_graph import KuzuGraphEngine
+from storage.graph.penalty import clamp
+from storage.ports import GraphStore
 
 __all__ = ["HebbianDecayEngine", "updated_weight", "MS_PER_HOUR"]
 
@@ -61,7 +67,7 @@ class HebbianDecayEngine:
 
     def __init__(
         self,
-        kuzu_engine: KuzuGraphEngine,
+        kuzu_engine: GraphStore,
         default_lambda: float = 0.015,
         alpha: float = 0.12,
         prune_threshold: float = 0.01,
@@ -77,10 +83,50 @@ class HebbianDecayEngine:
         self.alpha = alpha
         self.prune_threshold = prune_threshold
         self._lock = threading.Lock()
-        self._co_occurrence_baseline: dict[tuple[str, str, str], int] = {}
+        self._co_occurrence_baseline: dict[str, dict[tuple[str, str], int]] = {}
         self.cycles_run = 0
         self.edges_updated = 0
         self.edges_pruned = 0
+
+    def _baseline_for(self, universe_id: str) -> dict[tuple[str, str], int]:
+        """Return the baseline of one universe, loading it once on demand."""
+        if universe_id not in self._co_occurrence_baseline:
+            self._co_occurrence_baseline[universe_id] = self._load_baseline(
+                universe_id
+            )
+        return self._co_occurrence_baseline[universe_id]
+
+    def _load_baseline(self, universe_id: str) -> dict[tuple[str, str], int]:
+        """Read the persisted baseline, tolerating a missing or corrupt one."""
+        loader = getattr(self.kuzu_engine, "load_hebbian_baseline", None)
+        if loader is None:
+            return {}
+        try:
+            persisted = loader(universe_id)
+        except Exception:
+            return {}
+        if not isinstance(persisted, Mapping):
+            return {}
+        baseline: dict[tuple[str, str], int] = {}
+        for key, count in persisted.items():
+            try:
+                source, target = key
+                baseline[(str(source), str(target))] = int(count)
+            except (TypeError, ValueError):
+                continue
+        return baseline
+
+    def _persist_baseline(
+        self, universe_id: str, baseline: Mapping[tuple[str, str], int]
+    ) -> None:
+        """Write the baseline back, best effort: it never stops the cycle."""
+        saver = getattr(self.kuzu_engine, "save_hebbian_baseline", None)
+        if saver is None:
+            return
+        try:
+            saver(universe_id, baseline)
+        except Exception:
+            return
 
     def decay_cycle(self, universe_id: str, current_time: int) -> dict[str, int]:
         """Run one decay + compaction cycle over a universe's correlation edges.
@@ -89,16 +135,17 @@ class HebbianDecayEngine:
         """
         with self._lock:
             edges = self.kuzu_engine.fetch_correlation_edges(universe_id)
+            baseline = self._baseline_for(universe_id)
             updates: list[dict[str, Any]] = []
             pruned: list[tuple[str, str]] = []
-            observed: dict[tuple[str, str, str], int] = {}
+            observed: dict[tuple[str, str], int] = {}
             for edge in edges:
                 source_id = str(edge["source_id"])
                 target_id = str(edge["target_id"])
-                key = (universe_id, source_id, target_id)
+                key = (source_id, target_id)
                 co_occurrences = int(edge["co_occurrences"])
-                baseline = self._co_occurrence_baseline.get(key)
-                reinforced = baseline is not None and co_occurrences > baseline
+                previous = baseline.get(key)
+                reinforced = previous is not None and co_occurrences > previous
                 observed[key] = co_occurrences
 
                 last = int(edge["last_co_activation"])
@@ -118,7 +165,7 @@ class HebbianDecayEngine:
                 if raw < self.prune_threshold:
                     pruned.append((source_id, target_id))
                     continue
-                bounded = min(MAX_EDGE_WEIGHT, max(MIN_EDGE_WEIGHT, raw))
+                bounded = clamp(raw, MIN_EDGE_WEIGHT, MAX_EDGE_WEIGHT)
                 updates.append(
                     {
                         "source_id": source_id,
@@ -132,7 +179,8 @@ class HebbianDecayEngine:
             prune_count = (
                 self.kuzu_engine.delete_correlation_edges(pruned) if pruned else 0
             )
-            self._co_occurrence_baseline = observed
+            self._co_occurrence_baseline[universe_id] = observed
+            self._persist_baseline(universe_id, observed)
 
             self.cycles_run += 1
             self.edges_updated += updated

@@ -378,13 +378,13 @@ def test_cli_start_stop_restart() -> None:
     check("unknown target: 'bogus'" in bad_res.output, "error message must report unknown target")
 
     # 3. Invocation with mocks
-    with patch("cli.main._server_start") as mock_srv_start, \
-         patch("cli.main._worker_start") as mock_wrk_start, \
-         patch("cli.main._gateway_start", return_value=True) as mock_gw_start, \
-         patch("cli.main._render_status") as mock_status, \
-         patch("cli.main._server_stop") as mock_srv_stop, \
-         patch("cli.main._worker_stop") as mock_wrk_stop, \
-         patch("cli.main._gateway_stop") as mock_gw_stop:
+    with patch("cli.commands.service._server_start") as mock_srv_start, \
+         patch("cli.commands.service._worker_start") as mock_wrk_start, \
+         patch("cli.commands.service._gateway_start", return_value=True) as mock_gw_start, \
+         patch("cli.commands.service._render_status") as mock_status, \
+         patch("cli.commands.service._server_stop") as mock_srv_stop, \
+         patch("cli.commands.service._worker_stop") as mock_wrk_stop, \
+         patch("cli.commands.service._gateway_stop") as mock_gw_stop:
 
         # start gateway
         res_gw = runner.invoke(app, ["start", "gateway", "--api-port", "8005"])
@@ -448,10 +448,10 @@ def test_cli_slash_commands() -> None:
         "/think ¿cómo optimizar el grafo?",
         "/exit",
     ]
-    with patch("cli.main.read_user_input", side_effect=inputs), \
-         patch("cli.main._execute_host_command") as mock_exec, \
-         patch("cli.main._stream_gateway_turn") as mock_stream, \
-         patch("cli.main._consolidate_via_gateway"):
+    with patch("cli.commands.chat.read_user_input", side_effect=inputs), \
+         patch("cli.commands.chat._execute_host_command") as mock_exec, \
+         patch("cli.commands.chat._stream_gateway_turn") as mock_stream, \
+         patch("cli.commands.chat._consolidate_via_gateway"):
 
         _run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
 
@@ -464,8 +464,8 @@ def test_cli_slash_commands() -> None:
         check(call_kwargs[1].get("deep_exploration") is True, "must pass deep_exploration=True")
 
     # 4. Test /abort exits without calling consolidation
-    with patch("cli.main.read_user_input", side_effect=["/abort"]), \
-         patch("cli.main._consolidate_via_gateway") as mock_consolidate:
+    with patch("cli.commands.chat.read_user_input", side_effect=["/abort"]), \
+         patch("cli.commands.chat._consolidate_via_gateway") as mock_consolidate:
         _run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
         check(not mock_consolidate.called, "/abort must NOT call consolidation")
 
@@ -476,11 +476,250 @@ def test_cli_slash_commands() -> None:
         "/reject sugerir mutex entre cpu y gpu",
         "/abort",
     ]
-    with patch("cli.main.read_user_input", side_effect=purge_inputs), \
-         patch("cli.main._gateway_json", return_value={"removed_turns": 2, "purged_count": 1}) as mock_gw_json:
+    with patch("cli.commands.chat.read_user_input", side_effect=purge_inputs), \
+         patch("cli.commands.chat._gateway_json", return_value={"removed_turns": 2, "purged_count": 1}) as mock_gw_json:
         _run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
         check(mock_gw_json.called, "_gateway_json must be called for /purge and /reject")
 
+
+
+# -- REPL command parity ------------------------------------------------
+
+
+class _ParityProcedural:
+    def purge_heuristics(self, _target: str) -> int:
+        return 0
+
+
+class _ParityGraph:
+    def fetch_curiosity_cues(self, limit: int = 20) -> list[dict[str, Any]]:
+        return []
+
+
+class _ParityMonitor:
+    def get_active_buffer(self) -> list[Any]:
+        return []
+
+
+class _ParitySession:
+    """The subset of ``ChatSession`` the local REPL handlers touch."""
+
+    universe_id = "univ-test"
+    server_url = "http://127.0.0.1:8081"
+    last_prepared: Any = None
+    procedural = _ParityProcedural()
+    graph = _ParityGraph()
+
+    def monitor_for(self, _universe: str) -> _ParityMonitor:
+        return _ParityMonitor()
+
+    def rollback_last_exchange(self, _universe: str) -> list[Any]:
+        return []
+
+    def record_dead_end(self, _reason: str, _universe: str) -> None:
+        return None
+
+    def fork_universe(self, new_id: str, _name: str) -> str:
+        return new_id
+
+    def get_session_stats(self) -> dict[str, Any]:
+        return {}
+
+    def record_turn(self, *_args: Any) -> None:
+        return None
+
+
+class _FakeCuriosityBackend:
+    """Stand-in for both curiosity backends: no graph or gateway access."""
+
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+    def harvest(self) -> int:
+        return 0
+
+    def explore(self, _cue_id: str) -> dict[str, Any]:
+        return {"ok": False, "error": "no pending cue"}
+
+    def cues(self) -> list[dict[str, Any]]:
+        return []
+
+
+def _drive_repl(mode: str, inputs: list[str]) -> dict[str, list[Any]]:
+    """Run one REPL loop with the same inputs and record its dispatch decisions."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from cli.commands import chat
+
+    dispatch_log: list[tuple[str, Any]] = []
+    model_log: list[tuple[str, str, bool]] = []
+    original_dispatch = chat.SlashCommandRouter.dispatch
+
+    def recording_dispatch(router: Any, user_input: str, console: Console) -> Any:
+        outcome = original_dispatch(router, user_input, console)
+        dispatch_log.append((user_input, outcome))
+        return outcome
+
+    def record_gateway_turn(
+        message: str,
+        _universe: str,
+        _console: Console,
+        _gateway_url: str,
+        deep_exploration: bool = False,
+    ) -> None:
+        model_log.append(("gateway", message, deep_exploration))
+
+    def record_local_turn(
+        _session: Any,
+        message: str,
+        _console: Console,
+        deep_exploration: bool = False,
+    ) -> None:
+        model_log.append(("local", message, deep_exploration))
+
+    console = Console(file=io.StringIO())
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(chat, "read_user_input", side_effect=list(inputs)))
+        stack.enter_context(patch.object(chat, "create_interactive_prompt_session", return_value=None))
+        stack.enter_context(patch.object(chat.SlashCommandRouter, "dispatch", recording_dispatch))
+        stack.enter_context(patch.object(chat, "_execute_host_command"))
+        stack.enter_context(patch.object(chat, "_execute_goal_command", return_value=None))
+        stack.enter_context(patch.object(chat, "GatewayCuriosityBackend", _FakeCuriosityBackend))
+        stack.enter_context(patch.object(chat, "SessionCuriosityBackend", _FakeCuriosityBackend))
+        if mode == "gateway":
+            stack.enter_context(
+                patch.object(chat, "_stream_gateway_turn", side_effect=record_gateway_turn)
+            )
+            stack.enter_context(patch.object(chat, "_gateway_json", return_value={}))
+            stack.enter_context(patch.object(chat, "_consolidate_via_gateway"))
+            chat._run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
+        else:
+            stack.enter_context(
+                patch.object(chat, "_run_single_turn", side_effect=record_local_turn)
+            )
+            stack.enter_context(patch.object(chat, "_consolidate_session"))
+            chat._run_repl(_ParitySession(), console)  # type: ignore[arg-type]
+    return {"dispatch": dispatch_log, "model": model_log}
+
+
+def test_both_repls_dispatch_the_same_common_command_set() -> None:
+    """Every shared command must be consumed identically by both loops."""
+    from cli.commands.chat import CommandOutcome
+
+    common = [
+        "/help",
+        "/clear",
+        "/command echo hi",
+        "/think question",
+        "/think:deep deep question",
+        "/purge",
+        "/purge topic",
+        "/reject reason",
+        "/curiosity",
+        "/curiosity harvest",
+        "/curiosity explore cue-1",
+        "/stats",
+        "/reflect",
+        "/goal objective",
+        "/fork univ-next",
+        "hello model",
+        "/exit",
+    ]
+    gateway = _drive_repl("gateway", common)["dispatch"]
+    local = _drive_repl("local", common)["dispatch"]
+    check(gateway == local, f"both REPLs must dispatch the same commands:\n{gateway}\n{local}")
+
+    for terminator in ("/exit", "/quit", "/exit --drop", "/quit --drop", "/abort"):
+        gateway = _drive_repl("gateway", [terminator])["dispatch"]
+        local = _drive_repl("local", [terminator])["dispatch"]
+        check(gateway == local, f"{terminator} must leave both REPLs the same way")
+        check(gateway == [(terminator, CommandOutcome.EXIT)], f"{terminator}: {gateway}")
+
+
+def test_think_deep_runs_deep_exploration_in_both_repls() -> None:
+    """`/think:deep` is advertised, so both loops must strip it and run deep."""
+    for mode in ("gateway", "local"):
+        result = _drive_repl(mode, ["/think:deep deep question", "/exit"])
+        check(
+            result["model"] == [(mode, "deep question", True)],
+            f"{mode}: /think:deep must run one deep turn with the stripped query: {result['model']}",
+        )
+
+
+def test_mode_specific_commands_are_the_only_divergence() -> None:
+    """The documented gateway-only and local-only commands keep their side."""
+    from cli.commands.chat import CommandOutcome
+
+    probes = ["/dialectic problem", "/dream", "/warnings"]
+    gateway = dict(_drive_repl("gateway", probes + ["/exit"])["dispatch"])
+    local = dict(_drive_repl("local", probes + ["/exit"])["dispatch"])
+    expected = {
+        "/dialectic problem": (CommandOutcome.HANDLED, CommandOutcome.MESSAGE),
+        "/dream": (CommandOutcome.HANDLED, CommandOutcome.MESSAGE),
+        "/warnings": (CommandOutcome.MESSAGE, CommandOutcome.HANDLED),
+    }
+    for probe, (gateway_outcome, local_outcome) in expected.items():
+        check(gateway[probe] is gateway_outcome, f"gateway {probe}: {gateway[probe]}")
+        check(local[probe] is local_outcome, f"local {probe}: {local[probe]}")
+
+
+def test_stream_interrupt_stops_the_stream_without_raising() -> None:
+    """Ctrl+C during a streamed reply must stop it and return to the prompt."""
+    import urllib.request
+    from unittest.mock import patch
+
+    from cli.commands import chat
+
+    buf = io.StringIO()
+    console = Console(file=buf)
+
+    class _InterruptingResponse:
+        def __iter__(self) -> Any:
+            yield b'data: {"choices": [{"delta": {"content": "hola"}}]}\n'
+            raise KeyboardInterrupt
+
+    with patch.object(urllib.request, "urlopen", return_value=_InterruptingResponse()):
+        chat._stream_gateway_turn("hola", "univ-test", console)
+
+    out = buf.getvalue()
+    check("interrumpida" in out.lower(), f"the interrupt must be announced: {out!r}")
+    check("hola" in out, "the partial reply must be flushed before returning")
+
+
+def test_history_persists_across_prompt_constructions() -> None:
+    """The file-backed history must survive two prompt constructions."""
+    from unittest.mock import patch
+
+    from cli import prompt as prompt_module
+
+    base = Path(tempfile.mkdtemp(prefix="synap_history_"))
+    try:
+        history_path = base / "synap_history"
+        histories: list[Any] = []
+
+        class _Tty(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        class _CapturingPromptSession:
+            def __init__(self, **kwargs: Any) -> None:
+                histories.append(kwargs["history"])
+
+        with patch("sys.stdin", _Tty()), patch(
+            "cli.prompt.PromptSession", _CapturingPromptSession
+        ):
+            prompt_module.create_interactive_prompt_session(history_path=history_path)
+            histories[0].append_string("first question")
+            prompt_module.create_interactive_prompt_session(history_path=history_path)
+
+        check(history_path.is_file(), "the history must be written to disk")
+        check(
+            list(histories[1].load_history_strings()) == ["first question"],
+            "the second prompt must load the first prompt's history",
+        )
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def _run_checks(checks: "list[Callable[[], None]]") -> None:
@@ -507,6 +746,11 @@ def main() -> int:
                 test_omp_integration,
                 test_cli_start_stop_restart,
                 test_cli_slash_commands,
+                test_both_repls_dispatch_the_same_common_command_set,
+                test_think_deep_runs_deep_exploration_in_both_repls,
+                test_mode_specific_commands_are_the_only_divergence,
+                test_stream_interrupt_stops_the_stream_without_raising,
+                test_history_persists_across_prompt_constructions,
             ]
         )
     finally:

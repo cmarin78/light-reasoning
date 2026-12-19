@@ -58,6 +58,65 @@ class FakeSession:
         self.turns.append({"role": role, "content": content, "universe_id": universe_id})
 
 
+class ForkingSession(FakeSession):
+    """Fake session that materialises forks (and their decision snapshot).
+
+    ``UniverseBranch.fork`` copies the parent decisions into the child under
+    ``{child}~{origin}`` ids, which is exactly the state that must not block
+    the ephemeral universe from being pruned.
+    """
+
+    def __init__(self, graph: KuzuGraphEngine, *, persist_decision: bool = False) -> None:
+        super().__init__(graph)
+        self.persist_decision = persist_decision
+        graph.upsert_universe(self.universe_id, "main", "main", {})
+
+    def fork_universe(self, new_universe_id: str, new_name: str) -> str:
+        super().fork_universe(new_universe_id, new_name)
+        self.graph.upsert_universe(new_universe_id, new_name, "main", {})
+        for decision in self.graph.fetch_decisions(self.universe_id):
+            self.graph.upsert_decision(
+                f"{new_universe_id}~{decision['id']}",
+                new_universe_id,
+                str(decision["summary"]),
+                str(decision["rationale"]),
+                str(decision["state"]),
+                float(decision["confidence"]),
+            )
+        if self.persist_decision:
+            self.graph.upsert_decision(
+                f"{new_universe_id}:kept",
+                new_universe_id,
+                "decision that references the fork",
+                "must survive pruning",
+                "COMMITTED",
+                0.9,
+            )
+        return new_universe_id
+
+
+def _approving_worker() -> Any:
+    """Build a urlopen stand-in that approves every dialectic thesis."""
+    calls = {"count": 0}
+
+    def fake_post(req: Any, timeout: float = 15.0) -> Any:
+        calls["count"] += 1
+        if calls["count"] % 2:
+            content = "Propuesta de ring buffer SPSC con alignas(64)."
+        else:
+            content = json.dumps(
+                {"verdict": "APPROVE", "objection": "", "claim_to_verify": None}
+            )
+        mock_response = MagicMock()
+        payload = {"choices": [{"message": {"content": content}}]}
+        mock_response.read.return_value = json.dumps(payload).encode("utf-8")
+        mock_response.__enter__.return_value = mock_response
+        return mock_response
+
+    return fake_post
+
+
+
 def test_inner_dialogue_approved(temp_graph_dir: str) -> None:
     """When the Skeptic approves the thesis, consensus is reached without arbiter overhead."""
     graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
@@ -140,14 +199,53 @@ def test_inner_dialogue_challenged_triggers_empiricist_and_dead_end(temp_graph_d
     assert report.dead_end_identified is not None
     assert "OBJECIÓN VALIDADA" in report.distilled_resolution
 
-    # Verify dead end was recorded in KùzuDB
+    # Verify the validated objection was recorded through the dead-end API:
+    # it keeps its full text, carries a real penalty, and is addressable by slug.
     assert report.dead_end_identified is not None
-    import hashlib
-    dead_id = f"dead_{hashlib.sha256(report.dead_end_identified.encode()).hexdigest()[:12]}"
+    from mcp.tools.record_dead_end import _slugify
+
+    dead_id = _slugify(report.dead_end_identified)
     concept = graph.get_concept(dead_id)
     assert concept is not None
     assert concept["state"] == STATE_FAILED_DEAD_END
+    assert concept["name"] == report.dead_end_identified
+    assert concept["penalty_weight"] > 0.0
 
+    graph.close()
+
+
+def test_dialectic_prunes_its_ephemeral_universes(temp_graph_dir: str) -> None:
+    """Repeated dialectic cycles leave the universe count bounded."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    graph.upsert_decision(
+        "main-decision", "univ-main", "parent", "canonical", "COMMITTED", 0.8
+    )
+    session = ForkingSession(graph)
+    engine = InnerDialogueEngine(session)
+
+    with patch("urllib.request.urlopen", side_effect=_approving_worker()):
+        for _ in range(5):
+            report = engine.conduct_dialogue("¿Cómo podar universos efímeros?")
+            assert report.ephemeral_universe_id not in graph.fetch_ids("Universe")
+
+    assert graph.fetch_ids("Universe") == ["univ-main"]
+    assert graph.fetch_ids("Decision") == ["main-decision"]
+    graph.close()
+
+
+def test_dialectic_keeps_a_universe_referenced_by_a_decision(temp_graph_dir: str) -> None:
+    """A persisted decision inside the fork keeps that universe alive."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = ForkingSession(graph, persist_decision=True)
+    engine = InnerDialogueEngine(session)
+
+    with patch("urllib.request.urlopen", side_effect=_approving_worker()):
+        report = engine.conduct_dialogue("¿Cómo preservar un universo referenciado?")
+
+    assert report.ephemeral_universe_id in graph.fetch_ids("Universe")
+    assert sorted(graph.fetch_ids("Universe")) == sorted(
+        ["univ-main", report.ephemeral_universe_id]
+    )
     graph.close()
 
 

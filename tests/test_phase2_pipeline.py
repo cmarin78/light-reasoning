@@ -13,10 +13,16 @@ import sys
 import tempfile
 import time
 from functools import partial
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, cast
+
+import numpy as np
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+import core.session as session_module  # noqa: E402
+from core.session import ChatSession, LocalHashEmbedder, build_temporal_anchor  # noqa: E402
 from pipeline.async_worker import AsyncExtractionPipeline  # noqa: E402
 from pipeline.eviction_monitor import EvictionMonitor, HeuristicTokenCounter  # noqa: E402
 from pipeline.hebbian_decay import HebbianDecayEngine, updated_weight  # noqa: E402
@@ -26,6 +32,8 @@ from pipeline.triple_extractor import (  # noqa: E402
 )
 from storage.episodic_log import EpisodicWAL  # noqa: E402
 from storage.kuzu_graph import STATE_FAILED_DEAD_END, KuzuGraphEngine  # noqa: E402
+from storage.ports import GraphStore  # noqa: E402
+from storage.vector_index import VectorIndex  # noqa: E402
 
 _FAILURES: list[str] = []
 
@@ -353,6 +361,124 @@ def test_hebbian_decay(graph: KuzuGraphEngine) -> None:
     )
 
 
+def _seed_correlation_pair(
+    graph: KuzuGraphEngine,
+    universe_id: str,
+    source_id: str,
+    target_id: str,
+    weight: float = 0.5,
+) -> None:
+    """Create a universe holding one ``CORRELATES_WITH`` edge."""
+    graph.upsert_universe(universe_id, universe_id, "main", {})
+    graph.upsert_concepts_bulk(
+        [
+            {"id": source_id, "name": source_id, "domain": "t", "state": "HYPOTHESIS"},
+            {"id": target_id, "name": target_id, "domain": "t", "state": "HYPOTHESIS"},
+        ]
+    )
+    graph.link_universe_contains_bulk(universe_id, "Concept", [source_id, target_id])
+    graph.link_concepts_bulk(
+        [{"source_id": source_id, "target_id": target_id, "weight": weight}]
+    )
+
+
+def _correlation_weight(
+    graph: KuzuGraphEngine, universe_id: str, source_id: str, target_id: str
+) -> float:
+    edges = {
+        (str(edge["source_id"]), str(edge["target_id"])): edge
+        for edge in graph.fetch_correlation_edges(universe_id)
+    }
+    return float(edges[(source_id, target_id)]["weight"])
+
+
+def test_hebbian_baseline_is_per_universe(graph: KuzuGraphEngine) -> None:
+    """An interleaved cycle in another universe must not clobber the baseline."""
+    _seed_correlation_pair(graph, "u-alpha", "a_src", "a_dst")
+    _seed_correlation_pair(graph, "u-beta", "b_src", "b_dst")
+    engine = HebbianDecayEngine(graph)
+    now = int(time.time() * 1000)
+
+    engine.decay_cycle("u-alpha", now)
+    engine.decay_cycle("u-beta", now)
+
+    # Co-activate the alpha pair after the beta cycle replaced the (old global)
+    # baseline.
+    graph.link_concepts_bulk([{"source_id": "a_src", "target_id": "a_dst"}])
+    before = _correlation_weight(graph, "u-alpha", "a_src", "a_dst")
+    engine.decay_cycle("u-alpha", now + 1000)
+    after = _correlation_weight(graph, "u-alpha", "a_src", "a_dst")
+
+    check(
+        after > before,
+        "the alpha pair must still earn the Hebbian bonus after a beta cycle",
+    )
+
+
+def test_hebbian_baseline_survives_engine_restart(graph: KuzuGraphEngine) -> None:
+    """A fresh engine (no in-memory state) must reload the saved baseline."""
+    _seed_correlation_pair(graph, "u-restart", "r_src", "r_dst")
+    now = int(time.time() * 1000)
+
+    first = HebbianDecayEngine(graph)
+    first.decay_cycle("u-restart", now)
+    graph.link_concepts_bulk([{"source_id": "r_src", "target_id": "r_dst"}])
+    before = _correlation_weight(graph, "u-restart", "r_src", "r_dst")
+
+    second = HebbianDecayEngine(graph)
+    second.decay_cycle("u-restart", now + 1000)
+    after = _correlation_weight(graph, "u-restart", "r_src", "r_dst")
+
+    check(
+        after > before,
+        "a restarted engine must reload the baseline and reinforce the pair",
+    )
+
+
+def test_hebbian_baseline_roundtrip_is_deterministic(graph: KuzuGraphEngine) -> None:
+    """The stored document is stable regardless of the mapping's order."""
+    graph.upsert_universe("u-roundtrip", "roundtrip", "main", {})
+    graph.save_hebbian_baseline("u-roundtrip", {("b", "c"): 2, ("a", "b"): 1})
+    first = str(
+        graph._fetch(
+            "MATCH (u:Universe {id: $universe_id}) RETURN u.hebbian_baseline",
+            {"universe_id": "u-roundtrip"},
+        )[0][0]
+    )
+    graph.save_hebbian_baseline("u-roundtrip", {("a", "b"): 1, ("b", "c"): 2})
+    second = str(
+        graph._fetch(
+            "MATCH (u:Universe {id: $universe_id}) RETURN u.hebbian_baseline",
+            {"universe_id": "u-roundtrip"},
+        )[0][0]
+    )
+    check(first == second, "the baseline document must be byte-stable")
+    check(
+        graph.load_hebbian_baseline("u-roundtrip") == {("a", "b"): 1, ("b", "c"): 2},
+        "the baseline must round-trip through the graph",
+    )
+
+
+def test_hebbian_baseline_corruption_starts_fresh(graph: KuzuGraphEngine) -> None:
+    """A corrupt persisted baseline is ignored instead of failing the cycle."""
+    _seed_correlation_pair(graph, "u-corrupt", "c_src", "c_dst")
+    now = int(time.time() * 1000)
+    engine = HebbianDecayEngine(graph)
+    engine.decay_cycle("u-corrupt", now)
+
+    graph._execute(
+        "MATCH (u:Universe {id: $universe_id}) SET u.hebbian_baseline = $payload",
+        {"universe_id": "u-corrupt", "payload": "{not valid json"},
+    )
+
+    restarted = HebbianDecayEngine(graph)
+    summary = restarted.decay_cycle("u-corrupt", now + 1000)
+    check(
+        summary["updated_edges"] == 1,
+        "a corrupt baseline must not stop the decay cycle",
+    )
+
+
 # ----------------------------------------------------------------------
 # Async pipeline
 # ----------------------------------------------------------------------
@@ -444,6 +570,101 @@ def test_async_pipeline(graph: KuzuGraphEngine, wal: EpisodicWAL) -> None:
     check(pipeline.pending_tasks() == 0, "no task may remain after shutdown")
 
 
+class _FailingDecisionGraph:
+    """Graph proxy that fails one write to exercise the batch rollback."""
+
+    def __init__(self, inner: KuzuGraphEngine) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def upsert_decision(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("injected graph failure")
+
+
+_TWO_TURNS = [
+    {
+        "id": "turn-1",
+        "role": "USER",
+        "content": "We decided to adopt DuckDB. The `wal_module` raised an exception.",
+        "timestamp": 1,
+    },
+    {
+        "id": "turn-2",
+        "role": "ASSISTANT",
+        "content": "Acknowledged, the Wal Module is now the source of truth.",
+        "timestamp": 2,
+    },
+]
+
+
+def _drain(pipeline: AsyncExtractionPipeline) -> None:
+    deadline = time.time() + 30.0
+    while pipeline.pending_tasks() > 0 and time.time() < deadline:
+        time.sleep(0.01)
+
+
+def test_async_pipeline_indexes_ingested_concepts(
+    graph: KuzuGraphEngine, wal: EpisodicWAL
+) -> None:
+    graph.upsert_universe("u-vec", "vector", "main", {})
+    index = VectorIndex(dimensions=4, capacity=100)
+    pipeline = AsyncExtractionPipeline(
+        graph,
+        wal,
+        max_workers=1,
+        decay_interval_batches=1000,
+        audit_interval_batches=1000,
+        vector_index=index,
+        embed=lambda _text: np.ones(4, dtype=np.float32) / 2.0,
+    )
+    pipeline.start()
+    try:
+        pipeline.enqueue_evicted_turns("u-vec", _TWO_TURNS)
+        _drain(pipeline)
+        check(pipeline.stats()["batches_processed"] == 1, "the batch must be processed")
+    finally:
+        pipeline.shutdown(wait=True)
+    check(len(index) >= 1, "ingested concepts must reach the vector index")
+
+
+def test_async_pipeline_rolls_back_a_partial_batch(
+    graph: KuzuGraphEngine, wal: EpisodicWAL
+) -> None:
+    graph.upsert_universe("u-rollback", "rollback", "main", {})
+    pipeline = AsyncExtractionPipeline(
+        cast(GraphStore, _FailingDecisionGraph(graph)),
+        wal,
+        max_workers=1,
+        decay_interval_batches=1000,
+        audit_interval_batches=1000,
+    )
+    pipeline.start()
+    try:
+        pipeline.enqueue_evicted_turns("u-rollback", _TWO_TURNS)
+        _drain(pipeline)
+        check(
+            pipeline.stats()["batches_failed"] == 1,
+            "the injected failure must be counted",
+        )
+    finally:
+        pipeline.shutdown(wait=True)
+
+    check(
+        graph.fetch_ids("Concept") == [],
+        "a failed batch must leave no concepts behind",
+    )
+    check(
+        graph.fetch_ids("EpisodicEvent", universe_id="u-rollback") == [],
+        "a failed batch must leave no events behind",
+    )
+    check(
+        len(wal.fetch_turns("u-rollback", limit=10)) == 2,
+        "the WAL must keep the raw turns for the idempotent retry",
+    )
+
+
 def test_pipeline_queue_overflow(graph: KuzuGraphEngine, wal: EpisodicWAL) -> None:
     pipeline = AsyncExtractionPipeline(graph, wal, max_workers=1, queue_size=2)
     for index in range(10):
@@ -477,6 +698,8 @@ def main() -> int:
                 test_triple_extractor,
                 lambda: test_hebbian_decay(graph),
                 lambda: test_async_pipeline(graph, wal),
+                lambda: test_async_pipeline_indexes_ingested_concepts(graph, wal),
+                lambda: test_async_pipeline_rolls_back_a_partial_batch(graph, wal),
                 lambda: test_pipeline_queue_overflow(graph, wal),
             ]
         )
@@ -496,3 +719,441 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_hebbian_weight_law_clamps_and_gates_the_bonus() -> None:
+    """Regression: the elapsed time and the co-occurrence count are clamped.
+
+    Mutation testing of ``updated_weight`` generated these inputs; each one
+    distinguishes a one-token defect in the clamping or in the Hebbian gate.
+    """
+    # A negative delta behaves exactly like no elapsed time.
+    check(
+        updated_weight(0.5, 0.015, 1, -5.0, 0.12)
+        == updated_weight(0.5, 0.015, 1, 0.0, 0.12),
+        "a negative elapsed time must be clamped to zero",
+    )
+    # Without co-activation the result is pure exponential decay.
+    check(
+        abs(
+            updated_weight(0.8, 0.02, 5, 4.0, 0.1, reinforced=False)
+            - 0.8 * math.exp(-0.02 * 4.0)
+        )
+        < 1e-12,
+        "without reinforcement the weight must be pure decay, whatever N is",
+    )
+    # A negative co-occurrence count is clamped at zero before the logarithm.
+    check(
+        updated_weight(0.5, 0.015, -3, 1.0, 0.12)
+        == updated_weight(0.5, 0.015, 0, 1.0, 0.12),
+        "a negative co-occurrence count must be clamped to zero",
+    )
+
+
+# ----------------------------------------------------------------------
+# Fast-path budget (P2.3)
+# ----------------------------------------------------------------------
+_FAST_PATH_STAGE_LIMITS = (
+    "FAST_PATH_RETRIEVAL_LIMIT_MS",
+    "FAST_PATH_ACTIVATION_LIMIT_MS",
+    "FAST_PATH_TRANSFER_LIMIT_MS",
+    "FAST_PATH_CONTEXT_LIMIT_MS",
+)
+
+
+def _budget_session(tmp_path: Path, name: str) -> ChatSession:
+    """Build an offline session whose fast path needs no live stack."""
+    return ChatSession(
+        universe_id=f"u-{name}",
+        db_path=str(tmp_path / f"kuzu_{name}"),
+        wal_path=str(tmp_path / f"wal_{name}.duckdb"),
+        offline_simulation=True,
+        embedder=LocalHashEmbedder(),
+    )
+
+
+def _unbounded_stage_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raise every per-stage limit so only the forced stage can be recorded."""
+    for name in _FAST_PATH_STAGE_LIMITS:
+        monkeypatch.setattr(session_module, name, float("inf"))
+
+
+def test_prepare_turn_degrades_optional_enrichments_over_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spent fast-path budget skips the optional enrichments but keeps a prompt."""
+    _unbounded_stage_limits(monkeypatch)
+    called: list[str] = []
+
+    def _record(name: str) -> Callable[..., list[dict[str, Any]]]:
+        def stub(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+            called.append(name)
+            return []
+
+        return stub
+
+    with _budget_session(tmp_path, "over-budget") as session:
+        def _slow_rerank(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+            time.sleep(session_module.FAST_PATH_DEGRADE_MS / 1000.0 + 0.02)
+            return []
+
+        monkeypatch.setattr(session.retrieval, "rerank_turns", _slow_rerank)
+        monkeypatch.setattr(session, "_hydrate_evicted_wal_snippets", _record("wal"))
+        monkeypatch.setattr(session, "_hydrate_epoch_summaries", _record("epoch"))
+        monkeypatch.setattr(session.procedural, "retrieve_heuristics", _record("heuristics"))
+        monkeypatch.setattr(session.procedural, "retrieve_experiences", _record("experiences"))
+
+        prepared = session.prepare_turn("hello over budget")
+
+    assert prepared.prompt, "the context assembly must always produce a usable prompt"
+    assert prepared.procedural_heuristics == []
+    assert prepared.procedural_experiences == []
+    assert called == ["wal"], (
+        "a spent budget narrows the evicted-turn recovery to one snippet but "
+        "never skips it; the other enrichments are skipped"
+    )
+    assert prepared.degraded_stages == (
+        "wal_hydration",
+        "epoch_hydration",
+        "procedural_recall",
+    )
+
+
+def test_prepare_turn_keeps_enrichments_within_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Within the budget the enrichments still run and reach the prepared turn."""
+    _unbounded_stage_limits(monkeypatch)
+    wal_node = {
+        "id": "wal_turn_1",
+        "name": "[Evicted WAL Turn 1 · USER] sentinel",
+        "domain": "episodic_wal",
+        "state": "VERBATIM_WAL",
+        "score": 0.9,
+        "hops": 1,
+    }
+    heuristics = [{"id": "recipe_1", "name": "Recipe", "reward": 1.0}]
+
+    with _budget_session(tmp_path, "within-budget") as session:
+        monkeypatch.setattr(
+            session, "_hydrate_evicted_wal_snippets", lambda *_a, **_k: [dict(wal_node)]
+        )
+        monkeypatch.setattr(session, "_hydrate_epoch_summaries", lambda *_a, **_k: [])
+        monkeypatch.setattr(
+            session.procedural, "retrieve_heuristics", lambda *_a, **_k: list(heuristics)
+        )
+        monkeypatch.setattr(session.procedural, "retrieve_experiences", lambda *_a, **_k: [])
+
+        prepared = session.prepare_turn("hello within budget")
+
+    assert prepared.degraded_stages == ()
+    assert prepared.procedural_heuristics == heuristics
+    assert any(node.get("id") == "wal_turn_1" for node in prepared.activated)
+    assert prepared.prompt
+
+
+def test_prepare_turn_records_a_stage_over_its_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stage over its own limit is recorded without dropping the prompt."""
+    _unbounded_stage_limits(monkeypatch)
+    monkeypatch.setattr(session_module, "FAST_PATH_ACTIVATION_LIMIT_MS", 0.0)
+
+    with _budget_session(tmp_path, "stage-limit") as session:
+        prepared = session.prepare_turn("hello stage limit")
+
+    assert "activation" in prepared.degraded_stages
+    assert prepared.prompt
+
+
+# ----------------------------------------------------------------------
+# Cross-universe dead-end transfer through the fast path
+# ----------------------------------------------------------------------
+def test_temporal_anchor_never_hides_a_cross_universe_dead_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A matching question warns about another universe's dead end.
+
+    The gateway prefixes every turn with its temporal anchor. That metadata is
+    grounding for the prompt, not part of the question: if it reaches the
+    semantic retrieval and the cross-encoder it dilutes the query until the
+    dead-end seed is pruned, and the cross-universe warning silently vanishes.
+    """
+    with _budget_session(tmp_path, "anchor-dead-end") as session:
+        session.multiverse.start_session("u-origin", "Origin")
+        session.graph.upsert_concept(
+            "global_database_lock",
+            "Sincronizacion con lock global en base de datos",
+            "failure",
+            "FAILED_DEAD_END",
+            2.0,
+        )
+        session.multiverse.record_failure(
+            "u-origin",
+            "global_database_lock",
+            "Prohibited dead-end: global database lock",
+            "Provoca contencion catastrofica de hilos y serializacion forzada.",
+            penalty_weight=2.0,
+        )
+        session.retrieval.reindex_concepts()
+
+        plain = "Quiero implementar sincronizacion con lock global en la base de datos"
+        anchored = f"{build_temporal_anchor()}\n{plain}"
+
+        seen: list[str] = []
+        original_rerank = session.retrieval.rerank_concepts
+
+        def _spy(
+            query: str,
+            candidates: list[tuple[str, float]],
+            subqueries: tuple[str, ...] = (),
+        ) -> list[tuple[str, float]]:
+            seen.append(query)
+            return original_rerank(query, candidates, subqueries=subqueries)
+
+        monkeypatch.setattr(session.retrieval, "rerank_concepts", _spy)
+
+        prepared = session.prepare_turn(anchored)
+
+    assert seen == [plain], "the temporal anchor must not reach the semantic reranker"
+    warned = {str(w.get("concept_id")): w for w in prepared.warnings}
+    assert "global_database_lock" in warned, (
+        f"expected the cross-universe dead-end warning, got {prepared.warnings}"
+    )
+    assert float(warned["global_database_lock"]["penalty_weight"]) >= 1.8
+    assert warned["global_database_lock"]["origin_universe_id"] == "u-origin"
+
+
+# ----------------------------------------------------------------------
+# Vector index pruning (P3.4)
+# ----------------------------------------------------------------------
+def test_vector_index_prunes_dead_concepts(tmp_path: Path) -> None:
+    """Invalidated, superseded and orphaned concepts must leave the HNSW index."""
+    with _budget_session(tmp_path, "vector-prune") as session:
+        graph = session.graph
+        graph.upsert_concepts_bulk(
+            [
+                {"id": "c_live", "name": "alpha", "domain": "t", "state": "HYPOTHESIS"},
+                {"id": "c_superseded", "name": "alpha", "domain": "t", "state": "HYPOTHESIS"},
+                {"id": "c_invalidated", "name": "alpha", "domain": "t", "state": "HYPOTHESIS"},
+                {"id": "c_dead_end", "name": "alpha", "domain": "t", "state": "FAILED_DEAD_END"},
+            ]
+        )
+        embed = session.retrieval.embedder.embed
+        index = session.retrieval.vector_index
+        for concept_id in ("c_live", "c_superseded", "c_invalidated", "c_orphan", "c_dead_end"):
+            index.add(concept_id, embed("alpha"))
+        graph.set_concept_state("c_superseded", "SUPERSEDED")
+        cast(KuzuGraphEngine, graph).invalidate_concept("c_invalidated")
+
+        session.sync_vector_index()
+
+        indexed = {key for key, _ in index.search(embed("alpha"), top_k=10)}
+        # Dead ends stay retrievable: they drive cross-universe warnings and
+        # the activation walk already refuses to propagate through them.
+        assert indexed == {"c_live", "c_dead_end"}
+        # A key that is already absent (or was never indexed) is harmless.
+        assert index.remove("c_invalidated") is False
+
+        # The persisted index and its key mapping stay consistent.
+        reloaded = VectorIndex(dimensions=index.dimensions, capacity=100)
+        reloaded.load(session.retrieval.index_path)
+        assert "c_live" in reloaded
+        assert "c_superseded" not in reloaded
+        assert "c_invalidated" not in reloaded
+        assert "c_orphan" not in reloaded
+
+
+# ----------------------------------------------------------------------
+# Lossless extraction at production scale
+# ----------------------------------------------------------------------
+#: Evicted turns seeded per batch: a realistic rolling-buffer spill.
+_LOSSLESS_TURNS = 50
+
+#: Documented per-turn bound of the background extraction (PROJECT_CHARTER.md,
+#: README.md, docs/development/roadmap_and_milestones.md and
+#: docs/architecture/06_phase2_pipeline_implementation.md).
+_PER_TURN_BUDGET_MS = 1500
+
+
+class _StubExtractor(TripleExtractor):
+    """Deterministic extractor: one concept per turn plus a chain of edges.
+
+    It replaces the LLM/heuristic extraction so the pipeline test measures only
+    the pipeline itself (WAL, graph writes, unit of work) and stays offline.
+    """
+
+    def __init__(self, *, fail: bool = False) -> None:
+        super().__init__()
+        self.fail = fail
+        self.calls = 0
+
+    def extract(self, text: str, universe_id: str) -> dict[str, Any]:
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("stub extraction failure")
+        lines = [line for line in text.splitlines() if line.strip()]
+        concepts = [
+            {
+                "id": f"topic_{index}",
+                "name": f"topic {index}",
+                "domain": "stub",
+                "state": "HYPOTHESIS",
+                "penalty_weight": 0.0,
+            }
+            for index in range(len(lines))
+        ]
+        relations = [
+            {
+                "source_id": f"topic_{index}",
+                "target_id": f"topic_{index + 1}",
+                "relation_type": "CORRELATES_WITH",
+                "weight": 0.5,
+            }
+            for index in range(len(lines) - 1)
+        ]
+        return {
+            "task_id": f"stub-{universe_id}",
+            "concepts": concepts,
+            "decisions": [],
+            "relations": relations,
+        }
+
+
+def _seed_turns(count: int) -> list[dict[str, Any]]:
+    """Build ``count`` distinguishable evicted turns."""
+    return [
+        {
+            "id": f"turn-{index}",
+            "role": "USER",
+            "content": f"stub turn {index}",
+            "timestamp": index,
+        }
+        for index in range(count)
+    ]
+
+
+def _pipeline_for(
+    graph: KuzuGraphEngine, wal: EpisodicWAL, extractor: _StubExtractor
+) -> AsyncExtractionPipeline:
+    """A single-worker pipeline with the periodic jobs pushed out of the way."""
+    return AsyncExtractionPipeline(
+        graph,
+        wal,
+        max_workers=1,
+        decay_interval_batches=1000,
+        audit_interval_batches=1000,
+        extractor=extractor,
+    )
+
+
+def test_extraction_is_lossless_at_production_scale(
+    graph: KuzuGraphEngine, wal: EpisodicWAL
+) -> None:
+    """50 evicted turns become concepts and edges within the per-turn budget."""
+    graph.upsert_universe("u-lossless", "lossless", "main", {})
+    pipeline = _pipeline_for(graph, wal, _StubExtractor())
+    pipeline.start()
+    try:
+        pipeline.enqueue_evicted_turns("u-lossless", _seed_turns(_LOSSLESS_TURNS))
+        _drain(pipeline)
+        stats = pipeline.stats()
+    finally:
+        pipeline.shutdown(wait=True)
+
+    check(stats["batches_processed"] == 1, "the batch must be processed")
+    check(stats["batches_failed"] == 0, "no batch may fail")
+    check(stats["turns_processed"] == _LOSSLESS_TURNS, "every turn must be counted")
+    check(
+        stats["concepts_ingested"] == _LOSSLESS_TURNS,
+        "every turn must become a concept",
+    )
+    check(
+        stats["relations_ingested"] == _LOSSLESS_TURNS - 1,
+        "the chained relations must all become edges",
+    )
+    check(
+        len(graph.fetch_ids("Concept")) == _LOSSLESS_TURNS,
+        "the concept set must grow by one per turn",
+    )
+    check(
+        len(graph.fetch_correlation_edges("u-lossless")) == _LOSSLESS_TURNS - 1,
+        "the edge set must grow by the extracted relations",
+    )
+    check(
+        len(wal.fetch_turns("u-lossless", limit=_LOSSLESS_TURNS * 2)) == _LOSSLESS_TURNS,
+        "the raw turns must be written to the WAL",
+    )
+    check(
+        stats["max_turn_latency_ms"] < _PER_TURN_BUDGET_MS,
+        f"per-turn processing took {stats['max_turn_latency_ms']} ms "
+        f"(budget {_PER_TURN_BUDGET_MS} ms)",
+    )
+
+
+def test_extraction_failure_keeps_the_wal(
+    graph: KuzuGraphEngine, wal: EpisodicWAL
+) -> None:
+    """A failing extractor rolls the graph back but never loses the raw turns."""
+    graph.upsert_universe("u-loss", "loss", "main", {})
+    extractor = _StubExtractor(fail=True)
+    pipeline = _pipeline_for(graph, wal, extractor)
+    pipeline.start()
+    try:
+        pipeline.enqueue_evicted_turns("u-loss", _seed_turns(_LOSSLESS_TURNS))
+        _drain(pipeline)
+        stats = pipeline.stats()
+    finally:
+        pipeline.shutdown(wait=True)
+
+    check(extractor.calls >= 2, "the failed batch must be retried once")
+    check(stats["batches_failed"] == 1, "the failure must be counted")
+    check(stats["batches_processed"] == 0, "a failed batch is never processed")
+    check(graph.fetch_ids("Concept") == [], "the graph writes must be rolled back")
+    check(
+        graph.fetch_ids("EpisodicEvent", universe_id="u-loss") == [],
+        "the episodic events must be rolled back with the batch",
+    )
+    check(
+        len(wal.fetch_turns("u-loss", limit=_LOSSLESS_TURNS * 2)) == _LOSSLESS_TURNS,
+        "the WAL must keep every raw turn for the idempotent retry",
+    )
+
+
+# ----------------------------------------------------------------------
+# Eviction durability
+# ----------------------------------------------------------------------
+def _long_filler(index: int, words: int = 900) -> str:
+    """A long, varied background turn, like a real conversation would carry."""
+    sentences: list[str] = []
+    count = 0
+    step = 0
+    vocabulary = ("buffer", "grafo", "métrica", "ventana", "contexto", "nodo", "arista", "umbral")
+    while count < words:
+        step += 1
+        word = vocabulary[(index + step) % len(vocabulary)]
+        sentence = (
+            f"Turno de fondo {index}.{step}: el operador revisó el {word} del lote "
+            f"{index * 37 + step} y anotó que el estado {(index + step) % 11} "
+            f"permanecía estable sin incidentes."
+        )
+        sentences.append(sentence)
+        count += len(sentence.split())
+    return " ".join(sentences)
+
+
+def test_evicted_turns_are_immediately_recoverable(tmp_path: Path) -> None:
+    """An evicted turn is in the WAL and usable before extraction catches up."""
+    with _budget_session(tmp_path, "eviction_durability") as session:
+        universe = session.universe_id
+        session._record_turn("USER", "Recordá: la clave del módulo Halcón es 73-KAPPA.", universe)
+        session._record_turn("ASSISTANT", "Anotado.", universe)
+        for index in range(15):
+            session._record_turn("USER", _long_filler(index), universe)
+            session._record_turn("ASSISTANT", "Anotado el turno de fondo.", universe)
+
+        # The extraction workers have NOT been awaited: the durability of the
+        # evicted turns must not depend on them.
+        prepared = session.prepare_turn("¿Cuál es la clave del módulo Halcón?", universe)
+
+        assert "73-KAPPA" in prepared.prompt

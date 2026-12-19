@@ -1,0 +1,46 @@
+{
+  "entities": {
+    "invariant.dead_ends_are_first_class": {
+      "verifier_symbols": {
+        "tests::test_reasoning_engine::test_cognitive_rule_dead_end_decision_invariant": {
+          "file": "tests/test_reasoning_engine.py",
+          "signature_hash": "6ce8578b59e2c79a00207e18bb396622beb3669a10cefb0ef82c719d080e78e6",
+          "body_hash": "738f26aae0db2d88cec01d10ab5ff0c13453bd6472378e348fe969d58312f41b"
+        }
+      }
+    },
+    "invariant.prefix_is_byte_stable": {
+      "verifier_symbols": {
+        "tests::test_phase3_inference::test_prefix_invariance": {
+          "file": "tests/test_phase3_inference.py",
+          "signature_hash": "5ad6384dd7680bd587cc0163bdd0712fe6d408807c18566df433d8abcda738b0",
+          "body_hash": "c424b578f455be9c8dbde68fc65e8ee33662e78a4c6d9b4afe3f776e09a647b4"
+        }
+      }
+    },
+    "invariant.single_writer_graph": {
+      "verifier_symbols": {
+        "tests::test_storage_concurrency::test_concurrent_readers_never_observe_a_partial_batch": {
+          "file": "tests/test_storage_concurrency.py",
+          "signature_hash": "e0b7c93a502adb7323875d8afeabaa396f83a0e95baccf7a1145deb2581384bd",
+          "body_hash": "b3991a4f223b36751a9a3b7ad6b8909b9cfb7a4bfe78b0edf73c1b28411fd406"
+        }
+      }
+    },
+    "operation.core::prepare_turn": {
+      "signatures": {
+        "src::core::session::ChatSession::prepare_turn": {
+          "file": "src/core/session.py",
+          "signature_hash": "08ac951080151f0314898bafdcfd5197da0bdb58ad34bc8b75f500e03b844594"
+        }
+      },
+      "verifier_symbols": {
+        "tests::test_phase3_inference::test_prefix_invariance": {
+          "file": "tests/test_phase3_inference.py",
+          "signature_hash": "5ad6384dd7680bd587cc0163bdd0712fe6d408807c18566df433d8abcda738b0",
+          "body_hash": "c424b578f455be9c8dbde68fc65e8ee33662e78a4c6d9b4afe3f776e09a647b4"
+        }
+      }
+    }
+  }
+}

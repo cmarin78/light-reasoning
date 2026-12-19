@@ -1,6 +1,6 @@
 """Tests for the premature conversational stall detector and autonomous continuation guard."""
 
-from gateway.server import _is_premature_conversational_stall
+from gateway.guards import _is_premature_conversational_stall
 
 
 def test_detects_spanish_conversational_stalls() -> None:
@@ -55,7 +55,7 @@ Puedes programar el script con cron en Linux:
         "No se encontraron los archivos capitulo_02.md y capitulo_04.md en el directorio actual. Asegúrate de que los nombres de los archivos sean correctos y que estén en el directorio adecuado. Si necesitas ayuda con la formateo de estos archivos, avísame y continuaré ayudándote.",
         "El archivo capitulo_02.md no existe en la ruta especificada. Por favor indícame la ruta correcta o avísame.",
         "File not found: 'capitulo_02.md'. Let me know where the file is stored.",
-        "The current working directory is already known to be /home/cmarin78/Documents/Projects/Antigravity/light-reasoning. If you need to verify the current directory again or perform operations within it, let me know!",
+        "The current working directory is already known to be /home/user/project. If you need to verify the current directory again or perform operations within it, let me know!",
         "Has cambiado a la carpeta ~/Documents. Si necesitas realizar alguna acción específica o buscar algún archivo en esta ubicación, avísame y procederé inmediatamente.",
         "Son las 3:00 PM. Avísame cualquier duda.",
         substantive_tutorial,
@@ -85,3 +85,53 @@ def relu(x):
 He completado el desarrollo teórico de este primer módulo. ¿Deseas que comience con el siguiente capítulo?
 """
     assert _is_premature_conversational_stall(substantive_pipeline_stall), "Failed to detect pipeline stall"
+
+
+def test_ungrounded_url_claims_need_a_grounding_tool() -> None:
+    """A cited URL without a search or verification observation is ungrounded."""
+    from gateway.guards import _has_ungrounded_url_claims
+
+    answer = "Podés verlo en https://example.com/docs."
+    assert _has_ungrounded_url_claims(answer, set())
+    assert _has_ungrounded_url_claims(answer, {"workspace_query"})
+    assert not _has_ungrounded_url_claims(answer, {"web_search"})
+    assert not _has_ungrounded_url_claims(answer, {"verify_source"})
+    assert not _has_ungrounded_url_claims("sin enlaces", set())
+
+
+def test_system_prompt_echo_is_detected() -> None:
+    """The protocol is recognised by its markers and by verbatim shingles."""
+    from core.session import SYSTEM_MANIFEST
+    from gateway.guards import _leaks_system_prompt
+
+    assert _leaks_system_prompt(SYSTEM_MANIFEST[:600], SYSTEM_MANIFEST)
+    words = SYSTEM_MANIFEST.split()
+    echoed = "Claro, te explico. " + " ".join(words[20:40])
+    assert _leaks_system_prompt(echoed, SYSTEM_MANIFEST)
+    assert not _leaks_system_prompt(
+        "Una explicación normal sobre grafos y vectores.", SYSTEM_MANIFEST
+    )
+
+
+def test_deflection_fallback_strips_the_temporal_anchor() -> None:
+    """Internal directives never leak into the user-facing fallback."""
+    from gateway.guards import _synthesize_deflection_resolution
+
+    out = _synthesize_deflection_resolution(
+        "Lo siento, no puedo.", "[ANCLAJE TEMPORAL: hoy es viernes] ¿Quién ganó?"
+    )
+    assert "ANCLAJE TEMPORAL" not in out
+    assert "¿Quién ganó?" in out
+
+
+def test_deflection_fallback_distinguishes_a_fruitless_search() -> None:
+    """A search that found nothing is reported honestly, not disguised."""
+    from gateway.guards import _synthesize_deflection_resolution
+
+    searched = _synthesize_deflection_resolution(
+        "no pude", "la versión de Python", search_attempted=True
+    )
+    unsearched = _synthesize_deflection_resolution("no pude", "la versión de Python")
+
+    assert "Busqué en la web" in searched
+    assert "Busqué en la web" not in unsearched

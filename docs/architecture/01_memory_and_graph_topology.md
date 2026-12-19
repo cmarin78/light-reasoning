@@ -300,7 +300,7 @@ class SpreadingActivationTraverser:
 
 ## 6. Graph Extraction Contract (Working Memory to Long-Term Memory)
 
-When an interaction turn falls out of the active 60k token window, the eviction pipeline emits a structured extraction payload. The background worker processes this payload into atomic Cypher write transactions:
+When an interaction turn falls out of the active 32k token window, the eviction pipeline emits a structured extraction payload. The background worker processes this payload into atomic Cypher write transactions:
 
 ```cypher
 // Upsert Concept node

@@ -6,6 +6,7 @@ Run with ``python tests/test_phase4_multiverse.py`` (no test runner required).
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -19,8 +20,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from multiverse.conflict_arbitration import EvidenceTier  # noqa: E402
 from multiverse.cross_universe_bridge import canonical_key  # noqa: E402
 from multiverse.engine import MultiverseEngine  # noqa: E402
+from reasoning.post_mortem_consolidator import PostMortemConsolidator  # noqa: E402
 from storage.episodic_log import EpisodicWAL  # noqa: E402
-from storage.kuzu_graph import STATE_FAILED_DEAD_END, KuzuGraphEngine  # noqa: E402
+from storage.kuzu_graph import (  # noqa: E402
+    STATE_FAILED_DEAD_END,
+    STATE_VALIDATED,
+    KuzuGraphEngine,
+)
 from storage.vector_index import VectorIndex  # noqa: E402
 
 _FAILURES: list[str] = []
@@ -285,6 +291,92 @@ def test_dead_end_topological_bridging(
     check(len(transfer_clean.warnings) == 0, "unrelated query must produce zero warnings")
 
 
+def test_zero_penalty_dead_end_stays_informational(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    """A dead end with no penalty carries no negative evidence.
+
+    Semantic proximity alone must not raise it as a transfer warning; only an
+    explicit mention of its id or name keeps it informative.
+    """
+    engine.start_session("univ-noise", "Noise")
+    engine.start_session("univ-probe-zero", "Probe Zero")
+    graph.upsert_concept(
+        concept_id="dead_zero",
+        name="Utilizar primitivas formales para el analisis",
+        domain="dead_end",
+        state=STATE_FAILED_DEAD_END,
+    )
+
+    proximity = engine.transfer_context("univ-probe-zero", ["dead_zero"])
+    check(
+        len(proximity.warnings) == 0,
+        "a zero-penalty dead end must not transfer on semantic proximity alone",
+    )
+
+    named = engine.transfer_context(
+        "univ-probe-zero", [], user_text="¿Sigue prohibido dead_zero?"
+    )
+    check(
+        len(named.warnings) == 1,
+        "an explicitly named zero-penalty dead end must still inform",
+    )
+
+
+def test_action_dead_end_needs_grounded_intent(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    """An embedding-only dead-end hit warns only when the query is grounded."""
+    engine.start_session("univ-intent", "Intent")
+    engine.start_session("univ-seeker", "Seeker")
+    graph.upsert_concept(
+        concept_id="formal_primitives",
+        name="Utilizar primitivas formales de analisis",
+        domain="dead_end",
+        state=STATE_FAILED_DEAD_END,
+        penalty_weight=1.5,
+    )
+
+    # A candidate by embedding proximity only: the calculus question shares
+    # no vocabulary with the dead end, so it must not inherit its warning.
+    unrelated = engine.transfer_context(
+        "univ-seeker",
+        ["formal_primitives"],
+        user_text="Explicame el teorema fundamental del calculo y derivadas parciales",
+    )
+    check(
+        len(unrelated.warnings) == 0,
+        "an ungrounded embedding hit must not warn",
+    )
+
+    # The same candidate with a query that speaks its vocabulary does warn.
+    grounded = engine.transfer_context(
+        "univ-seeker",
+        ["formal_primitives"],
+        user_text="Quiero usar primitivas formales de analisis en el parser",
+    )
+    check(len(grounded.warnings) == 1, "a grounded query must warn")
+
+    # An explicitly named dead end always warns.
+    named = engine.transfer_context(
+        "univ-seeker", [], user_text="¿Por qué está prohibido formal_primitives?"
+    )
+    check(len(named.warnings) == 1, "an explicitly named dead end must warn")
+
+    # A trigger concept reaches the dead end topologically, with no overlap.
+    graph.upsert_concept("lock_primitive", "lock primitive", "test", "ACTIVE")
+    graph.link_concepts("lock_primitive", "formal_primitives", weight=1.0)
+    bridged = engine.transfer_context(
+        "univ-seeker", ["lock_primitive"], user_text="otra consulta sin relacion"
+    )
+    check(
+        any(w["concept_id"] == "formal_primitives" for w in bridged.warnings),
+        "a trigger concept must reach the dead end topologically",
+    )
+
+
 # ----------------------------------------------------------------------
 # Conflict arbitration
 # ----------------------------------------------------------------------
@@ -393,6 +485,211 @@ def test_conflict_arbitration(graph: KuzuGraphEngine, engine: MultiverseEngine) 
     check(raised, "an incomplete assertion must be rejected")
 
 
+def test_contradicting_universes_reconcile_into_a_superseding_state(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    """A verified success arbitrates against a cross-universe dead end."""
+    engine.start_session("univ-alpha", "Alpha")
+    engine.start_session("univ-beta", "Beta")
+    concept_id = "tool_workspace_query_missing_csv"
+    graph.upsert_concept(
+        concept_id=concept_id,
+        name="workspace_query missing.csv",
+        domain="tool_failure",
+        state=STATE_FAILED_DEAD_END,
+        penalty_weight=1.5,
+    )
+    # Universe Alpha proved the call fatal with a real tool failure.
+    engine.record_failure(
+        "univ-alpha",
+        concept_id,
+        "Tool workspace_query failed with args missing.csv",
+        "no such file: missing.csv",
+        penalty_weight=1.5,
+    )
+
+    # A success of another tool family says nothing about this dead end.
+    check(
+        engine.reconcile_tool_success("univ-beta", "web_search") == [],
+        "a different tool family must not reconcile",
+    )
+
+    resolutions = engine.reconcile_tool_success("univ-beta", "workspace_query")
+    check(len(resolutions) == 1, "the contradiction must be reconciled exactly once")
+    resolution = resolutions[0]
+    check(
+        resolution["winner"]["universe_id"] == "univ-beta",
+        "the verified success must win over the stale rejection",
+    )
+    check(
+        resolution["loser"]["universe_id"] == "univ-alpha",
+        "the stale rejection must be the loser",
+    )
+
+    supersedes = graph.fetch_query(
+        """
+        MATCH (w:Decision)-[r:SUPERSEDES]->(l:Decision)
+        WHERE w.id = $winner AND l.id = $loser
+        RETURN w.id, l.id
+        """,
+        {
+            "winner": f"univ-beta:success:{concept_id}",
+            "loser": f"univ-alpha:failure:{concept_id}",
+        },
+    )
+    check(
+        len(supersedes) == 1,
+        "exactly one SUPERSEDES edge must be drawn from the success to the rejection",
+    )
+    check(
+        str(supersedes[0][0]) == f"univ-beta:success:{concept_id}",
+        "the success must be the winning decision",
+    )
+    check(
+        str(supersedes[0][1]) == f"univ-alpha:failure:{concept_id}",
+        "the dead-end decision must be the losing one",
+    )
+
+    concept = graph.get_concept(concept_id)
+    check(concept is not None, "the concept must still exist")
+    assert concept is not None
+    check(
+        concept["state"] == STATE_VALIDATED,
+        "the arbitration must write the winning state back to the concept",
+    )
+    alpha_decisions = {
+        decision["id"]: decision for decision in graph.fetch_decisions("univ-alpha")
+    }
+    check(
+        alpha_decisions[f"univ-alpha:failure:{concept_id}"]["state"] == "SUPERSEDED",
+        "the stale assumption must be flagged as superseded in its own universe",
+    )
+
+    # Idempotent-ish: the dead end is gone, so a second success reconciles nothing.
+    check(
+        engine.reconcile_tool_success("univ-beta", "workspace_query") == [],
+        "a reconciled dead end must not be reconciled twice",
+    )
+
+
+# ----------------------------------------------------------------------
+# Post-mortem over the full WAL trajectory
+# ----------------------------------------------------------------------
+class _BufferMonitor:
+    """A rolling buffer that only holds the resident turns."""
+
+    def __init__(self, turns: list[dict[str, Any]]) -> None:
+        self._turns = turns
+
+    def get_active_buffer(self) -> list[dict[str, Any]]:
+        """Return the resident turns."""
+        return [dict(turn) for turn in self._turns]
+
+
+class _WalSession:
+    """A session whose buffer lost old turns but whose episodic WAL kept them."""
+
+    def __init__(
+        self,
+        wal: EpisodicWAL,
+        buffer: list[dict[str, Any]],
+        universe_id: str = "univ-wal-post-mortem",
+    ) -> None:
+        self.universe_id = universe_id
+        self.wal = wal
+        self.procedural: Any = None
+        self._buffer = buffer
+
+    def monitor_for(self, universe_id: str) -> _BufferMonitor:
+        """Return the rolling buffer of the universe."""
+        return _BufferMonitor(self._buffer)
+
+
+def _observation(tool: str, status: str, error: str = "") -> str:
+    payload: dict[str, Any] = {"tool": tool, "status": status}
+    if error:
+        payload["error"] = error
+    return f"[OBSERVATION] tool={tool} status={status} {json.dumps(payload)}"
+
+
+def test_evicted_turns_are_mined_from_the_episodic_wal(wal: EpisodicWAL) -> None:
+    """Turns evicted from the rolling buffer are still consolidated from the WAL."""
+    universe = "univ-wal-post-mortem"
+    wal.append_event(
+        "evicted-1",
+        universe,
+        0,
+        "TOOL",
+        _observation("host_cli", "error", "permission denied"),
+    )
+    wal.append_event(
+        "evicted-2", universe, 1, "TOOL", _observation("host_cli", "success")
+    )
+    wal.append_epoch_summary(
+        "epoch-1", universe, 1, 0, 1, "El primer turno fallo por permisos."
+    )
+    resident = {
+        "id": f"{universe}:turn-0002",
+        "role": "USER",
+        "content": "gracias",
+    }
+    consolidator = PostMortemConsolidator(session=_WalSession(wal, [resident]))
+
+    turns = consolidator.collect_turns()
+    contents = [str(turn["content"]) for turn in turns]
+    check(
+        any("permission denied" in content for content in contents),
+        "the evicted failure must be read back from the WAL",
+    )
+    check(
+        any("status=success" in content for content in contents),
+        "the evicted success must be read back from the WAL",
+    )
+    check(
+        any(str(turn.get("role")) == "EPOCH_SUMMARY" for turn in turns),
+        "the epoch summaries of the WAL must be mined too",
+    )
+    check("gracias" in contents, "the resident buffer must still be mined")
+
+    heuristics = consolidator.extract(turns)
+    check(
+        any("falla y hay que reintentarla" in h.trigger for h in heuristics),
+        "the evicted failure/success pair must yield a rectified-error heuristic",
+    )
+
+
+def test_the_wal_and_the_buffer_are_deduplicated_by_turn_identity(
+    wal: EpisodicWAL,
+) -> None:
+    """A turn present in both the buffer and the WAL is mined once."""
+    universe = "univ-wal-dedup"
+    # The ingestion pipeline stores the WAL id as ``universe:buffer-turn-id``,
+    # so the same turn carries a doubled universe prefix in the log.
+    wal.append_event(
+        f"{universe}:{universe}:turn-0001", universe, 0, "USER", "primera pregunta"
+    )
+    wal.append_event(
+        f"{universe}:{universe}:turn-0002", universe, 1, "USER", "segunda pregunta"
+    )
+    wal.append_event(
+        f"{universe}:{universe}:turn-0003", universe, 2, "USER", "tercera pregunta"
+    )
+    buffer = [
+        {"id": f"{universe}:turn-0001", "role": "USER", "content": "primera pregunta"},
+        {"id": f"{universe}:turn-0002", "role": "USER", "content": "segunda pregunta"},
+    ]
+    consolidator = PostMortemConsolidator(
+        session=_WalSession(wal, buffer, universe_id=universe)
+    )
+
+    contents = [str(turn["content"]) for turn in consolidator.collect_turns()]
+    check(
+        contents == ["primera pregunta", "segunda pregunta", "tercera pregunta"],
+        f"each turn must be mined exactly once, got {contents!r}",
+    )
+
+
 # ----------------------------------------------------------------------
 # Branching
 # ----------------------------------------------------------------------
@@ -491,9 +788,18 @@ def main() -> int:
                 lambda: test_canonical_bridging(engine),
                 lambda: test_dead_end_transfer(graph, wal, engine),
                 lambda: test_dead_end_topological_bridging(graph, engine),
+                lambda: test_zero_penalty_dead_end_stays_informational(graph, engine),
+                lambda: test_action_dead_end_needs_grounded_intent(graph, engine),
                 lambda: test_conflict_arbitration(graph, engine),
                 lambda: test_universe_branching(graph, engine),
                 lambda: test_multiverse_deterministic_reasoning_audit(graph, engine),
+                lambda: test_contradicting_universes_reconcile_into_a_superseding_state(
+                    graph, engine
+                ),
+                lambda: test_evicted_turns_are_mined_from_the_episodic_wal(wal),
+                lambda: test_the_wal_and_the_buffer_are_deduplicated_by_turn_identity(
+                    wal
+                ),
             ]
         )
     finally:

@@ -46,7 +46,7 @@ gantt
 ### Phase 2: Async Extraction & Ingestion Pipeline
 - **Deliverables:**
   - Multi-threaded CPU background worker pool utilizing the 32 threads of the Ryzen 9950X.
-  - Turn eviction monitor tracking the 31,520-token Zone 3 boundary.
+  - Turn eviction monitor tracking the 17,664-token Zone 3 boundary.
   - Structured extraction parser implementing the `MiniMaxTripleExtractionResponse` JSON contract.
   - Background Hebbian decay and reinforcement background daemon.
 - **Verification Gates:**
@@ -60,11 +60,11 @@ gantt
 - **Deliverables:**
   - Collocated `llama-server` runtime script running Qwen 2.5 14B `Q4_K_M` paired with Qwen 2.5 0.5B `Q8_0` speculative draft model.
   - FlashAttention-2 and PagedAttention configuration with `--cache-type-k q4_0` and `--cache-type-v q4_0`.
-  - Static 4k-token Zone 1 prefix lock verification suite.
-  - 60k dynamic context assembler with deterministic sorting for Zone 2 subgraphs.
+  - Static 2k-token Zone 1 prefix lock verification suite.
+  - 32k dynamic context assembler with deterministic sorting for Zone 2 subgraphs.
 - **Verification Gates:**
-  - Time to First Token (TTFT) $< 800$ ms on 60k context turns.
-  - VRAM ceiling strictly $\le 14.8$ GB during continuous 8k output generation.
+  - Time to First Token (TTFT) $< 800$ ms on 32k context turns.
+  - VRAM ceiling strictly $\le 14.8$ GB during continuous 4k output generation.
   - Speculative decoding acceptance rate $\gamma \ge 0.65$, yielding $>30$ tok/s generation.
 - **Status:** implemented — see [Phase 3 Context Engine Implementation](../architecture/07_phase3_context_engine_implementation.md).
   `tests/benchmark_phase3.py` assembles the full working context in 0.60 ms
@@ -147,11 +147,11 @@ gantt
 
 | Metric | Target SLA | Benchmark Environment | Failure Threshold |
 | :--- | :--- | :--- | :--- |
-| **TTFT (Prefix Cached)** | **< 800 ms** | 60,000 active tokens, RTX 4060 Ti | > 1,500 ms |
+| **TTFT (Prefix Cached)** | **< 800 ms** | 32,000 active tokens, RTX 4060 Ti | > 1,500 ms |
 | **TTFT (Cold Query)** | **< 2,200 ms** | Uncached query prefill (Zone 2+3 new) | > 4,000 ms |
 | **Inference Throughput** | **30–45 tok/s** | Speculative Decoding (14B Main + 0.5B Draft) | < 20 tok/s |
 | **Spreading Activation Latency** | **< 35 ms** | 2-hop traversal over 250k graph edges | > 80 ms |
 | **Vector Similarity (Top-50)** | **< 15 ms** | USearch HNSW, 384-dim, 100k items | > 40 ms |
 | **Background Turn Extraction** | **< 1,500 ms** | 8 worker threads on Ryzen 9950X | > 4,000 ms |
-| **Peak GPU VRAM Utilization** | **≤ 14.5 GB** | Full 60k KV cache + 8k output generation | ≥ 15.6 GB (OOM) |
+| **Peak GPU VRAM Utilization** | **≤ 14.5 GB** | Full 32k KV cache (27,904 input + 4,096 generation) | ≥ 15.6 GB (OOM) |
 | **System DDR5 RAM Footprint** | **≤ 64 GB** | KùzuDB buffer (32 GB) + HNSW (16 GB) + OS | > 96 GB |

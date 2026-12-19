@@ -11,7 +11,10 @@ Executes autonomous background cognition when the system is in idle state
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
+import hashlib
 import logging
+from pathlib import Path
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Final
@@ -25,10 +28,12 @@ __all__ = [
     "AutonomousDreamLoop",
     "DEFAULT_IDLE_THRESHOLD_SEC",
     "DreamCycleReport",
+    "NOCTURNAL_LOG_PATH",
 ]
 
 DEFAULT_IDLE_THRESHOLD_SEC: Final[float] = 15.0
-DEFAULT_CHECK_INTERVAL_SEC: Final[float] = 10.0
+DEFAULT_CHECK_INTERVAL_SEC: Final[float] = 8.0
+NOCTURNAL_LOG_PATH: Final[str] = "./data/nocturnal_meditation.log"
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,17 @@ class AutonomousDreamLoop:
         """Number of autonomous dream cycles completed."""
         return self._cycles_completed
 
+    @staticmethod
+    def _append_nocturnal_log(entry: str) -> None:
+        """Write an entry to the nocturnal meditation log file."""
+        try:
+            log_file = Path(NOCTURNAL_LOG_PATH)
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(entry + "\n\n")
+        except Exception as exc:
+            logger.warning("Failed to write to nocturnal log: %s", exc)
+
     async def step_cycle(self) -> DreamCycleReport | None:
         """Perform a single autonomous cognitive cycle if the system is currently idle."""
         if not self.is_idle():
@@ -88,7 +104,10 @@ class AutonomousDreamLoop:
 
         t0 = time.perf_counter()
         idle_dur = self.idle_seconds
-        logger.info("Starting autonomous cognitive dream cycle (idle for %.1fs)...", idle_dur)
+        cycle_num = self._cycles_completed + 1
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        logger.info("Starting autonomous cognitive dream cycle #%d (idle for %.1fs)...", cycle_num, idle_dur)
 
         # 1. Autonomous Curiosity Exploration
         curiosity_report: CuriosityExplorationReport | None = None
@@ -102,17 +121,82 @@ class AutonomousDreamLoop:
                     curiosity_report.topic,
                     curiosity_report.concept_id,
                 )
+                # Log to nocturnal meditation file
+                sources_str = ", ".join(curiosity_report.sources[:2]) if curiosity_report.sources else "Fuentes empíricas internas"
+                log_entry = (
+                    f"================================================================================\n"
+                    f"[{now_str}] 🌙 CICLO NOCTURNO #{cycle_num} · INVESTIGACIÓN DE FRONTERA EPISTÉMICA\n"
+                    f"• TEMA: {curiosity_report.topic}\n"
+                    f"• BÚSQUEDA WEB (SearXNG): {curiosity_report.search_queries}\n"
+                    f"• FUENTES GROUNDED ({len(curiosity_report.sources)}): {sources_str}\n"
+                    f"• CONCEPTO VALIDADO EN KÙZUDB: {curiosity_report.concept_id}\n"
+                    f"• HEURÍSTICA EN PROCEDURAL MEMORY: {curiosity_report.heuristic_id}\n"
+                    f"• TIEMPO INVERSIÓN: {curiosity_report.elapsed_ms:.1f} ms\n"
+                    f"================================================================================"
+                )
+                self._append_nocturnal_log(log_entry)
         except Exception as exc:
             logger.warning("Error during autonomous curiosity exploration: %s", exc)
 
-        # 2. Autonomous Introspection & Dialectic Audit (if curiosity was quiet)
+        # 2. Autonomous Introspection & Dialectic Audit (if curiosity was quiet or periodic)
         dialectic_audited = False
         dialectic_report: DialecticReport | None = None
         if not curiosity_explored and self.inner_dialogue is not None:
-            # Check for recent pending challenges
             try:
-                # Run an audit on a technical frontier if needed
-                dialectic_audited = False
+                concepts = self.curiosity.graph.fetch_concepts(limit=30)
+                if concepts:
+                    target_concept = concepts[self._cycles_completed % len(concepts)]
+                    c_name = target_concept.get("name", "")
+                    c_domain = target_concept.get("domain", "")
+                    debate_topic = (
+                        f"Auditar la validez formal, límites de hardware y posibles fallas de: "
+                        f"{c_name} (dominio: {c_domain})"
+                    )
+                    logger.info("Dream loop launching autonomous dialectic audit on: %s", debate_topic)
+                    dialectic_report = await asyncio.to_thread(
+                        self.inner_dialogue.conduct_dialogue,
+                        problem=debate_topic,
+                        parent_universe_id="univ-default",
+                    )
+                    dialectic_audited = dialectic_report is not None
+
+                    if dialectic_report:
+                        turns_summary = []
+                        for t in dialectic_report.turns:
+                            role = t.role
+                            content = t.content[:180].replace("\n", " ")
+                            turns_summary.append(f"  [{role}] ({t.verdict}): {content}...")
+
+                            # Sprout new curiosity cues from skeptical challenges
+                            if role == "SKEPTIC" and t.claim_to_verify:
+                                sq = str(t.claim_to_verify).strip()
+                                if len(sq) > 10:
+                                    s_id = f"cue_{hashlib.sha256(sq.lower().encode()).hexdigest()[:12]}"
+                                    try:
+                                        self.curiosity.graph.upsert_curiosity_cue(
+                                            cue_id=s_id,
+                                            topic=sq,
+                                            domain="epistemic_audit",
+                                            rationale=f"Duda emergente del Escéptico durante auditoría de '{c_name}'",
+                                            priority=0.91,
+                                            state="PENDING",
+                                            source_universe="univ-default",
+                                        )
+                                        logger.info("Dialectic skeptic sprouted new curiosity seed: %s", sq)
+                                    except Exception as cue_exc:
+                                        logger.debug("Could not sprout dialectic cue: %s", cue_exc)
+
+                        turns_text = "\n".join(turns_summary)
+                        log_entry = (
+                            f"================================================================================\n"
+                            f"[{now_str}] 🧠 CICLO NOCTURNO #{cycle_num} · AUDITORÍA DIALÉCTICA & DUDA METÓDICA\n"
+                            f"• CONCEPTO AUDITADO: {c_name} (dominio: {c_domain})\n"
+                            f"• DEBATE COGNITIVO INTERNO:\n{turns_text}\n"
+                            f"• CONSENSO LOGRADO: {dialectic_report.consensus_reached}\n"
+                            f"• TIEMPO INVERSIÓN: {(time.perf_counter() - t0) * 1000.0:.1f} ms\n"
+                            f"================================================================================"
+                        )
+                        self._append_nocturnal_log(log_entry)
             except Exception as exc:
                 logger.warning("Error during autonomous dialectic audit: %s", exc)
 

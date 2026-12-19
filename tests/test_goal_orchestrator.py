@@ -565,7 +565,7 @@ def test_execute_task_writes_file_directly(tmp_path: Path) -> None:
 def test_cli_goal_command_runner(tmp_path: Path) -> None:
     """Test `synap goal` CLI invocation with mocked orchestrator."""
     out_dir = str(tmp_path / "cli_goal_output")
-    with patch("cli.main.GoalOrchestrator") as mock_orch_cls:
+    with patch("cli.commands.chat.GoalOrchestrator") as mock_orch_cls:
         mock_instance = MagicMock()
         mock_orch_cls.return_value = mock_instance
 
@@ -1032,3 +1032,28 @@ def test_sanitize_markdown_output_strips_outer_fences() -> None:
     # Case 3: Clean markdown without outer fences preserved untouched
     clean_text = "# Capítulo 1\n```python\nprint('code block inside')\n```"
     assert orchestrator._sanitize_markdown_output(clean_text) == clean_text
+
+
+def test_outline_payload_uses_the_configured_model() -> None:
+    """The chapter-outline request must carry the single configured model identity."""
+    orchestrator = GoalOrchestrator()
+    captured: list[dict[str, Any]] = []
+
+    def _urlopen(request: Any, *args: Any, **kwargs: Any) -> MagicMock:
+        captured.append(json.loads(request.data.decode("utf-8")))
+        outline = [{"title": f"Capítulo {i}", "focus": "Eje"} for i in range(1, 4)]
+        response = MagicMock()
+        response.read.return_value = json.dumps(
+            {"choices": [{"message": {"content": json.dumps(outline)}}]}
+        ).encode("utf-8")
+        response.__enter__.return_value = response
+        return response
+
+    # Patching the identity proves the payload reads it instead of a literal.
+    with patch("reasoning.goal.planning.MAIN_MODEL", "sentinel-model"), \
+         patch("urllib.request.urlopen", side_effect=_urlopen):
+        result = orchestrator._generate_subtopics_from_llm("tema", 3)
+
+    assert result is not None
+    assert captured, "the outline request must have been sent"
+    assert captured[0]["model"] == "sentinel-model"

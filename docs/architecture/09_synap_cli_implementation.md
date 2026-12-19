@@ -66,7 +66,7 @@ turn recorded in the EvictionMonitor → evicted turns → AsyncExtractionPipeli
 * **Streaming** — `InferenceClient.stream_completion` yields the chunks as
   they arrive; `render_markdown_stream` renders them in a `rich` live region.
 * **Background** — the turn is appended to the rolling buffer; once the
-  31,520-token watermark is exceeded, the evicted turns are handed to the
+  17,664-token watermark is exceeded, the evicted turns are handed to the
   asynchronous extraction pipeline with a non-blocking enqueue.
 * **Question ordinals** — the session keeps a per-universe counter that only
   advances on `USER` turns and stores the value with the turn

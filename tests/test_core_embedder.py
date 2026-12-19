@@ -52,7 +52,7 @@ def test_vector_index_persistence_and_embedder_space_guard(tmp_path: Path) -> No
         embedder=LocalHashEmbedder(),
     ) as s1:
         s1.graph.upsert_concept("c-db", "postgres pool", "infra", "ACTIVE")
-        added = s1.reindex_concepts()
+        added = s1.retrieval.reindex_concepts()
         assert added == 1
 
     usearch_path = Path(f"{db_path}.usearch")
@@ -68,8 +68,8 @@ def test_vector_index_persistence_and_embedder_space_guard(tmp_path: Path) -> No
         offline_simulation=True,
         embedder=LocalHashEmbedder(),
     ) as s2:
-        assert "c-db" in s2.vector_index
-        assert s2.reindex_concepts() == 0
+        assert "c-db" in s2.retrieval.vector_index
+        assert s2.retrieval.reindex_concepts() == 0
 
     # 3. Reopen with OnnxEmbedder -> detects vector-space mismatch, reindexes cleanly
     with ChatSession(
@@ -79,7 +79,7 @@ def test_vector_index_persistence_and_embedder_space_guard(tmp_path: Path) -> No
         offline_simulation=True,
         embedder=build_embedder("onnx", local_files_only=True),
     ) as s3:
-        assert "c-db" in s3.vector_index
+        assert "c-db" in s3.retrieval.vector_index
         assert tag_path.read_text(encoding="utf-8").strip() == "onnx:BAAI/bge-small-en-v1.5"
 
 
@@ -153,7 +153,7 @@ def test_no_false_positive_dead_ends_on_unrelated_spanish_query(tmp_path: Path) 
             rationale="RCE vulnerability via arbitrary deserialization.",
             penalty_weight=2.0,
         )
-        session.reindex_concepts()
+        session.retrieval.reindex_concepts()
 
         # 1. Completely unrelated Spanish prompt -> ZERO false-positive warnings
         unrelated = session.prepare_turn(
