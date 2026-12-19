@@ -76,7 +76,7 @@ flowchart TD
   2. An embedding vector $v_{\text{face}} \in \mathbb{R}^{512}$ is generated.
   3. Cosine similarity is computed against registered user embeddings stored in KùzuDB:
      $$\text{sim}(v_{\text{face}}, v_{\text{stored}}) = \frac{v_{\text{face}} \cdot v_{\text{stored}}}{\|v_{\text{face}}\| \|v_{\text{stored}}\|}$$
-  4. If $\text{sim} \ge 0.78$, the active session identity is anchored to the identified `User` node (e.g. `User(id='user_cesar')`).
+  4. If $\text{sim} \ge 0.78$, the active session identity is anchored to the identified `User` node (e.g. `User(id='user_demo')`).
 - **Graph Schema Extensions:**
   ```cypher
   CREATE NODE TABLE User (
