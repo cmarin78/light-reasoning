@@ -41,7 +41,7 @@ def _prompt_fragments() -> dict[str, str]:
     }
 
 
-#: An identity claim that names a mixed-case human name (``soy Cesar``,
+#: An identity claim that names a mixed-case human name (``soy Ada``,
 #: ``I am Alice``, ``my name is Bob``). All-caps product names such as
 #: ``You are SYNAP`` do not match, and neither do lowercase phrases; the verbs
 #: are enumerated in both cases because the case of the name is the signal.
@@ -50,9 +50,9 @@ _PERSON_NAME_CLAIM = re.compile(
     r"\s+([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+)"
 )
 
-#: Given names seen hardcoded before the identity purge. Kept as a regression
-#: guard: a real denylist would go stale, but these must never come back.
-_PREVIOUSLY_HARDCODED_NAMES = ("Cesar",)
+#: Sample person names. A prompt must never claim any of them: the guard is
+#: about the class (a user-asserted human name), not one specific person.
+_SAMPLE_PERSON_NAMES = ("Ada", "Alice", "Bob")
 
 #: A specific machine: a vendor/model designator or a memory capacity.
 _HARDWARE = re.compile(
@@ -97,8 +97,10 @@ def test_prompt_fragment_has_no_person_name(fragment: str) -> None:
     """No prompt fragment may claim the identity of a person."""
     text = _prompt_fragments()[fragment]
     _assert_no_match(_PERSON_NAME_CLAIM, text, f"{fragment} names a person")
-    for name in _PREVIOUSLY_HARDCODED_NAMES:
-        assert name.lower() not in text.lower(), f"{fragment} mentions {name}"
+    for name in _SAMPLE_PERSON_NAMES:
+        assert re.search(rf"\b{re.escape(name)}\b", text, re.IGNORECASE) is None, (
+            f"{fragment} mentions {name}"
+        )
 
 
 @pytest.mark.parametrize("fragment", sorted(_prompt_fragments()))

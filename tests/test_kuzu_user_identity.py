@@ -15,8 +15,8 @@ def temp_kuzu(tmp_path: Path) -> KuzuGraphEngine:
 
 def test_upsert_and_get_user_identity(temp_kuzu: KuzuGraphEngine) -> None:
     """Verify creating and updating UserIdentity nodes."""
-    user_id = "user_carlos_01"
-    name = "Carlos Marin"
+    user_id = "user_ada_01"
+    name = "Ada Lovelace"
     metadata = {"preferences": {"theme": "dark", "voice": "em_alex"}}
 
     temp_kuzu.upsert_user_identity(user_id=user_id, name=name, metadata=metadata)

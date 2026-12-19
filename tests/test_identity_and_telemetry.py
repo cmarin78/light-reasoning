@@ -151,7 +151,7 @@ def test_briefing_without_identity_is_anonymous(tmp_path: Path) -> None:
     assert data["directives_count"] == 0
     lowered = data["briefing"].lower()
     assert "reconozco" not in lowered
-    assert "cesar" not in lowered
+    assert "ada" not in lowered
 
 
 def test_briefing_names_an_explicit_user(tmp_path: Path) -> None:

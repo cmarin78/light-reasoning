@@ -94,12 +94,12 @@ def test_user_correction_is_consolidated_into_procedural_memory() -> None:
     session = _FakeSession()
 
     persisted = engine.process_and_persist(
-        "debes ser mas expeditivo", "cesar", "Cesar", session
+        "debes ser mas expeditivo", "ada", "Ada", session
     )
 
     assert len(persisted) == 1
     assert session.graph.heuristics[0]["source"] == "user_correction"
-    assert "ser más expeditivo" in session.graph.identities["cesar"]["metadata"][
+    assert "ser más expeditivo" in session.graph.identities["ada"]["metadata"][
         "directives"
     ][0]
 
@@ -107,25 +107,25 @@ def test_user_correction_is_consolidated_into_procedural_memory() -> None:
 def test_directives_feed_back_from_both_stores() -> None:
     engine = UserLearningEngine()
     session = _FakeSession()
-    engine.process_and_persist("debes ser mas expeditivo", "cesar", "Cesar", session)
+    engine.process_and_persist("debes ser mas expeditivo", "ada", "Ada", session)
 
-    prompt = engine.get_user_directives_prompt("cesar", session)
+    prompt = engine.get_user_directives_prompt("ada", session)
     assert "ser más expeditivo" in prompt
 
     # Even if the durable identity list is lost, the procedural heuristic
     # still returns the directive to the prompt.
-    session.graph.identities["cesar"]["metadata"]["directives"] = []
-    prompt = engine.get_user_directives_prompt("cesar", session)
+    session.graph.identities["ada"]["metadata"]["directives"] = []
+    prompt = engine.get_user_directives_prompt("ada", session)
     assert "ser más expeditivo" in prompt
 
 
 def test_repeated_corrections_consolidate_without_duplicates() -> None:
     engine = UserLearningEngine()
     session = _FakeSession()
-    engine.process_and_persist("debes ser mas expeditivo", "cesar", "Cesar", session)
-    engine.process_and_persist("debes ser mas expeditivo", "cesar", "Cesar", session)
+    engine.process_and_persist("debes ser mas expeditivo", "ada", "Ada", session)
+    engine.process_and_persist("debes ser mas expeditivo", "ada", "Ada", session)
 
-    directives = engine.consolidate_directives("cesar", session)
+    directives = engine.consolidate_directives("ada", session)
     assert len(directives) == len({directive.lower() for directive in directives})
 
 
