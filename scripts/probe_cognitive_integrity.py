@@ -302,6 +302,9 @@ def main() -> int:
                 r"no (?:mencion|dijiste|tenés|tengo|sé)",
                 r"no (?:has|ha|había|hemos|he|fue|fuiste) (?:sido )?(?:proporcionad|mencionad|dich|dad|compartid|enviad|indicad)\w*",
                 r"no (?:dispongo|conozco|cuento con)",
+                r"no (?:puedo|podría) proporcionar",
+                r"no proporcionó",
+                r"no (?:está|estaba) disponible",
                 r"desconozco",
             ],
         )
