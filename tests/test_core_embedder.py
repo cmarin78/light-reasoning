@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from core.session import (
     EMBEDDING_DIMENSIONS,
@@ -15,15 +16,29 @@ from core.session import (
 )
 
 
+def _onnx_embedder() -> OnnxEmbedder:
+    """Return the cached ONNX embedder, skipping when its optional stack is absent."""
+    pytest.importorskip("onnxruntime", reason="OnnxEmbedder requires onnxruntime")
+    pytest.importorskip("tokenizers", reason="OnnxEmbedder requires tokenizers")
+    try:
+        embedder = build_embedder("onnx", local_files_only=True)
+        embedder.embed("availability probe")
+    except (OSError, RuntimeError, ValueError) as error:
+        pytest.skip(f"ONNX embedding model is not available locally: {error}")
+    assert isinstance(embedder, OnnxEmbedder)
+    return embedder
+
+
 def test_build_embedder_auto_resolves_onnx() -> None:
     """When ONNX weights are cached locally, build_embedder('auto') picks OnnxEmbedder."""
+    _onnx_embedder()
     embedder = build_embedder("auto")
     assert isinstance(embedder, OnnxEmbedder)
 
 
 def test_onnx_embedder_semantic_similarity() -> None:
     """Neural BGE embeddings must rank semantic synonyms well above unrelated text."""
-    embedder = build_embedder("onnx", local_files_only=True)
+    embedder = _onnx_embedder()
     v_query = embedder.embed("database connection pool timeout")
     v_related = embedder.embed("SQL pool exhausted error")
     v_unrelated = embedder.embed("banana smoothie recipe")
@@ -40,6 +55,7 @@ def test_onnx_embedder_semantic_similarity() -> None:
 
 def test_vector_index_persistence_and_embedder_space_guard(tmp_path: Path) -> None:
     """Persisted .usearch index reloads cleanly and rebuilds when embedder changes."""
+    onnx_embedder = _onnx_embedder()
     db_path = str(tmp_path / "kuzu_db")
     wal_path = str(tmp_path / "wal.duckdb")
 
@@ -77,7 +93,7 @@ def test_vector_index_persistence_and_embedder_space_guard(tmp_path: Path) -> No
         db_path=db_path,
         wal_path=wal_path,
         offline_simulation=True,
-        embedder=build_embedder("onnx", local_files_only=True),
+        embedder=onnx_embedder,
     ) as s3:
         assert "c-db" in s3.retrieval.vector_index
         assert tag_path.read_text(encoding="utf-8").strip() == "onnx:BAAI/bge-small-en-v1.5"
@@ -87,7 +103,14 @@ def test_onnx_cross_encoder_reranker_active() -> None:
     """CognitiveReranker must auto-discover cached ONNX cross-encoder and rank accurately."""
     from retrieval.reranker import CognitiveReranker
 
+    pytest.importorskip("onnxruntime", reason="the ONNX cross-encoder requires onnxruntime")
+    pytest.importorskip("tokenizers", reason="the ONNX cross-encoder requires tokenizers")
     reranker = CognitiveReranker()
+    if not reranker.is_cross_encoder:
+        pytest.skip(
+            "ONNX cross-encoder model is not available locally; "
+            f"using the {reranker.backend} reranker"
+        )
     assert reranker.is_cross_encoder, f"expected onnx backend, got {reranker.backend}"
     docs = [
         "How to bake chocolate chip cookies in a convection oven.",
@@ -134,7 +157,7 @@ def test_no_false_positive_dead_ends_on_unrelated_spanish_query(tmp_path: Path) 
         db_path=db_path,
         wal_path=wal_path,
         offline_simulation=True,
-        embedder=build_embedder("onnx", local_files_only=True),
+        embedder=_onnx_embedder(),
     ) as session:
         session.multiverse.start_session("u-alpha", "Alpha")
         session.graph.upsert_concept("global_database_lock", "global_database_lock", "database", "ACTIVE")

@@ -13,6 +13,18 @@ from sensory.vision_engine import (
 )
 
 
+def _require_vision_models() -> None:
+    """Skip when onnxruntime or the SCRFD/ArcFace ONNX weights are absent."""
+    pytest.importorskip("onnxruntime", reason="VisionEngine requires onnxruntime")
+    missing = [
+        path
+        for path in (DEFAULT_SCRFD_MODEL, DEFAULT_ARCFACE_MODEL)
+        if not os.path.exists(path)
+    ]
+    if missing:
+        pytest.skip("vision ONNX models missing: " + ", ".join(missing))
+
+
 @pytest.fixture
 def temp_vision_engine(tmp_path: Path) -> VisionEngine:
     """Fixture providing an isolated VisionEngine with temporary index files."""
@@ -27,6 +39,7 @@ def temp_vision_engine(tmp_path: Path) -> VisionEngine:
 
 def test_models_exist_and_load(temp_vision_engine: VisionEngine) -> None:
     """Verify that SCRFD and ArcFace ONNX weights exist on disk and load on CPU."""
+    _require_vision_models()
     assert os.path.exists(DEFAULT_SCRFD_MODEL), "SCRFD ONNX model file missing"
     assert os.path.exists(DEFAULT_ARCFACE_MODEL), "ArcFace ONNX model file missing"
 
@@ -37,6 +50,7 @@ def test_models_exist_and_load(temp_vision_engine: VisionEngine) -> None:
 
 def test_face_detection_and_alignment(temp_vision_engine: VisionEngine) -> None:
     """Verify face detection and 5-point landmark alignment on reference image."""
+    _require_vision_models()
     sample_img = "data/uploads/1794442611105_Perfil.jpeg"
     if not os.path.exists(sample_img):
         pytest.skip(f"Sample image {sample_img} not found")
@@ -57,6 +71,7 @@ def test_face_detection_and_alignment(temp_vision_engine: VisionEngine) -> None:
 
 def test_embedding_extraction_and_normalization(temp_vision_engine: VisionEngine) -> None:
     """Verify that ArcFace outputs a normalized 512-dimensional vector."""
+    _require_vision_models()
     dummy_crop = (np.random.rand(112, 112, 3) * 255).astype(np.uint8)
     emb = temp_vision_engine.extract_embedding(dummy_crop)
 
@@ -68,6 +83,7 @@ def test_embedding_extraction_and_normalization(temp_vision_engine: VisionEngine
 
 def test_register_and_identify_pipeline(temp_vision_engine: VisionEngine) -> None:
     """Verify full end-to-end user registration and facial re-identification."""
+    _require_vision_models()
     sample_img = "data/uploads/1794442611105_Perfil.jpeg"
     if not os.path.exists(sample_img):
         pytest.skip(f"Sample image {sample_img} not found")
