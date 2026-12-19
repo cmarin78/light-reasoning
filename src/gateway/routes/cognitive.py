@@ -182,12 +182,15 @@ def register_cognitive_routes(app: FastAPI, session_manager: SessionManager) -> 
         problem = str(payload.get("problem", "")).strip()
         context = str(payload.get("context", "")).strip()
         universe_id = str(payload.get("universe_id", "")).strip() or None
+        approach = str(payload.get("approach", "")).strip() or None
         if not problem:
             raise HTTPException(status_code=400, detail="problem is required")
         session = session_manager.session()
         from reasoning.inner_dialogue import InnerDialogueEngine
         engine = InnerDialogueEngine(session)
-        report = engine.conduct_dialogue(problem, context, parent_universe_id=universe_id)
+        report = engine.conduct_dialogue(
+            problem, context, parent_universe_id=universe_id, approach=approach
+        )
         return {
             "problem": report.problem,
             "ephemeral_universe_id": report.ephemeral_universe_id,
