@@ -935,29 +935,77 @@ def _make_local_fork_handler(session: ChatSession) -> CommandHandler:
     return handle
 
 
+def _parse_dialectic_args(args: str) -> tuple[str, str | None]:
+    """Split ``--approach <name>`` out of the dialectic arguments.
+
+    The option is accepted anywhere (``--approach name`` or
+    ``--approach=name``); everything else is the problem text.
+    """
+    tokens = args.split()
+    approach: str | None = None
+    problem: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--approach":
+            if index + 1 < len(tokens):
+                approach = tokens[index + 1]
+                index += 2
+            else:
+                index += 1
+            continue
+        if token.startswith("--approach="):
+            approach = token.split("=", 1)[1]
+            index += 1
+            continue
+        problem.append(token)
+        index += 1
+    return " ".join(problem), approach
+
+
 def _make_dialectic_handler(
     gateway_url: str,
     get_universe: Callable[[], str],
 ) -> CommandHandler:
     def handle(args: str, console: Console) -> CommandOutcome:
-        if not args:
+        problem, approach = _parse_dialectic_args(args)
+        if not problem:
             console.print(
                 Text(
-                    "\n  usage: /dialectic <problema o propuesta técnica para debatir internamente>\n",
+                    "\n  usage: /dialectic [--approach <enfoque>] <problema o propuesta técnica para debatir internamente>\n",
                     style="bold yellow",
                 )
             )
             return CommandOutcome.HANDLED
+        if approach is not None:
+            # Imported here: the CLI only needs the registry to validate the
+            # flag, and the reasoning package pulls in heavy dependencies.
+            from reasoning.inner_dialogue import APPROACHES, DEFAULT_DIALECTIC_APPROACH
+
+            if approach.lower() not in APPROACHES:
+                console.print(
+                    Text(
+                        f"\n  ⚠️ Enfoque desconocido '{approach}'. Se usará "
+                        f"'{DEFAULT_DIALECTIC_APPROACH}'.\n  Enfoques disponibles: "
+                        f"{', '.join(sorted(APPROACHES))}\n",
+                        style="bold yellow",
+                    )
+                )
+                approach = None
         console.print(
             Text(
-                f"\n  🧠 Iniciando debate dialéctico interno en universo efímero sobre: '{args}'...",
+                f"\n  🧠 Iniciando debate dialéctico interno en universo efímero sobre: '{problem}'"
+                f"{f' (enfoque: {approach})' if approach else ''}...",
                 style="bold magenta",
             )
         )
+        data: dict[str, Any] = {"problem": problem, "universe_id": get_universe()}
+        if approach is not None:
+            data["approach"] = approach
         res = _gateway_json(
             "/api/dialectic/debate",
             method="POST",
-            data={"problem": args, "universe_id": get_universe()},
+            data=data,
             url=gateway_url,
         )
         payload = res if isinstance(res, dict) else {}

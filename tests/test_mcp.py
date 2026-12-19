@@ -265,6 +265,257 @@ def test_web_search_ranks_official_first_and_annotates_sources() -> None:
     assert community["freshness"] == "stale"
 
 
+def _mock_http_response(payload: dict[str, Any]) -> MagicMock:
+    """Build a urlopen-style context manager that yields ``payload`` as JSON."""
+    resp = MagicMock()
+    resp.read.return_value = json.dumps(payload).encode("utf-8")
+    resp.__enter__.return_value = resp
+    return resp
+
+
+def test_search_provider_auto_selects_by_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`auto` picks the first key-backed provider and falls back to SearXNG."""
+    from inference import config as _config
+    from mcp.tools.web_search import _resolve_search_provider
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "auto")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "")
+    assert _resolve_search_provider() == ("searxng", [])
+
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "brave-key")
+    assert _resolve_search_provider() == ("brave", [])
+
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "tavily-key")
+    assert _resolve_search_provider() == ("tavily", [])
+
+
+def test_search_provider_explicit_without_key_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicitly requested provider without a key is unavailable and SearXNG runs."""
+    from inference import config as _config
+    from mcp.tools.web_search import _resolve_search_provider
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "brave")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "")
+    provider, unavailable = _resolve_search_provider()
+    assert provider == "searxng"
+    assert any("brave" in note and "API key" in note for note in unavailable)
+
+
+def test_brave_provider_maps_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Brave's GET request and web.results payload map onto the shared pool shape."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "brave")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "brave-key")
+    payload = {
+        "web": {
+            "results": [
+                {
+                    "title": "Brave Docs",
+                    "url": "https://brave.example/docs",
+                    "description": "Brave result snippet",
+                    "page_age": "2026-01-02T00:00:00",
+                }
+            ]
+        }
+    }
+    captured: dict[str, Any] = {}
+
+    def fake_urlopen(req: Any, timeout: Any = None) -> Any:
+        captured["req"] = req
+        return _mock_http_response(payload)
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = web_search("brave query", max_results=3, verify_sources=False)
+
+    assert result["provider"] == "brave"
+    assert result["engines_unavailable"] == []
+    assert result["results"][0]["url"] == "https://brave.example/docs"
+    assert result["results"][0]["engine"] == "brave"
+    assert result["results"][0]["published_date"].startswith("2026-01-02")
+
+    req = captured["req"]
+    assert "api.search.brave.com/res/v1/web/search" in req.full_url
+    assert "q=brave+query" in req.full_url
+    assert req.get_header("X-subscription-token") == "brave-key"
+
+
+def test_tavily_provider_maps_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tavily's POST body, bearer auth and results payload map onto the shared shape."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "tavily")
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "tvly-key")
+    payload = {
+        "results": [
+            {
+                "title": "Tavily Docs",
+                "url": "https://tavily.example/docs",
+                "content": "Tavily result snippet",
+                "published_date": "2026-02-03",
+            }
+        ]
+    }
+    captured: dict[str, Any] = {}
+
+    def fake_urlopen(req: Any, timeout: Any = None) -> Any:
+        captured["req"] = req
+        return _mock_http_response(payload)
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = web_search("tavily query", max_results=3, verify_sources=False)
+
+    assert result["provider"] == "tavily"
+    assert result["engines_unavailable"] == []
+    assert result["results"][0]["url"] == "https://tavily.example/docs"
+    assert result["results"][0]["engine"] == "tavily"
+    assert result["results"][0]["published_date"].startswith("2026-02-03")
+
+    req = captured["req"]
+    assert req.get_method() == "POST"
+    assert req.full_url == _config.TAVILY_SEARCH_URL
+    assert req.get_header("Authorization") == "Bearer tvly-key"
+    body = json.loads(req.data.decode("utf-8"))
+    assert body["query"] == "tavily query"
+    assert body["search_depth"] == "basic"
+
+
+def test_langsearch_provider_maps_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LangSearch's POST body, bearer auth and webPages payload map onto the shared shape."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "langsearch")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "ls-key")
+    payload = {
+        "code": 200,
+        "data": {
+            "webPages": {
+                "value": [
+                    {
+                        "name": "LangSearch Docs",
+                        "url": "https://langsearch.example/docs",
+                        "snippet": "LangSearch result snippet",
+                        "datePublished": "2026-03-04T10:00:00Z",
+                    },
+                    {
+                        "name": "LangSearch Text",
+                        "url": "https://langsearch.example/text",
+                        "text": "Full text body",
+                    },
+                ]
+            }
+        },
+    }
+    captured: dict[str, Any] = {}
+
+    def fake_urlopen(req: Any, timeout: Any = None) -> Any:
+        captured["req"] = req
+        return _mock_http_response(payload)
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = web_search("langsearch query", max_results=3, verify_sources=False)
+
+    assert result["provider"] == "langsearch"
+    assert result["engines_unavailable"] == []
+    by_url = {item["url"]: item for item in result["results"]}
+    docs = by_url["https://langsearch.example/docs"]
+    assert docs["engine"] == "langsearch"
+    assert docs["snippet"] == "LangSearch result snippet"
+    assert docs["published_date"].startswith("2026-03-04")
+    assert by_url["https://langsearch.example/text"]["snippet"] == "Full text body"
+
+    req = captured["req"]
+    assert req.get_method() == "POST"
+    assert req.full_url == _config.LANGSEARCH_SEARCH_URL
+    assert req.get_header("Authorization") == "Bearer ls-key"
+    assert req.get_header("Content-type") == "application/json"
+    body = json.loads(req.data.decode("utf-8"))
+    assert body["query"] == "langsearch query"
+    assert body["count"] >= 3
+
+
+def test_langsearch_non_200_code_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A LangSearch error payload is reported, never treated as an empty result."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "langsearch")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "ls-key")
+    payload = {"code": 429, "message": "daily quota exceeded"}
+
+    with patch("urllib.request.urlopen", return_value=_mock_http_response(payload)):
+        result = web_search("langsearch query", max_results=3, verify_sources=False)
+
+    assert result["provider"] == "langsearch"
+    assert result["total_found"] == 0
+    assert any(
+        "daily quota exceeded" in note for note in result["engines_unavailable"]
+    )
+
+
+def test_search_provider_auto_prefers_langsearch_after_brave_and_tavily(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`auto` uses LangSearch only when Brave and Tavily have no key."""
+    from inference import config as _config
+    from mcp.tools.web_search import _resolve_search_provider
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "auto")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "ls-key")
+    assert _resolve_search_provider() == ("langsearch", [])
+
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "tavily-key")
+    assert _resolve_search_provider() == ("tavily", [])
+
+
+def test_searxng_provider_surfaces_unresponsive_engines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SearXNG engine outages are flattened into the observation."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "searxng")
+    payload = {
+        "results": [
+            {
+                "title": "Source",
+                "url": "https://example.com/source",
+                "content": "Snippet",
+                "engine": "bing",
+            }
+        ],
+        "unresponsive_engines": [["google", "blocked"], ["duckduckgo", "timeout"]],
+    }
+    with patch("urllib.request.urlopen", return_value=_mock_http_response(payload)):
+        result = web_search("provider test", max_results=3, verify_sources=False)
+
+    assert result["provider"] == "searxng"
+    assert result["engines_unavailable"] == ["google: blocked", "duckduckgo: timeout"]
+
+
+def test_empty_result_explains_provider_and_unavailable_engines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty result still reports which provider ran and what was unavailable."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "searxng")
+    payload = {"results": [], "unresponsive_engines": [["google", "blocked"]]}
+    with patch("urllib.request.urlopen", return_value=_mock_http_response(payload)):
+        result = web_search("nothing here", max_results=3, verify_sources=False)
+
+    assert result["total_found"] == 0
+    assert result["provider"] == "searxng"
+    assert result["engines_unavailable"] == ["google: blocked"]
+
+
 def test_verify_source_mcp_tool_execution() -> None:
     """verify_source tool is registered in MCPRegistry and returns status."""
     res_valid = default_registry.execute(

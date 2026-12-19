@@ -47,9 +47,41 @@ MAIN_MODEL_REQUEST_ID: Final[str] = _env(
 #: stream and the gateway share it so neither side cuts a slow turn short.
 DEFAULT_TURN_TIMEOUT_SEC: Final[float] = 300.0
 
+#: Dialectic approach used by the inner dialogue when the caller names none.
+#: An unknown value falls back to ``standard`` at resolution time.
+DIALECTIC_APPROACH: Final[str] = _env("SYNAP_DIALECTIC_APPROACH", "standard")
+
 #: Fallback identity for a request that does not name its user. Empty means
 #: anonymous: no recognition, no user directives and no user-state writes.
 DEFAULT_USER_NAME: Final[str] = _env("SYNAP_DEFAULT_USER_NAME", "")
+
+#: Web-search backend used by ``mcp.tools.web_search``. ``auto`` tries the
+#: key-backed providers in order (brave, tavily, langsearch) and falls back to
+#: SearXNG; ``searxng``, ``brave``, ``tavily`` and ``langsearch`` force one
+#: provider. A key-backed provider without its key is unavailable, so the
+#: caller reports it and runs SearXNG instead.
+SEARCH_PROVIDER: Final[str] = _env("SYNAP_SEARCH_PROVIDER", "auto")
+
+#: SearXNG JSON endpoint. It is keyless, so it is always the default fallback.
+SEARXNG_URL: Final[str] = _env("SYNAP_SEARXNG_URL", "http://127.0.0.1:8088/search")
+
+#: Brave Search API endpoint and subscription token. Empty key = unavailable.
+BRAVE_SEARCH_URL: Final[str] = _env(
+    "SYNAP_BRAVE_SEARCH_URL", "https://api.search.brave.com/res/v1/web/search"
+)
+BRAVE_SEARCH_API_KEY: Final[str] = _env("SYNAP_BRAVE_SEARCH_API_KEY", "")
+
+#: Tavily Search API endpoint and key. Empty key = unavailable.
+TAVILY_SEARCH_URL: Final[str] = _env(
+    "SYNAP_TAVILY_SEARCH_URL", "https://api.tavily.com/search"
+)
+TAVILY_SEARCH_API_KEY: Final[str] = _env("SYNAP_TAVILY_SEARCH_API_KEY", "")
+
+#: LangSearch web-search API endpoint and key. Empty key = unavailable.
+LANGSEARCH_SEARCH_URL: Final[str] = _env(
+    "SYNAP_LANGSEARCH_SEARCH_URL", "https://api.langsearch.com/v1/web-search"
+)
+LANGSEARCH_API_KEY: Final[str] = _env("SYNAP_LANGSEARCH_API_KEY", "")
 
 #: Hardware labels shown in prompts and status displays. They describe the
 #: deployment's configuration, never a measurement: endpoints that report
