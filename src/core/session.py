@@ -933,9 +933,9 @@ class ChatSession:
 
         snippets = [_clip_window(str(hit["content"])) for hit in candidates]
         if self.retrieval.reranker.is_cross_encoder:
-            best_scores = list(self.retrieval.reranker.score(query, snippets))
+            best_scores = self.retrieval.score_documents(query, snippets)
             for subq in subqueries:
-                sub_scores = self.retrieval.reranker.score(subq, snippets)
+                sub_scores = self.retrieval.score_documents(subq, snippets)
                 for i, sc in enumerate(sub_scores):
                     best_scores[i] = max(best_scores[i], sc)
             scored = [
@@ -1095,11 +1095,14 @@ class ChatSession:
         if self._fast_path_budget_spent(started):
             degraded_stages.append("procedural_recall")
         else:
-            procedural_heuristics = self.procedural.retrieve_heuristics(user_text)
+            # Like the semantic retrieval, procedural recall matches the
+            # question itself: the temporal anchor is machine metadata and
+            # only dilutes the heuristic embedding.
+            procedural_heuristics = self.procedural.retrieve_heuristics(semantic_query)
             # Proactive grounding: the consolidated experiences of the past
             # sessions that match this question are injected as directives, so
             # the model starts from what was learned instead of rediscovering it.
-            procedural_experiences = self.procedural.retrieve_experiences(user_text)
+            procedural_experiences = self.procedural.retrieve_experiences(semantic_query)
 
         effective_user_text = user_text
         if "[ANCLAJE TEMPORAL:" not in user_text:

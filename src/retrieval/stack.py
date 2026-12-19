@@ -9,7 +9,9 @@ the cognitive pipeline; this stack keeps the retrieval machinery.
 from __future__ import annotations
 
 import os
+import threading
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any, Final, Protocol
 
@@ -28,6 +30,19 @@ __all__ = ["RetrievalStack"]
 #: score >= -8.5.
 CROSS_ENCODER_MIN_LOGIT: Final[float] = -9.5
 
+#: Documents scored per cross-encoder call. A batch pads every document to the
+#: longest one, so scoring a length-sorted pool in small chunks keeps the
+#: attention work proportional to the real lengths instead of the worst
+#: document of the whole pool.
+RERANK_BATCH_SIZE: Final[int] = 4
+
+#: Per-thread memo of query embeddings. Several stages of one turn embed the
+#: same question (semantic retrieval and procedural recall); the embedder is
+#: deterministic, so recomputing the identical vector only burns CPU. It is
+#: thread-local so the background extraction workers never evict the turn's
+#: entry, and bounded so a long-lived process cannot grow it without limit.
+EMBEDDING_MEMO_SIZE: Final[int] = 32
+
 
 class Embedder(Protocol):
     """The embedding surface the stack needs."""
@@ -35,6 +50,39 @@ class Embedder(Protocol):
     def embed(self, text: str) -> np.ndarray:
         """Return the embedding of ``text`` as a 1-D float32 array."""
         ...
+
+
+class _MemoizedEmbedder:
+    """Bounded, thread-local memo in front of an embedder.
+
+    Embeddings are a pure function of the text, so returning the cached vector
+    is indistinguishable from recomputing it. The memo only removes repeated
+    forward passes of the same text within a thread (one turn embeds its
+    question in retrieval and again in procedural recall).
+    """
+
+    def __init__(self, embedder: Embedder, maxsize: int = EMBEDDING_MEMO_SIZE) -> None:
+        if maxsize <= 0:
+            raise ValueError("maxsize must be positive")
+        self._embedder = embedder
+        self._maxsize = maxsize
+        self._local = threading.local()
+
+    def embed(self, text: str) -> np.ndarray:
+        cache: OrderedDict[str, np.ndarray] | None = getattr(self._local, "cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._local.cache = cache
+        hit = cache.get(text)
+        if hit is not None:
+            cache.move_to_end(text)
+            return hit
+        vector = self._embedder.embed(text)
+        cache[text] = vector
+        if len(cache) > self._maxsize:
+            cache.popitem(last=False)
+        return vector
+
 
 
 class RetrievalStack:
@@ -52,7 +100,7 @@ class RetrievalStack:
         lexical_guard: bool,
     ) -> None:
         self.graph = graph
-        self.embedder = embedder
+        self.embedder: Embedder = _MemoizedEmbedder(embedder)
         self.min_similarity = min_similarity
         self.embedder_tag = embedder_tag
         #: Verify lexical overlap before trusting a hash-embedder similarity.
@@ -157,6 +205,34 @@ class RetrievalStack:
             key=lambda item: -item[1],
         )
 
+    def score_documents(self, query: str, documents: Sequence[str]) -> list[float]:
+        """Return the cross-encoder score of every document, batched by length.
+
+        Cross-encoder logits are independent per ``(query, document)`` pair,
+        but a batch pads every document to the longest one: one long concept
+        name makes the whole pool pay its attention cost. Sorting by length and
+        scoring ``RERANK_BATCH_SIZE`` documents at a time keeps each padded
+        batch short while every individual score stays exactly the same, and
+        the results are scattered back to the caller's order.
+
+        The lexical backend is scored in one call on purpose: its BM25
+        statistics (idf, average document length) depend on the whole pool, so
+        splitting it would change the scores.
+        """
+        docs = list(documents)
+        if not docs:
+            return []
+        if not self.reranker.is_cross_encoder or len(docs) <= RERANK_BATCH_SIZE:
+            return [float(score) for score in self.reranker.score(query, docs)]
+        order = sorted(range(len(docs)), key=lambda index: (len(docs[index]), index))
+        scores = [0.0] * len(docs)
+        for start in range(0, len(order), RERANK_BATCH_SIZE):
+            batch = order[start : start + RERANK_BATCH_SIZE]
+            batch_scores = self.reranker.score(query, [docs[index] for index in batch])
+            for index, score in zip(batch, batch_scores):
+                scores[index] = float(score)
+        return scores
+
     def rerank_concepts(
         self,
         query: str,
@@ -219,9 +295,9 @@ class RetrievalStack:
 
         documents = [texts.get(key, key) for key, _ in candidates]
         if self.reranker.is_cross_encoder:
-            best_scores = list(self.reranker.score(query, documents))
+            best_scores = self.score_documents(query, documents)
             for subquery in subqueries:
-                sub_scores = self.reranker.score(subquery, documents)
+                sub_scores = self.score_documents(subquery, documents)
                 for idx, score in enumerate(sub_scores):
                     best_scores[idx] = max(best_scores[idx], score)
             kept = [

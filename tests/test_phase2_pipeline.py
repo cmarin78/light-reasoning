@@ -866,6 +866,133 @@ def test_prepare_turn_records_a_stage_over_its_limit(
     assert prepared.prompt
 
 
+class _CountingEmbedder(LocalHashEmbedder):
+    """Deterministic embedder that records every text it is asked to embed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[str] = []
+
+    def embed(self, text: str) -> np.ndarray:
+        self.calls.append(text)
+        return super().embed(text)
+
+
+def test_fast_path_embeds_the_question_once(tmp_path: Path) -> None:
+    """Semantic retrieval and procedural recall share one query embedding.
+
+    The embedder is deterministic, so embedding the same question again in a
+    later stage of the same turn only burns CPU (the ONNX encoder is one of
+    the slowest stages of the fast path). The temporal anchor is machine
+    metadata, not part of the question: procedural recall must receive the
+    same stripped text as the semantic retrieval, so the second stage is a
+    cache hit instead of a second forward pass.
+    """
+    embedder = _CountingEmbedder()
+    with ChatSession(
+        universe_id="u-embed-once",
+        db_path=str(tmp_path / "kuzu_embed_once"),
+        wal_path=str(tmp_path / "wal_embed_once.duckdb"),
+        offline_simulation=True,
+        embedder=embedder,
+    ) as session:
+        # One indexed heuristic makes the procedural recall embed the question.
+        session.procedural.store_heuristic(
+            {
+                "trigger": "hola mundo",
+                "lesson": "saluda al usuario",
+                "avoid": "",
+                "action": "responder",
+            },
+            universe_id="u-embed-once",
+        )
+        embedder.calls.clear()
+        session.prepare_turn(f"{build_temporal_anchor()}\nhola mundo")
+
+    assert embedder.calls == ["hola mundo"], (
+        "the question must reach the embedder once, stripped of the temporal "
+        f"anchor; got {embedder.calls}"
+    )
+
+
+class _RecordingCrossEncoder:
+    """Cross-encoder stand-in that records the batches it is asked to score."""
+
+    is_cross_encoder = True
+
+    def __init__(self) -> None:
+        self.batches: list[list[str]] = []
+
+    def score(self, query: str, documents: Any) -> list[float]:
+        batch = list(documents)
+        self.batches.append(batch)
+        return [float(len(document)) for document in batch]
+
+
+def test_cross_encoder_batches_by_length(tmp_path: Path) -> None:
+    """A long document must not pad every short one of the same batch.
+
+    Cross-encoder logits are independent per (query, document) pair, but a
+    batch pads every document to the longest one, so the attention work is
+    the batch size times the worst length. Sorting by length and scoring in
+    small batches keeps the padded work proportional to the real lengths
+    without changing any score.
+    """
+    with _budget_session(tmp_path, "bucketed-rerank") as session:
+        reranker = _RecordingCrossEncoder()
+        session.retrieval.reranker = reranker  # type: ignore[assignment]
+        documents = ["a" * 10, "b" * 2, "c" * 100, "d" * 3, "e" * 4]
+
+        scores = session.retrieval.score_documents("query", documents)
+
+    assert scores == [10.0, 2.0, 100.0, 3.0, 4.0], (
+        "scores must stay aligned with the input order"
+    )
+    assert sorted(doc for batch in reranker.batches for doc in batch) == sorted(documents)
+    assert all(len(batch) <= 4 for batch in reranker.batches)
+    assert [max(len(doc) for doc in batch) for batch in reranker.batches] == [10, 100], (
+        "the 100-token outlier must be scored alone, not padding four short documents"
+    )
+
+
+def test_rerank_concepts_uses_the_length_bucketed_scorer(tmp_path: Path) -> None:
+    """The concept rerank goes through the batched scorer, not one giant batch."""
+    with _budget_session(tmp_path, "bucketed-concepts") as session:
+        reranker = _RecordingCrossEncoder()
+        session.retrieval.reranker = reranker  # type: ignore[assignment]
+        session.retrieval.lexical_guard = False
+        candidates = [(f"concept_{index}", 1.0 - index * 0.01) for index in range(6)]
+
+        ranked = session.retrieval.rerank_concepts("query", candidates)
+
+    assert sorted(key for key, _ in ranked) == sorted(key for key, _ in candidates)
+    assert len(reranker.batches) > 1, "six documents must be split into length buckets"
+
+
+def test_wal_hydration_batches_by_length(tmp_path: Path) -> None:
+    """Evicted-turn recovery scores its snippets through the batched scorer."""
+    with _budget_session(tmp_path, "bucketed-wal") as session:
+        universe = "u-bucketed-wal"
+        for index, length in enumerate((20, 40, 80, 160, 320)):
+            session.wal.append_event(
+                f"{universe}:turn-{index:04d}",
+                universe,
+                index,
+                "ASSISTANT",
+                f"query terms unique{index} " + "x" * length,
+            )
+        reranker = _RecordingCrossEncoder()
+        session.retrieval.reranker = reranker  # type: ignore[assignment]
+
+        hydrated = session._hydrate_evicted_wal_snippets(
+            universe, "query terms", [], [], max_snippets=3
+        )
+
+    assert hydrated, "the matching evicted turns must be recovered"
+    assert len(reranker.batches) > 1, "the snippets must be split into length buckets"
+    assert all(len(batch) <= 4 for batch in reranker.batches)
+
+
 # ----------------------------------------------------------------------
 # Cross-universe dead-end transfer through the fast path
 # ----------------------------------------------------------------------
