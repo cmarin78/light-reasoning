@@ -1,4 +1,16 @@
-"""Web search tool for Synap via local SearXNG instance with live source verification."""
+"""Web search tool for Synap with pluggable providers and live source verification.
+
+Providers are selected through ``inference.config``:
+
+- ``SYNAP_SEARCH_PROVIDER=auto`` (default) runs the first key-backed provider
+  and otherwise SearXNG. ``searxng``, ``brave`` and ``tavily`` force one.
+- ``SYNAP_SEARXNG_URL`` points at the keyless SearXNG JSON endpoint.
+- ``SYNAP_BRAVE_SEARCH_API_KEY`` enables Brave (``SYNAP_BRAVE_SEARCH_URL``).
+- ``SYNAP_TAVILY_SEARCH_API_KEY`` enables Tavily (``SYNAP_TAVILY_SEARCH_URL``).
+
+A key-backed provider without its key is reported unavailable and SearXNG
+runs instead, so an empty result always explains which provider ran.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +29,7 @@ from datetime import date as _date
 from email.utils import parsedate_to_datetime
 from typing import Any, Final
 
+from inference import config as _config
 from retrieval.reranker import CognitiveReranker
 
 logger = logging.getLogger("synap.mcp.web_search")
@@ -250,6 +263,188 @@ def _pool_item(item: dict[str, Any], rank: int) -> dict[str, Any]:
         "_published": _first_publication_date(item),
         "_upstream_rank": rank,
     }
+
+
+#: Providers the seam knows how to run, in ``auto`` preference order.
+_SEARCH_PROVIDERS: Final[tuple[str, ...]] = ("brave", "tavily", "searxng")
+
+
+def _engine_label(entry: Any) -> str:
+    """Flatten one ``unresponsive_engines`` entry into ``"engine: reason"``."""
+    if isinstance(entry, (list, tuple)) and entry:
+        name = str(entry[0])
+        reason = str(entry[1]) if len(entry) > 1 else ""
+        return f"{name}: {reason}" if reason else name
+    if isinstance(entry, dict):
+        name = str(entry.get("engine") or entry.get("name") or "engine")
+        reason = str(entry.get("reason") or entry.get("error") or "")
+        return f"{name}: {reason}" if reason else name
+    return str(entry)
+
+
+def _provider_api_key(provider: str) -> str:
+    """Return the configured API key for ``provider`` (empty when keyless)."""
+    if provider == "brave":
+        return _config.BRAVE_SEARCH_API_KEY.strip()
+    if provider == "tavily":
+        return _config.TAVILY_SEARCH_API_KEY.strip()
+    return ""
+
+
+def _resolve_search_provider() -> tuple[str, list[str]]:
+    """Choose a provider from configuration and report unavailable ones.
+
+    ``auto`` returns the first key-backed provider, falling back to SearXNG.
+    An explicit provider without its key is reported unavailable and SearXNG
+    runs instead, so the caller can surface the mismatch in the observation.
+    """
+    requested = (_config.SEARCH_PROVIDER or "auto").strip().lower()
+    if requested == "auto":
+        for candidate in ("brave", "tavily"):
+            if _provider_api_key(candidate):
+                return candidate, []
+        return "searxng", []
+    if requested not in _SEARCH_PROVIDERS:
+        return "searxng", [f"{requested}: unknown provider"]
+    if requested in ("brave", "tavily") and not _provider_api_key(requested):
+        return "searxng", [f"{requested}: missing API key"]
+    return requested, []
+
+
+def _searxng_search(
+    query: str, *, searxng_url: str, timeout: float
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Query a SearXNG instance and return ``(raw_results, unavailable_engines)``.
+
+    Request: ``GET <searxng_url>?q=<query>&format=json``.
+    Response: ``{"results": [{"title", "url", "content", "engine",
+    "publishedDate"?}], "unresponsive_engines": [[engine, reason], ...]}``.
+    Results pass through unchanged; each unresponsive engine is flattened to
+    ``"engine: reason"`` so an empty result can explain itself.
+    """
+    url = f"{searxng_url}?q={urllib.parse.quote(query)}&format=json"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Synap-Cognitive-Engine/1.0", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    raw_results = list(data.get("results") or [])
+    unavailable = [
+        _engine_label(entry) for entry in (data.get("unresponsive_engines") or [])
+    ]
+    return raw_results, unavailable
+
+
+def _brave_search(
+    query: str, *, timeout: float, max_results: int
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Query the Brave Search API and return ``(raw_results, unavailable_engines)``.
+
+    Request: ``GET <BRAVE_SEARCH_URL>?q=<query>&count=<max_results>`` with
+    headers ``X-Subscription-Token: <BRAVE_SEARCH_API_KEY>`` and
+    ``Accept: application/json``.
+    Response: ``{"web": {"results": [{"title", "url", "description",
+    "page_age"?, ...}]}}``. Each item is mapped onto the SearXNG shape:
+    ``title`` -> ``title``, ``url`` -> ``url``, ``description`` -> ``content``,
+    ``engine="brave"`` and ``page_age`` (or ``age``) -> ``publishedDate``.
+    Brave reports no per-engine outages, so the unavailable list is empty
+    unless the payload carried no web results at all.
+    """
+    api_key = _provider_api_key("brave")
+    if not api_key:
+        return [], ["brave: missing API key"]
+    params = urllib.parse.urlencode({"q": query, "count": max_results})
+    req = urllib.request.Request(
+        f"{_config.BRAVE_SEARCH_URL}?{params}",
+        headers={
+            "Accept": "application/json",
+            "X-Subscription-Token": api_key,
+            "User-Agent": "Synap-Cognitive-Engine/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    web = data.get("web") or {}
+    results = [
+        {
+            "title": str(item.get("title", "")),
+            "url": str(item.get("url", "")),
+            "content": str(item.get("description", "")),
+            "engine": "brave",
+            "publishedDate": str(item.get("page_age") or item.get("age") or ""),
+        }
+        for item in (web.get("results") or [])
+    ]
+    return results, [] if results else ["brave: no web results returned"]
+
+
+def _tavily_search(
+    query: str, *, timeout: float, max_results: int
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Query the Tavily Search API and return ``(raw_results, unavailable_engines)``.
+
+    Request: ``POST <TAVILY_SEARCH_URL>`` with ``Authorization: Bearer
+    <TAVILY_SEARCH_API_KEY>``, ``Content-Type: application/json`` and body
+    ``{"query": query, "max_results": max_results, "search_depth": "basic"}``.
+    Response: ``{"results": [{"title", "url", "content", "score",
+    "published_date"?, ...}], ...}``. Each item is mapped onto the SearXNG
+    shape: ``title`` -> ``title``, ``url`` -> ``url``, ``content`` ->
+    ``content``, ``engine="tavily"`` and ``published_date`` ->
+    ``publishedDate``. Tavily reports no per-engine outages, so the
+    unavailable list is empty unless the payload carried no results at all.
+    """
+    api_key = _provider_api_key("tavily")
+    if not api_key:
+        return [], ["tavily: missing API key"]
+    body = json.dumps(
+        {"query": query, "max_results": max_results, "search_depth": "basic"}
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        _config.TAVILY_SEARCH_URL,
+        data=body,
+        method="POST",
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "Synap-Cognitive-Engine/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    results = [
+        {
+            "title": str(item.get("title", "")),
+            "url": str(item.get("url", "")),
+            "content": str(item.get("content", "")),
+            "engine": "tavily",
+            "publishedDate": str(item.get("published_date") or ""),
+        }
+        for item in (data.get("results") or [])
+    ]
+    return results, [] if results else ["tavily: no results returned"]
+
+
+def _search_provider(
+    provider: str,
+    query: str,
+    *,
+    searxng_url: str,
+    timeout: float,
+    max_results: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Run one provider and return ``(raw_results, unavailable_engines)``.
+
+    The raw results of every provider are normalized to the SearXNG result
+    shape, so the pool, verification and reranking stages stay provider
+    agnostic and share one normalization path.
+    """
+    if provider == "brave":
+        return _brave_search(query, timeout=timeout, max_results=max_results)
+    if provider == "tavily":
+        return _tavily_search(query, timeout=timeout, max_results=max_results)
+    return _searxng_search(query, searxng_url=searxng_url, timeout=timeout)
 
 
 def _create_ipv4_connection(
@@ -513,18 +708,20 @@ def verify_source(
 def web_search(
     query: str,
     max_results: int = DEFAULT_MAX_RESULTS,
-    searxng_url: str = DEFAULT_SEARXNG_URL,
+    searxng_url: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SEC,
     verify_sources: bool = True,
     verify_timeout: float = DEFAULT_VERIFY_TIMEOUT_SEC,
 ) -> dict[str, Any]:
     """Execute a web search query and return verified, reranked top results.
 
-    SearXNG returns a wide candidate pool. If ``verify_sources`` is enabled,
-    every URL is tested concurrently to ensure it is active, reachable, and not
-    returning 404 or connection errors. The CPU cross-encoder then re-scores
-    the verified candidates blended with upstream search engine rank and domain
-    authority.
+    The provider is chosen from configuration (see the module docstring):
+    SearXNG by default, or Brave/Tavily when their API key is configured. It
+    returns a wide candidate pool. If ``verify_sources`` is enabled, every URL
+    is tested concurrently to ensure it is active, reachable, and not returning
+    404 or connection errors. The CPU cross-encoder then re-scores the verified
+    candidates blended with upstream search engine rank and domain authority.
+    The observation names the provider that ran and any unavailable engines.
     """
     clean_query = query.strip()
     if not clean_query:
@@ -532,146 +729,150 @@ def web_search(
 
     target_results = max(1, min(max_results, 15))
     pool_size = min(MAX_POOL_SIZE, max(MIN_POOL_SIZE, target_results * POOL_MULTIPLIER))
-    encoded = urllib.parse.quote(clean_query)
-    url = f"{searxng_url}?q={encoded}&format=json"
+    resolved_searxng_url = searxng_url or _config.SEARXNG_URL
+    provider, provider_unavailable = _resolve_search_provider()
 
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Synap-Cognitive-Engine/1.0", "Accept": "application/json"},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            raw = response.read().decode("utf-8")
-            data = json.loads(raw)
-            raw_results = data.get("results", [])
-            # Why a search can come back empty: engines suspended, blocked or
-            # timing out. Carried into the observation so the model can say
-            # what failed instead of implying the data does not exist.
-            engines_unavailable = list(data.get("unresponsive_engines") or [])
-            pool: list[dict[str, Any]] = [
-                _pool_item(item, rank_idx)
-                for rank_idx, item in enumerate(raw_results[:pool_size])
-            ]
-            if not pool:
-                # 1. Distill noise words & years and retry SearXNG once
-                noise_words = {
-                    "hoy", "actual", "actualmente",
-                    "como", "cómo", "cuanto", "cuánto", "donde", "dónde", "que", "qué",
-                    "en", "el", "la", "los", "las", "un", "una", "de", "del", "por", "para", "con",
-                }
+        raw_results, engines_unavailable = _search_provider(
+            provider,
+            clean_query,
+            searxng_url=resolved_searxng_url,
+            timeout=timeout,
+            max_results=pool_size,
+        )
+        # Why a search can come back empty: engines suspended, blocked or
+        # timing out. Carried into the observation so the model can say
+        # what failed instead of implying the data does not exist.
+        engines_unavailable = [*provider_unavailable, *engines_unavailable]
+        pool: list[dict[str, Any]] = [
+            _pool_item(item, rank_idx)
+            for rank_idx, item in enumerate(raw_results[:pool_size])
+        ]
+        if not pool:
+            # 1. Distill noise words & years and retry the same provider once
+            noise_words = {
+                "hoy", "actual", "actualmente",
+                "como", "cómo", "cuanto", "cuánto", "donde", "dónde", "que", "qué",
+                "en", "el", "la", "los", "las", "un", "una", "de", "del", "por", "para", "con",
+            }
 
-                def _is_noise(word: str) -> bool:
-                    token = word.lower().strip("?,.!")
-                    return token in noise_words or bool(_YEAR_TOKEN_PATTERN.match(token))
+            def _is_noise(word: str) -> bool:
+                token = word.lower().strip("?,.!")
+                return token in noise_words or bool(_YEAR_TOKEN_PATTERN.match(token))
 
-                words = [w for w in re.split(r"\s+", clean_query) if not _is_noise(w)]
-                distilled = " ".join(words).strip()
-                if distilled and distilled.lower() != clean_query.lower() and len(words) >= 2:
-                    try:
-                        dist_url = f"{searxng_url}?q={urllib.parse.quote(distilled)}&format=json"
-                        dist_req = urllib.request.Request(
-                            dist_url,
-                            headers={"User-Agent": "Synap-Cognitive-Engine/1.0", "Accept": "application/json"},
-                        )
-                        with urllib.request.urlopen(dist_req, timeout=timeout) as dist_resp:
-                            dist_raw = dist_resp.read().decode("utf-8")
-                            dist_data = json.loads(dist_raw)
-                            pool.extend(
-                                _pool_item(item, rank_idx)
-                                for rank_idx, item in enumerate(
-                                    dist_data.get("results", [])[:pool_size]
-                                )
-                            )
-                    except Exception as dist_exc:
-                        logger.debug("Distilled search retry failed: %s", dist_exc)
+            words = [w for w in re.split(r"\s+", clean_query) if not _is_noise(w)]
+            distilled = " ".join(words).strip()
+            if distilled and distilled.lower() != clean_query.lower() and len(words) >= 2:
+                try:
+                    dist_results, dist_unavailable = _search_provider(
+                        provider,
+                        distilled,
+                        searxng_url=resolved_searxng_url,
+                        timeout=timeout,
+                        max_results=pool_size,
+                    )
+                    engines_unavailable.extend(
+                        note for note in dist_unavailable if note not in engines_unavailable
+                    )
+                    pool.extend(
+                        _pool_item(item, rank_idx)
+                        for rank_idx, item in enumerate(dist_results[:pool_size])
+                    )
+                except Exception as dist_exc:
+                    logger.debug("Distilled search retry failed: %s", dist_exc)
 
-            if not pool:
+        if not pool:
+            return {
+                "query": clean_query,
+                "total_found": 0,
+                "results": [],
+                "status": "success",
+                "provider": provider,
+                "engines_unavailable": engines_unavailable,
+            }
+
+        verified_pool = pool
+        filtered_count = 0
+        if verify_sources:
+            to_verify = [item for item in pool if not item.get("verified")]
+            already_verified = [item for item in pool if item.get("verified")]
+            if to_verify:
+                valid_items, broken_items = verify_sources_pool(
+                    to_verify, timeout=verify_timeout
+                )
+                filtered_count = len(broken_items)
+                verified_pool = [*already_verified, *valid_items]
+            else:
+                verified_pool = already_verified
+
+            if not verified_pool:
+                logger.warning(
+                    "All %d candidate search results failed verification for %r",
+                    len(pool),
+                    clean_query,
+                )
                 return {
                     "query": clean_query,
                     "total_found": 0,
                     "results": [],
                     "status": "success",
+                    "pool_size": len(pool),
+                    "verified_sources": 0,
+                    "filtered_unverified": filtered_count,
+                    "provider": provider,
                     "engines_unavailable": engines_unavailable,
+                    "warning": "All candidate URLs were unreachable or returned broken status codes (404/error).",
                 }
 
-            verified_pool = pool
-            filtered_count = 0
-            if verify_sources:
-                to_verify = [item for item in pool if not item.get("verified")]
-                already_verified = [item for item in pool if item.get("verified")]
-                if to_verify:
-                    valid_items, broken_items = verify_sources_pool(
-                        to_verify, timeout=verify_timeout
-                    )
-                    filtered_count = len(broken_items)
-                    verified_pool = [*already_verified, *valid_items]
-                else:
-                    verified_pool = already_verified
-
-                if not verified_pool:
-                    logger.warning(
-                        "All %d candidate search results failed verification for %r",
-                        len(pool),
-                        clean_query,
-                    )
-                    return {
-                        "query": clean_query,
-                        "total_found": 0,
-                        "results": [],
-                        "status": "success",
-                        "pool_size": len(pool),
-                        "verified_sources": 0,
-                        "filtered_unverified": filtered_count,
-                        "warning": "All candidate URLs were unreachable or returned broken status codes (404/error).",
-                    }
-
-            scored_all = _RERANKER.rerank(
-                clean_query, verified_pool, top_k=len(verified_pool)
+        scored_all = _RERANKER.rerank(
+            clean_query, verified_pool, top_k=len(verified_pool)
+        )
+        q_subject = _norm_subject_tokens(clean_query)
+        wants_github = "github" in clean_query.lower()
+        today = _date.today()
+        for candidate in scored_all:
+            r_score = float(candidate.get("rerank_score", 0.0))
+            u_rank = int(candidate.pop("_upstream_rank", 0))
+            u_score = 1.0 / (1.0 + 0.35 * u_rank)
+            parsed_c = urllib.parse.urlparse(str(candidate.get("url", "")).lower())
+            c_host = parsed_c.netloc
+            c_path = parsed_c.path.rstrip("/")
+            _annotate_source(candidate, today)
+            bonus = _source_priority_bonus(candidate)
+            if q_subject:
+                if any(t in c_host for t in q_subject) and not wants_github:
+                    bonus += 0.25
+                if (
+                    wants_github
+                    and "github.com" in c_host
+                    and any(c_path.endswith("/" + t) for t in q_subject)
+                ):
+                    bonus += 0.30
+            candidate["rerank_score"] = round(
+                0.50 * r_score + 0.50 * u_score + bonus, 6
             )
-            q_subject = _norm_subject_tokens(clean_query)
-            wants_github = "github" in clean_query.lower()
-            today = _date.today()
-            for candidate in scored_all:
-                r_score = float(candidate.get("rerank_score", 0.0))
-                u_rank = int(candidate.pop("_upstream_rank", 0))
-                u_score = 1.0 / (1.0 + 0.35 * u_rank)
-                parsed_c = urllib.parse.urlparse(str(candidate.get("url", "")).lower())
-                c_host = parsed_c.netloc
-                c_path = parsed_c.path.rstrip("/")
-                _annotate_source(candidate, today)
-                bonus = _source_priority_bonus(candidate)
-                if q_subject:
-                    if any(t in c_host for t in q_subject) and not wants_github:
-                        bonus += 0.25
-                    if (
-                        wants_github
-                        and "github.com" in c_host
-                        and any(c_path.endswith("/" + t) for t in q_subject)
-                    ):
-                        bonus += 0.30
-                candidate["rerank_score"] = round(
-                    0.50 * r_score + 0.50 * u_score + bonus, 6
-                )
-            scored_all.sort(
-                key=lambda item: float(item.get("rerank_score", 0.0)), reverse=True
-            )
-            reranked = scored_all[:target_results]
-            return {
-                "query": clean_query,
-                "total_found": len(reranked),
-                "results": reranked,
-                "status": "success",
-                "pool_size": len(pool),
-                "verified_sources": len(verified_pool),
-                "filtered_unverified": filtered_count,
-                "reranked": True,
-                "reranker": _RERANKER.backend,
-                "engines_unavailable": engines_unavailable,
-            }
-    except Exception as exc:
-        logger.warning("SearXNG search error for %r: %s", clean_query, exc)
+        scored_all.sort(
+            key=lambda item: float(item.get("rerank_score", 0.0)), reverse=True
+        )
+        reranked = scored_all[:target_results]
         return {
             "query": clean_query,
+            "total_found": len(reranked),
+            "results": reranked,
+            "status": "success",
+            "pool_size": len(pool),
+            "verified_sources": len(verified_pool),
+            "filtered_unverified": filtered_count,
+            "reranked": True,
+            "reranker": _RERANKER.backend,
+            "provider": provider,
+            "engines_unavailable": engines_unavailable,
+        }
+    except Exception as exc:
+        logger.warning("Search error for %r via %s: %s", clean_query, provider, exc)
+        return {
+            "query": clean_query,
+            "provider": provider,
             "error": f"Search failed: {exc}",
             "results": [],
             "status": "error",
