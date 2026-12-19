@@ -1210,6 +1210,8 @@ def create_app(
             "active_universes": session_manager.active_count,
             "target_server": server_url,
             "model": DEFAULT_MODEL_NAME,
+            # Configured search provider and key availability (never the key).
+            "search": inference_config.search_provider_status(),
         }
 
     register_workspace_routes(app, session_manager, thread_store, upload_path)
@@ -1423,6 +1425,8 @@ def create_app(
                 "slots": cpu_slots,
             },
             "routing": routing,
+            # Configured search provider and key availability (never the key).
+            "search": inference_config.search_provider_status(),
         }
 
     register_chat_routes(app, session_manager)

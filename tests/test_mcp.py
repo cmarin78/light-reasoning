@@ -516,6 +516,268 @@ def test_empty_result_explains_provider_and_unavailable_engines(
     assert result["engines_unavailable"] == ["google: blocked"]
 
 
+def _provider_response(url: str, payloads: dict[str, dict[str, Any]]) -> Any:
+    """Return a mocked urlopen response for the provider owning ``url``."""
+    for marker, payload in payloads.items():
+        if marker in url:
+            return _mock_http_response(payload)
+    raise AssertionError(f"unexpected provider URL: {url}")
+
+
+def test_auto_falls_back_when_a_provider_returns_no_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`auto` abandons an empty provider and uses the next one's results."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "auto")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "brave-key")
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "tavily-key")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "")
+    payloads: dict[str, dict[str, Any]] = {
+        "api.search.brave.com": {"web": {"results": []}},
+        "api.tavily.com": {
+            "results": [
+                {
+                    "title": "Clima en Buenos Aires",
+                    "url": "https://weather.example/buenos-aires",
+                    "content": "Pronóstico del clima para Buenos Aires.",
+                }
+            ]
+        },
+    }
+
+    def fake_urlopen(req: Any, timeout: Any = None) -> Any:
+        return _provider_response(req.full_url, payloads)
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = web_search(
+            "clima buenos aires",
+            max_results=3,
+            verify_sources=False,
+            searxng_url="http://127.0.0.1:8088/search",
+        )
+
+    assert result["provider"] == "tavily"
+    assert result["total_found"] == 1
+    outcomes = {a["provider"]: a["outcome"] for a in result["providers_tried"]}
+    assert outcomes["brave"] == "empty"
+    assert outcomes["tavily"] == "selected"
+    assert "searxng" not in outcomes
+    assert any("brave" in note for note in result["engines_unavailable"])
+
+
+def test_auto_falls_back_when_a_provider_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider that raises is abandoned and the next one still runs."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "auto")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "brave-key")
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "tavily-key")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "")
+    payloads: dict[str, dict[str, Any]] = {
+        "api.tavily.com": {
+            "results": [
+                {
+                    "title": "Clima en Buenos Aires",
+                    "url": "https://weather.example/buenos-aires",
+                    "content": "Pronóstico del clima para Buenos Aires.",
+                }
+            ]
+        },
+    }
+
+    def fake_urlopen(req: Any, timeout: Any = None) -> Any:
+        if "api.search.brave.com" in req.full_url:
+            raise OSError("brave is unreachable")
+        return _provider_response(req.full_url, payloads)
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = web_search(
+            "clima buenos aires",
+            max_results=3,
+            verify_sources=False,
+            searxng_url="http://127.0.0.1:8088/search",
+        )
+
+    assert result["provider"] == "tavily"
+    outcomes = {a["provider"]: a["outcome"] for a in result["providers_tried"]}
+    assert outcomes["brave"] == "error"
+    assert outcomes["tavily"] == "selected"
+    assert any("brave: error" in note for note in result["engines_unavailable"])
+
+
+def test_auto_exhausts_every_provider_and_lists_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With every provider negative, each attempt is reported, not just the first."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "auto")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "brave-key")
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "tavily-key")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "ls-key")
+    payloads: dict[str, dict[str, Any]] = {
+        "api.search.brave.com": {"web": {"results": []}},
+        "api.tavily.com": {"results": []},
+        "api.langsearch.com": {"code": 200, "data": {"webPages": {"value": []}}},
+        "127.0.0.1:8088": {"results": []},
+    }
+
+    def fake_urlopen(req: Any, timeout: Any = None) -> Any:
+        return _provider_response(req.full_url, payloads)
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = web_search(
+            "clima buenos aires",
+            max_results=3,
+            verify_sources=False,
+            searxng_url="http://127.0.0.1:8088/search",
+        )
+
+    assert result["results"] == []
+    assert result["total_found"] == 0
+    assert result["provider"] == "searxng"
+    assert "No usable evidence" in result["warning"]
+    outcomes = [(a["provider"], a["outcome"]) for a in result["providers_tried"]]
+    assert outcomes == [
+        ("brave", "empty"),
+        ("tavily", "empty"),
+        ("langsearch", "empty"),
+        ("searxng", "empty"),
+    ]
+
+
+def test_explicit_provider_is_never_replaced_by_the_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A forced provider keeps its documented single-provider behaviour."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "langsearch")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "ls-key")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "brave-key")
+
+    def fake_urlopen(req: Any, timeout: Any = None) -> Any:
+        assert "api.search.brave.com" not in req.full_url
+        return _mock_http_response(
+            {"code": 200, "data": {"webPages": {"value": []}}}
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = web_search(
+            "clima buenos aires", max_results=3, verify_sources=False
+        )
+
+    assert result["provider"] == "langsearch"
+    assert [a["provider"] for a in result["providers_tried"]] == ["langsearch"]
+
+
+#: The real TV-agenda article that was the only cited source for a Buenos
+#: Aires weather question: its snippet shares only calendar words with it.
+TV_AGENDA_FIXTURE: dict[str, Any] = {
+    "title": (
+        "Agenda de TV y streaming del sábado: Belgrano - River, Madryn - "
+        "Colón, ligas europeas y tenis"
+    ),
+    "url": (
+        "https://khanlist.com/story/agenda-de-tv-y-streaming-del-sabado-"
+        "belgrano-river-madryn-8d39ef64"
+    ),
+    "content": (
+        "Fútbol local y exterior, Top 14 de Francia y semifinales de "
+        "exhibición en el Lawn Tennis integran la oferta deportiva del día "
+        "en las pantallas. 18 de diciembre de 2026. La siguiente es la "
+        "programación de los acontecimientos deportivos previstos para el "
+        "sábado 19 de diciembre de 2026."
+    ),
+    "engine": "langsearch",
+}
+
+WEATHER_QUERY = "como va a estar hoy el clima en buenos aires?"
+
+
+def test_web_search_rejects_unrelated_tv_agenda_for_weather(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pool that shares no subject term with the query is no usable evidence."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "searxng")
+    payload = {"results": [TV_AGENDA_FIXTURE]}
+    with patch("urllib.request.urlopen", return_value=_mock_http_response(payload)):
+        result = web_search(
+            WEATHER_QUERY,
+            max_results=3,
+            verify_sources=False,
+            searxng_url="http://127.0.0.1:8088/search",
+        )
+
+    assert result["total_found"] == 0
+    assert result["results"] == []
+    assert "No usable evidence" in result["warning"]
+    assert all(
+        attempt["outcome"] == "irrelevant"
+        for attempt in result["providers_tried"]
+        if attempt["provider"] == "searxng"
+    )
+
+
+def test_web_search_keeps_a_relevant_weather_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same gate must not discard a result that names the subject."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "searxng")
+    payload = {
+        "results": [
+            {
+                "title": "Pronóstico del clima en Buenos Aires",
+                "url": "https://www.smn.gob.ar/pronostico/buenos-aires",
+                "content": "El clima en Buenos Aires: temperatura, viento y lluvias.",
+                "engine": "bing",
+            }
+        ]
+    }
+    with patch("urllib.request.urlopen", return_value=_mock_http_response(payload)):
+        result = web_search(
+            WEATHER_QUERY,
+            max_results=3,
+            verify_sources=False,
+            searxng_url="http://127.0.0.1:8088/search",
+        )
+
+    assert result["provider"] == "searxng"
+    assert result["total_found"] == 1
+    assert result["results"][0]["url"].startswith("https://www.smn.gob.ar/")
+
+
+def test_tool_event_result_surfaces_provider_and_unavailable_engines() -> None:
+    """The frame the UI shows carries which provider ran and what was down."""
+    from gateway.react import ToolCall, tool_event_result
+
+    call = ToolCall(name="web_search", arguments={"query": "clima"})
+    event = tool_event_result(
+        call,
+        {
+            "status": "success",
+            "provider": "brave",
+            "engines_unavailable": ["brave: no web results returned"],
+            "results": [],
+        },
+        12.5,
+    )
+
+    assert event["type"] == "tool_call_result"
+    assert event["output"]["provider"] == "brave"
+    assert event["output"]["engines_unavailable"] == [
+        "brave: no web results returned"
+    ]
+
+
 def test_verify_source_mcp_tool_execution() -> None:
     """verify_source tool is registered in MCPRegistry and returns status."""
     res_valid = default_registry.execute(

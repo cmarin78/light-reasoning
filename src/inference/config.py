@@ -62,6 +62,11 @@ DEFAULT_USER_NAME: Final[str] = _env("SYNAP_DEFAULT_USER_NAME", "")
 #: caller reports it and runs SearXNG instead.
 SEARCH_PROVIDER: Final[str] = _env("SYNAP_SEARCH_PROVIDER", "auto")
 
+#: Preference order of the key-backed web-search providers. ``auto`` walks it
+#: and then falls back to the keyless SearXNG; the search tool and the status
+#: report share it so the documented order has a single source.
+SEARCH_PROVIDER_ORDER: Final[tuple[str, ...]] = ("brave", "tavily", "langsearch")
+
 #: SearXNG JSON endpoint. It is keyless, so it is always the default fallback.
 SEARXNG_URL: Final[str] = _env("SYNAP_SEARXNG_URL", "http://127.0.0.1:8088/search")
 
@@ -82,6 +87,39 @@ LANGSEARCH_SEARCH_URL: Final[str] = _env(
     "SYNAP_LANGSEARCH_SEARCH_URL", "https://api.langsearch.com/v1/web-search"
 )
 LANGSEARCH_API_KEY: Final[str] = _env("SYNAP_LANGSEARCH_API_KEY", "")
+
+
+def search_provider_status() -> dict[str, object]:
+    """Return the configured search provider and key availability.
+
+    The report is safe to publish: it says which providers have a key, never
+    the key itself. ``active_provider`` is the provider the resolver picks
+    first (the first key-backed one under ``auto``), while ``fallback_chain``
+    is the ordered list the search tool walks until one returns usable
+    results.
+    """
+    keys = {
+        "brave": bool(BRAVE_SEARCH_API_KEY),
+        "tavily": bool(TAVILY_SEARCH_API_KEY),
+        "langsearch": bool(LANGSEARCH_API_KEY),
+    }
+    configured = SEARCH_PROVIDER or "auto"
+    if configured == "auto":
+        chain = [name for name in SEARCH_PROVIDER_ORDER if keys[name]]
+        chain.append("searxng")
+        active = chain[0]
+    elif configured in keys:
+        active = configured if keys[configured] else "searxng"
+        chain = [configured] if keys[configured] else ["searxng"]
+    else:
+        active = "searxng"
+        chain = ["searxng"]
+    return {
+        "configured_provider": configured,
+        "active_provider": active,
+        "api_key_configured": keys,
+        "fallback_chain": chain,
+    }
 
 #: Hardware labels shown in prompts and status displays. They describe the
 #: deployment's configuration, never a measurement: endpoints that report

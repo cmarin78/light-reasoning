@@ -480,6 +480,32 @@ def test_health_endpoint() -> None:
     assert payload["model"] == "synap-reasoning-engine"
 
 
+def test_health_reports_search_provider_without_the_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /health exposes provider choice and key availability, never the key."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "auto")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "ls-super-secret")
+
+    status, _headers, body = _request("GET", "/health")
+
+    assert status == 200
+    search = json.loads(body)["search"]
+    assert search["configured_provider"] == "auto"
+    assert search["active_provider"] == "langsearch"
+    assert search["api_key_configured"] == {
+        "brave": False,
+        "tavily": False,
+        "langsearch": True,
+    }
+    assert search["fallback_chain"] == ["langsearch", "searxng"]
+    assert "ls-super-secret" not in body.decode("utf-8")
+
+
 def test_universes_endpoint() -> None:
     """GET /api/universes must list the servable universes."""
     status, _headers, body = _request("GET", "/api/universes")
@@ -559,6 +585,27 @@ def test_cluster_status_reports_the_routing() -> None:
     assert routing["gpu_master"]["weight"] > routing["cpu_pool"]["weight"]
     assert 0.0 <= routing["prefix_cache_hit_rate"] <= 1.0
     assert isinstance(routing["recent_decisions"], list)
+
+
+def test_cluster_status_reports_search_provider_without_the_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /api/cluster/status mirrors the provider status, never the key."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "brave")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "brave-super-secret")
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "")
+
+    status, _headers, body = _request("GET", "/api/cluster/status")
+
+    assert status == 200
+    search = json.loads(body)["search"]
+    assert search["configured_provider"] == "brave"
+    assert search["active_provider"] == "brave"
+    assert search["api_key_configured"]["brave"] is True
+    assert "brave-super-secret" not in body.decode("utf-8")
 
 
 def test_chat_completions_streams_sse() -> None:

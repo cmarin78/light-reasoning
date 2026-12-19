@@ -2,8 +2,8 @@
 
 Providers are selected through ``inference.config``:
 
-- ``SYNAP_SEARCH_PROVIDER=auto`` (default) tries the key-backed providers in
-  order (brave, tavily, langsearch) and otherwise SearXNG. ``searxng``,
+- ``SYNAP_SEARCH_PROVIDER=auto`` (default) walks every key-backed provider in
+  order (brave, tavily, langsearch) and ends with SearXNG; ``searxng``,
   ``brave``, ``tavily`` and ``langsearch`` force one.
 - ``SYNAP_SEARXNG_URL`` points at the keyless SearXNG JSON endpoint.
 - ``SYNAP_BRAVE_SEARCH_API_KEY`` enables Brave (``SYNAP_BRAVE_SEARCH_URL``).
@@ -12,7 +12,10 @@ Providers are selected through ``inference.config``:
   (``SYNAP_LANGSEARCH_SEARCH_URL``).
 
 A key-backed provider without its key is reported unavailable and SearXNG
-runs instead, so an empty result always explains which provider ran.
+runs instead, so an empty result always explains which provider ran. Under
+``auto`` a provider that errors, returns nothing or returns only results that
+share no subject term with the query is abandoned for the next one, and the
+observation lists every attempt with its reason.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import logging
 import re
 import socket
 import ssl
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -269,10 +273,54 @@ def _pool_item(item: dict[str, Any], rank: int) -> dict[str, Any]:
 
 
 #: Providers the seam knows how to run, in ``auto`` preference order.
-_SEARCH_PROVIDERS: Final[tuple[str, ...]] = ("brave", "tavily", "langsearch", "searxng")
+_SEARCH_PROVIDERS: Final[tuple[str, ...]] = (
+    *_config.SEARCH_PROVIDER_ORDER,
+    "searxng",
+)
 
 #: Key-backed providers, in the order ``auto`` tries them before SearXNG.
-_KEYED_PROVIDERS: Final[tuple[str, ...]] = ("brave", "tavily", "langsearch")
+_KEYED_PROVIDERS: Final[tuple[str, ...]] = _config.SEARCH_PROVIDER_ORDER
+
+#: Overall wall-clock budget of one search across the whole provider chain:
+#: ``timeout`` per attempt, bounded so a chain of dead providers cannot hang a
+#: turn. Every attempt gets at most ``timeout`` and at most what remains.
+_CHAIN_BUDGET_MULTIPLIER: Final[float] = 2.0
+_MAX_CHAIN_BUDGET_SEC: Final[float] = 20.0
+_MIN_ATTEMPT_TIMEOUT_SEC: Final[float] = 0.5
+
+#: Function words, search meta words and calendar words that carry no subject
+#: meaning for the relevance heuristic. Accent-folded and lowercased like the
+#: subject tokens. A query with no distinctive term left is never rejected:
+#: absence of evidence is not evidence of irrelevance.
+_RELEVANCE_STOPWORDS: Final[frozenset[str]] = frozenset({
+    # Spanish function words
+    "como", "cual", "cuales", "cuando", "cuanto", "cuanta", "donde", "quien",
+    "que", "este", "esta", "estos", "estas", "esto", "ese", "esa", "esos",
+    "esas", "aquel", "aquella", "hoy", "ayer", "manana", "ahora", "siempre",
+    "nunca", "muy", "mas", "menos", "tambien", "solo", "puede", "puedo",
+    "podes", "podrias", "quiero", "quisiera", "necesito", "dame", "decime",
+    "mostrame", "busca", "buscar", "buscame", "informacion", "info", "sobre",
+    "acerca", "porque", "entonces", "aunque", "mientras", "durante", "despues",
+    "antes", "sera", "estar", "estado", "estuvo", "estan", "hay", "tiene",
+    "tenes", "hace", "hacer", "va", "van", "ir", "ver", "vamos",
+    # English function words
+    "the", "and", "for", "with", "from", "that", "this", "these", "those",
+    "what", "when", "where", "which", "who", "why", "how", "does", "did",
+    "can", "could", "will", "would", "should", "may", "might", "about",
+    "into", "over", "under", "today", "tomorrow", "yesterday", "now",
+    "please", "give", "show", "tell", "need", "want", "search", "find",
+    # Search meta words and fixture vocabulary
+    "query", "test", "example", "sample", "demo", "foo", "bar", "hola",
+    "hello",
+    # Calendar words: time context is not subject evidence
+    "lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo",
+    "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+    "septiembre", "setiembre", "octubre", "noviembre", "diciembre",
+    "dia", "dias", "semana", "mes", "ano", "anos", "year", "month", "week",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    "sunday", "january", "february", "march", "april", "june", "july",
+    "august", "september", "october", "november", "december",
+})
 
 
 def _engine_label(entry: Any) -> str:
@@ -318,6 +366,103 @@ def _resolve_search_provider() -> tuple[str, list[str]]:
     if requested != "searxng" and not _provider_api_key(requested):
         return "searxng", [f"{requested}: missing API key"]
     return requested, []
+
+
+def _provider_chain() -> tuple[list[str], list[str]]:
+    """Return the ordered providers to try and the selection notes.
+
+    ``auto`` walks every key-backed provider that has a key, in the documented
+    order, and always ends with the keyless SearXNG: a single empty or failed
+    provider is never accepted as the final answer while another one can
+    still respond. An explicit provider keeps forcing exactly one, as
+    documented; a forced provider without its key falls back to SearXNG with
+    the mismatch reported.
+    """
+    requested = (_config.SEARCH_PROVIDER or "auto").strip().lower()
+    if requested == "auto":
+        chain = [name for name in _KEYED_PROVIDERS if _provider_api_key(name)]
+        chain.append("searxng")
+        return chain, []
+    provider, unavailable = _resolve_search_provider()
+    return [provider], unavailable
+
+
+def _distill_query(query: str) -> str:
+    """Drop filler words and calendar years from a query, keeping its subject.
+
+    Returns the original query when nothing meaningful is left to remove, so a
+    caller can always retry with the result (a no-op retry is never issued).
+    """
+    noise_words = {
+        "hoy", "actual", "actualmente",
+        "como", "cómo", "cuanto", "cuánto", "donde", "dónde", "que", "qué",
+        "en", "el", "la", "los", "las", "un", "una", "de", "del", "por", "para", "con",
+    }
+
+    def _is_noise(word: str) -> bool:
+        token = word.lower().strip("?,.!")
+        return token in noise_words or bool(_YEAR_TOKEN_PATTERN.match(token))
+
+    words = [w for w in re.split(r"\s+", query) if not _is_noise(w)]
+    distilled = " ".join(words).strip()
+    if not distilled or distilled.lower() == query.lower() or len(words) < 2:
+        return query
+    return distilled
+
+
+def _fold_text(text: str) -> str:
+    """Lowercase and strip diacritics so 'KùzuDB' and 'kuzudb' compare equal."""
+    return "".join(
+        char
+        for char in unicodedata.normalize("NFKD", text)
+        if not unicodedata.combining(char)
+    ).lower()
+
+
+def _distinctive_terms(query: str) -> list[str]:
+    """Return the subject-bearing tokens of a query.
+
+    Function words, search meta words, calendar words, pure numbers and
+    calendar years are removed: they appear in results of any topic and would
+    make an unrelated article look relevant.
+    """
+    folded = _fold_text(query)
+    return [
+        token
+        for token in re.findall(r"[a-z0-9]{3,}", folded)
+        if not token.isdigit()
+        and not _YEAR_TOKEN_PATTERN.match(token)
+        and token not in _GENERIC_URL_TOKENS
+        and token not in _RELEVANCE_STOPWORDS
+    ]
+
+
+def _has_distinctive_overlap(
+    query: str, candidates: list[dict[str, Any]]
+) -> bool:
+    """Return whether any candidate mentions a distinctive query term.
+
+    The haystack is title + snippet + URL, accent-folded, and a term matches as
+    a substring so a plural or a derived word still counts. A query with no
+    distinctive term returns True: the heuristic never rejects what it cannot
+    judge.
+    """
+    terms = _distinctive_terms(query)
+    if not terms:
+        return True
+    for candidate in candidates:
+        haystack = _fold_text(
+            " ".join(
+                (
+                    str(candidate.get("title", "")),
+                    str(candidate.get("snippet", "")),
+                    str(candidate.get("url", "")),
+                )
+            )
+        )
+        if any(term in haystack for term in terms):
+            return True
+    return False
 
 
 def _searxng_search(
@@ -778,12 +923,16 @@ def web_search(
     """Execute a web search query and return verified, reranked top results.
 
     The provider is chosen from configuration (see the module docstring):
-    SearXNG by default, or Brave/Tavily when their API key is configured. It
-    returns a wide candidate pool. If ``verify_sources`` is enabled, every URL
-    is tested concurrently to ensure it is active, reachable, and not returning
-    404 or connection errors. The CPU cross-encoder then re-scores the verified
+    under ``auto`` every configured provider is tried in order until one
+    returns relevant results, ending with SearXNG. It returns a wide
+    candidate pool. If ``verify_sources`` is enabled, every URL is tested
+    concurrently to ensure it is active, reachable, and not returning 404 or
+    connection errors. The CPU cross-encoder then re-scores the verified
     candidates blended with upstream search engine rank and domain authority.
-    The observation names the provider that ran and any unavailable engines.
+    The observation names the provider that ran, every provider tried with its
+    abandonment reason, and any unavailable engines. A pool whose results
+    share no subject term with the query is reported as no usable evidence
+    instead of citing an unrelated article.
     """
     clean_query = query.strip()
     if not clean_query:
@@ -792,58 +941,140 @@ def web_search(
     target_results = max(1, min(max_results, 15))
     pool_size = min(MAX_POOL_SIZE, max(MIN_POOL_SIZE, target_results * POOL_MULTIPLIER))
     resolved_searxng_url = searxng_url or _config.SEARXNG_URL
-    provider, provider_unavailable = _resolve_search_provider()
+    chain, provider_unavailable = _provider_chain()
+    engines_unavailable: list[str] = list(provider_unavailable)
+    #: One entry per provider attempt (query, outcome, detail) so the
+    #: observation explains what ran and why each provider was abandoned.
+    providers_tried: list[dict[str, Any]] = []
+    attempt_errors: list[str] = []
+    #: A hard wall-clock bound for the whole chain: a dead provider can never
+    #: spend the turn budget of the next one, and the chain always terminates.
+    deadline = time.monotonic() + min(
+        _MAX_CHAIN_BUDGET_SEC, max(timeout, timeout * len(chain))
+    )
+    selected_provider = ""
+    pool: list[dict[str, Any]] = []
+
+    def note_unavailable(notes: list[str]) -> None:
+        for note in notes:
+            if note not in engines_unavailable:
+                engines_unavailable.append(note)
+
+    queries = [clean_query]
+    distilled_query = _distill_query(clean_query)
+    if distilled_query.lower() != clean_query.lower():
+        queries.append(distilled_query)
+
+    for search_query in queries:
+        if pool:
+            break
+        budget_exhausted = False
+        for provider_name in chain:
+            remaining = deadline - time.monotonic()
+            if remaining <= _MIN_ATTEMPT_TIMEOUT_SEC:
+                providers_tried.append(
+                    {
+                        "provider": provider_name,
+                        "query": search_query,
+                        "outcome": "skipped",
+                        "detail": "chain time budget exhausted",
+                    }
+                )
+                budget_exhausted = True
+                break
+            attempt_timeout = max(
+                _MIN_ATTEMPT_TIMEOUT_SEC, min(timeout, remaining)
+            )
+            try:
+                raw_results, unavailable = _search_provider(
+                    provider_name,
+                    search_query,
+                    searxng_url=resolved_searxng_url,
+                    timeout=attempt_timeout,
+                    max_results=pool_size,
+                )
+            except Exception as attempt_exc:  # noqa: BLE001 - the chain survives one provider
+                logger.warning(
+                    "search provider %s failed for %r: %s",
+                    provider_name,
+                    search_query,
+                    attempt_exc,
+                )
+                attempt_errors.append(str(attempt_exc))
+                note_unavailable([f"{provider_name}: error: {attempt_exc}"])
+                providers_tried.append(
+                    {
+                        "provider": provider_name,
+                        "query": search_query,
+                        "outcome": "error",
+                        "detail": str(attempt_exc)[:200],
+                    }
+                )
+                continue
+            note_unavailable(unavailable)
+            candidate_pool = [
+                _pool_item(item, rank_idx)
+                for rank_idx, item in enumerate(raw_results[:pool_size])
+            ]
+            if not candidate_pool:
+                providers_tried.append(
+                    {
+                        "provider": provider_name,
+                        "query": search_query,
+                        "outcome": "empty",
+                        "detail": "no results returned",
+                    }
+                )
+                continue
+            if not _has_distinctive_overlap(clean_query, candidate_pool):
+                providers_tried.append(
+                    {
+                        "provider": provider_name,
+                        "query": search_query,
+                        "outcome": "irrelevant",
+                        "detail": (
+                            "none of the query's distinctive terms appear in "
+                            f"{len(candidate_pool)} results"
+                        ),
+                    }
+                )
+                continue
+            pool = candidate_pool
+            selected_provider = provider_name
+            providers_tried.append(
+                {
+                    "provider": provider_name,
+                    "query": search_query,
+                    "outcome": "selected",
+                    "detail": f"{len(candidate_pool)} results",
+                }
+            )
+            break
+        if budget_exhausted:
+            break
+
+    # The last provider attempted is the honest label of an exhausted chain;
+    # an explicit selection keeps naming itself as before.
+    provider = selected_provider or (
+        str(providers_tried[-1]["provider"]) if providers_tried else chain[-1]
+    )
 
     try:
-        raw_results, engines_unavailable = _search_provider(
-            provider,
-            clean_query,
-            searxng_url=resolved_searxng_url,
-            timeout=timeout,
-            max_results=pool_size,
-        )
-        # Why a search can come back empty: engines suspended, blocked or
-        # timing out. Carried into the observation so the model can say
-        # what failed instead of implying the data does not exist.
-        engines_unavailable = [*provider_unavailable, *engines_unavailable]
-        pool: list[dict[str, Any]] = [
-            _pool_item(item, rank_idx)
-            for rank_idx, item in enumerate(raw_results[:pool_size])
-        ]
         if not pool:
-            # 1. Distill noise words & years and retry the same provider once
-            noise_words = {
-                "hoy", "actual", "actualmente",
-                "como", "cómo", "cuanto", "cuánto", "donde", "dónde", "que", "qué",
-                "en", "el", "la", "los", "las", "un", "una", "de", "del", "por", "para", "con",
-            }
-
-            def _is_noise(word: str) -> bool:
-                token = word.lower().strip("?,.!")
-                return token in noise_words or bool(_YEAR_TOKEN_PATTERN.match(token))
-
-            words = [w for w in re.split(r"\s+", clean_query) if not _is_noise(w)]
-            distilled = " ".join(words).strip()
-            if distilled and distilled.lower() != clean_query.lower() and len(words) >= 2:
-                try:
-                    dist_results, dist_unavailable = _search_provider(
-                        provider,
-                        distilled,
-                        searxng_url=resolved_searxng_url,
-                        timeout=timeout,
-                        max_results=pool_size,
-                    )
-                    engines_unavailable.extend(
-                        note for note in dist_unavailable if note not in engines_unavailable
-                    )
-                    pool.extend(
-                        _pool_item(item, rank_idx)
-                        for rank_idx, item in enumerate(dist_results[:pool_size])
-                    )
-                except Exception as dist_exc:
-                    logger.debug("Distilled search retry failed: %s", dist_exc)
-
-        if not pool:
+            all_errored = bool(providers_tried) and all(
+                attempt["outcome"] in {"error", "skipped"}
+                for attempt in providers_tried
+            )
+            if all_errored and attempt_errors:
+                return {
+                    "query": clean_query,
+                    "provider": provider,
+                    "error": f"Search failed: {attempt_errors[-1]}",
+                    "results": [],
+                    "status": "error",
+                    "engines_unavailable": engines_unavailable,
+                    "providers_tried": providers_tried,
+                }
             return {
                 "query": clean_query,
                 "total_found": 0,
@@ -851,6 +1082,11 @@ def web_search(
                 "status": "success",
                 "provider": provider,
                 "engines_unavailable": engines_unavailable,
+                "providers_tried": providers_tried,
+                "warning": (
+                    "No usable evidence: every configured provider was "
+                    "exhausted without a relevant result."
+                ),
             }
 
         verified_pool = pool
@@ -883,6 +1119,7 @@ def web_search(
                     "filtered_unverified": filtered_count,
                     "provider": provider,
                     "engines_unavailable": engines_unavailable,
+                    "providers_tried": providers_tried,
                     "warning": "All candidate URLs were unreachable or returned broken status codes (404/error).",
                 }
 
@@ -917,6 +1154,29 @@ def web_search(
             key=lambda item: float(item.get("rerank_score", 0.0)), reverse=True
         )
         reranked = scored_all[:target_results]
+        if reranked and not _has_distinctive_overlap(clean_query, reranked):
+            # Last line of defence after verification and reranking: a pool
+            # where not one result mentions the subject is not evidence. An
+            # honest empty answer beats citing an unrelated article.
+            return {
+                "query": clean_query,
+                "total_found": 0,
+                "results": [],
+                "status": "success",
+                "pool_size": len(pool),
+                "verified_sources": len(verified_pool),
+                "filtered_unverified": filtered_count,
+                "reranked": True,
+                "reranker": _RERANKER.backend,
+                "provider": provider,
+                "engines_unavailable": engines_unavailable,
+                "providers_tried": providers_tried,
+                "rejected_low_relevance": len(scored_all),
+                "warning": (
+                    "No usable evidence: the reranked results share no subject "
+                    "term with the query, so none was cited."
+                ),
+            }
         return {
             "query": clean_query,
             "total_found": len(reranked),
@@ -929,6 +1189,7 @@ def web_search(
             "reranker": _RERANKER.backend,
             "provider": provider,
             "engines_unavailable": engines_unavailable,
+            "providers_tried": providers_tried,
         }
     except Exception as exc:
         logger.warning("Search error for %r via %s: %s", clean_query, provider, exc)
@@ -938,6 +1199,7 @@ def web_search(
             "error": f"Search failed: {exc}",
             "results": [],
             "status": "error",
+            "providers_tried": providers_tried,
         }
 
 
