@@ -124,7 +124,7 @@ def test_named_chat_request_uses_user_state(
     with TestClient(app) as client:
         resp = client.post(
             "/v1/chat/completions",
-            headers={"X-Synap-User-Name": "Cesar"},
+            headers={"X-Synap-User-Name": "Ada"},
             json={
                 "messages": [{"role": "user", "content": "No, mejor respondé corto"}],
                 "stream": False,
@@ -158,11 +158,11 @@ def test_briefing_names_an_explicit_user(tmp_path: Path) -> None:
     """An explicit identity is greeted and recognized as before."""
     app = _make_app(tmp_path)
     with TestClient(app) as client:
-        data = client.get("/api/presence/briefing?audio=false&user=Cesar").json()
+        data = client.get("/api/presence/briefing?audio=false&user=Ada").json()
 
     assert data["anonymous"] is False
-    assert data["user"] == "Cesar"
-    assert "Cesar" in data["briefing"]
+    assert data["user"] == "Ada"
+    assert "Ada" in data["briefing"]
 
 
 def test_briefing_never_invents_weather_or_cluster_telemetry(tmp_path: Path) -> None:
@@ -320,7 +320,7 @@ def test_served_assets_do_not_bake_a_person_or_a_machine(
     """No default person name or specific GPU/CPU may ship in the assets."""
     body = _static_asset(tmp_path, asset)
 
-    for forbidden in ("Cesar", "RTX", "Ryzen", "4060", "9950X", "DDR5"):
+    for forbidden in ("Ada", "RTX", "Ryzen", "4060", "9950X", "DDR5"):
         assert forbidden not in body, f"{asset} must not bake {forbidden!r}"
 
 
@@ -328,7 +328,7 @@ def test_presence_briefing_omits_an_unknown_user(tmp_path: Path) -> None:
     """The briefing request only carries a user when one is actually known."""
     body = _static_asset(tmp_path, "modules/presence-briefing.js")
 
-    assert '"Cesar"' not in body
+    assert '"Ada"' not in body
     assert "userParam" in body
     assert "encodeURIComponent(targetUser)" in body
 

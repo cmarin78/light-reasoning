@@ -55,7 +55,7 @@ Puedes programar el script con cron en Linux:
         "No se encontraron los archivos capitulo_02.md y capitulo_04.md en el directorio actual. Asegúrate de que los nombres de los archivos sean correctos y que estén en el directorio adecuado. Si necesitas ayuda con la formateo de estos archivos, avísame y continuaré ayudándote.",
         "El archivo capitulo_02.md no existe en la ruta especificada. Por favor indícame la ruta correcta o avísame.",
         "File not found: 'capitulo_02.md'. Let me know where the file is stored.",
-        "The current working directory is already known to be /home/cmarin78/Documents/Projects/Antigravity/light-reasoning. If you need to verify the current directory again or perform operations within it, let me know!",
+        "The current working directory is already known to be /home/user/project. If you need to verify the current directory again or perform operations within it, let me know!",
         "Has cambiado a la carpeta ~/Documents. Si necesitas realizar alguna acción específica o buscar algún archivo en esta ubicación, avísame y procederé inmediatamente.",
         "Son las 3:00 PM. Avísame cualquier duda.",
         substantive_tutorial,

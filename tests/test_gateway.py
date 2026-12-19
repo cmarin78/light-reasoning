@@ -1008,12 +1008,12 @@ def test_cognitive_dialectic_requires_problem() -> None:
 
 def test_sensory_presence_briefing_endpoint() -> None:
     """GET /api/presence/briefing must greet the recognized user with telemetry."""
-    status, _headers, body = _request("GET", "/api/presence/briefing?user=Cesar&audio=false")
+    status, _headers, body = _request("GET", "/api/presence/briefing?user=Ada&audio=false")
     assert status == 200, f"Briefing returned {status}: {body.decode()}"
     data = json.loads(body)
     assert data["status"] == "ok"
-    assert data["user"] == "Cesar"
-    assert "Cesar" in data["briefing"]
+    assert data["user"] == "Ada"
+    assert "Ada" in data["briefing"]
     # The lifespan never ran in this harness: no dream cycles are reported.
     assert data["cycles_completed"] == 0
     assert data["directives_count"] >= 0
