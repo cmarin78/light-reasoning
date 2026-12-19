@@ -151,6 +151,10 @@ class LlamaServerManager:
                 [
                     "--model-draft",
                     self.draft_model_path,
+                    # llama.cpp defaults --spec-type to none: without this the
+                    # draft weights load but no token is ever speculated.
+                    "--spec-type",
+                    "draft-simple",
                     "--spec-draft-n-max",
                     str(DRAFT_MAX),
                     "--spec-draft-n-min",

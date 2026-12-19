@@ -71,6 +71,11 @@ gantt
   (budget 5 ms) with a 645 ms warm TTFT (budget 800 ms) and 38.9 tok/s
   generation. The VRAM ceiling and the speculative acceptance rate require the
   real `llama-server` and the GGUF weights, which stay operator-provided.
+  Acceptance was measured on the real stack in
+  [Speculative acceptance](../tasks/speculative-acceptance.md): 91.7-93.5% with
+  the 0.5B draft, but the running master does not actually enable speculative
+  decoding because `--spec-type` is never passed; see that report for the
+  proposed one-line fix.
 
 ### Phase 4: Full Multi-Session Multiverse Engine
 - **Deliverables:**
