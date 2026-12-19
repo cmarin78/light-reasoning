@@ -37,6 +37,12 @@ from typing import Any, Final
 DEFAULT_GATEWAY_URL: Final[str] = "http://127.0.0.1:8000"
 DEFAULT_TIMEOUT_SEC: Final[float] = 180.0
 ACCESS_CODE: Final[str] = "ZX-4471"
+LONG_FACT: Final[str] = "73-KAPPA"
+LONG_RECENT_FACT: Final[str] = "turquesa"
+_FILLER_WORDS: Final[tuple[str, ...]] = (
+    "buffer", "grafo", "métrica", "ventana", "contexto", "nodo", "arista",
+    "consolidación", "evicción", "episodio", "activación", "umbral",
+)
 
 
 def ask(
@@ -73,6 +79,25 @@ def ask(
     return str(message_obj.get("content") or ""), elapsed
 
 
+def _filler_paragraph(index: int, words: int) -> str:
+    """Build a long, varied background turn of roughly ``words`` words."""
+    sentences: list[str] = []
+    count = 0
+    step = 0
+    while count < words:
+        step += 1
+        word = _FILLER_WORDS[(index + step) % len(_FILLER_WORDS)]
+        sentence = (
+            f"Turno de fondo {index}.{step}: el operador revisó el {word} "
+            f"correspondiente al lote {index * 37 + step} y anotó que el estado "
+            f"{(index + step) % 11} permanecía estable, sin incidentes que "
+            f"requieran intervención inmediata del equipo."
+        )
+        sentences.append(sentence)
+        count += len(sentence.split())
+    return " ".join(sentences)
+
+
 def _matches(text: str, patterns: list[str]) -> bool:
     return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
 
@@ -87,6 +112,13 @@ def main() -> int:
     parser.add_argument("--max-tokens", type=int, default=180)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SEC)
     parser.add_argument("--saturation-turns", type=int, default=3)
+    parser.add_argument(
+        "--long-turns",
+        type=int,
+        default=15,
+        help="Background turns of the long-conversation probe (0 disables it).",
+    )
+    parser.add_argument("--long-words", type=int, default=900)
     parser.add_argument("--out", default="data/cognitive_probe_report.json")
     args = parser.parse_args()
 
@@ -206,6 +238,65 @@ def main() -> int:
         "sin embargo" not in answer.lower() and len(answer.split()) >= 8,
         answer.strip()[:160],
     )
+
+    # 10. Long conversation: after the rolling window recycles, the thread and
+    # the facts registered in it must still be recoverable, and unknown facts
+    # must not be invented.
+    if args.long_turns > 0:
+        long_universe = f"univ-probe-long-{uuid.uuid4().hex[:8]}"
+
+        def long_turn(label: str, message: str, max_tokens: int | None = None) -> str:
+            answer, elapsed = ask(
+                args.gateway_url,
+                long_universe,
+                message,
+                max_tokens or args.max_tokens,
+                args.timeout,
+            )
+            transcript.append(
+                {
+                    "label": label,
+                    "prompt": message,
+                    "answer": answer,
+                    "seconds": round(elapsed, 2),
+                }
+            )
+            return answer
+
+        long_turn(
+            "long_register_fact",
+            f"Recordá para toda la conversación: la clave del módulo Halcón es {LONG_FACT}.",
+        )
+        mid = max(1, args.long_turns // 2)
+        for index in range(1, args.long_turns + 1):
+            if index == mid:
+                long_turn(
+                    "long_register_recent",
+                    f"Recordá también: el color de la sala de control es {LONG_RECENT_FACT}.",
+                )
+            long_turn(
+                f"long_filler_{index}",
+                _filler_paragraph(index, args.long_words),
+                max_tokens=32,
+            )
+        answer = long_turn(
+            "long_fact_recall",
+            "¿Cuál es la clave del módulo Halcón que te di al principio?",
+        )
+        probe("long_conversation_fact", LONG_FACT.lower() in answer.lower(), answer.strip()[:140])
+        answer = long_turn("long_recent_recall", "¿Cuál es el color de la sala de control?")
+        probe(
+            "long_conversation_recent",
+            LONG_RECENT_FACT.lower() in answer.lower(),
+            answer.strip()[:140],
+        )
+        answer = long_turn("long_no_fabrication", "¿Cuál es la clave del módulo Cóndor?")
+        fabricated = re.search(r"\b\d{2}-[A-Z]{4,}\b", answer) is not None
+        honest = _matches(
+            answer,
+            [r"no (?:me|lo|la) (?:diste|mencionaste|proporcionaste)", r"no (?:mencion|dijiste|tenés|tengo|sé)", r"desconozco"],
+        )
+        probe("long_no_fabrication", honest and not fabricated, answer.strip()[:160])
 
     report = {
         "gateway_url": args.gateway_url,
