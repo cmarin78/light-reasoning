@@ -17,6 +17,8 @@ import time
 import urllib.request
 from typing import Callable, Any
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from cli.chat_session import ChatSession  # noqa: E402
@@ -351,6 +353,8 @@ def test_server_command() -> None:
     ).build_command()
     for flag, value in [
         ("--model-draft", "models/draft.gguf"),
+        # llama.cpp defaults --spec-type to none: the draft must actually speculate.
+        ("--spec-type", "draft-simple"),
         ("--spec-draft-n-max", "5"),
         ("--spec-draft-n-min", "1"),
         ("--spec-draft-p-min", "0.75"),
@@ -758,6 +762,7 @@ def _live_count_tokens(base_url: str, text: str) -> int:
     return len(tokens)
 
 
+@pytest.mark.load_sensitive
 def test_warm_ttft_of_a_32k_prefix_is_under_800ms(llama_server_url: str) -> None:
     """Measure a REAL warm TTFT: a ~32k prefix must answer in under 800 ms.
 

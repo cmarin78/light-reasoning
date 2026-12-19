@@ -140,39 +140,41 @@ def _request(
 # Tests
 # ----------------------------------------------------------------------
 def test_tool_execution_endpoint_does_not_block_the_event_loop() -> None:
-    """A slow tool on /api/tools/execute must run off the event loop."""
+    """A slow tool on /api/tools/execute must run off the event loop.
+
+    The tool blocks until the test releases it, so the assertion is about the
+    thread it runs on: if it ran on the event-loop thread the request could not
+    make progress while the tool waits.
+    """
     import threading
-    import time as time_module
 
     from mcp.registry import default_registry
 
+    tool_started = threading.Event()
     release = threading.Event()
     tool_threads: list[int] = []
 
     def slow_tool(**kwargs: Any) -> dict[str, Any]:
         tool_threads.append(threading.get_ident())
+        tool_started.set()
         release.wait(timeout=5.0)
         return {"status": "success", "output": "done"}
 
     original = default_registry.get_tool("host_cli")
     default_registry.register("host_cli", slow_tool, {"type": "function"})
 
-    async def _run() -> float:
+    async def _run() -> None:
         payload = json.dumps({"name": "host_cli", "arguments": {"command": "ls"}}).encode("utf-8")
         headers = {"content-type": "application/json"}
         task = asyncio.create_task(
             _call("POST", "/api/tools/execute", headers=headers, body=payload)
         )
-        await asyncio.sleep(0.2)
-        started = time_module.perf_counter()
-        await asyncio.sleep(0)
-        latency_ms = (time_module.perf_counter() - started) * 1000.0
+        await asyncio.to_thread(tool_started.wait, 5.0)
         release.set()
         await task
-        return latency_ms
 
     try:
-        latency_ms = asyncio.run(_run())
+        asyncio.run(_run())
     finally:
         release.set()
         if original is not None:
@@ -181,9 +183,6 @@ def test_tool_execution_endpoint_does_not_block_the_event_loop() -> None:
     assert tool_threads, "the tool must have been executed"
     assert tool_threads[0] != threading.get_ident(), (
         "the tool must not run on the event loop thread"
-    )
-    assert latency_ms < 50.0, (
-        f"the event loop was blocked for {latency_ms:.1f} ms while the tool ran"
     )
 
 
@@ -1041,7 +1040,9 @@ class _BlockingPrepareSession(_ExternalToolSession):
         self.prepare_threads.append(threading.get_ident())
         if self.prepare_calls == 2:
             self.prepare_blocked.set()
-            self.release_prepare.wait(timeout=5.0)
+            # Long enough that a health request which *waited* for this
+            # prepare would be caught by the bounded wait in the test.
+            self.release_prepare.wait(timeout=30.0)
         return SimpleNamespace(
             prompt="PROMPT",
             user_text=user_text,
@@ -1068,7 +1069,7 @@ def test_prepare_turn_in_the_react_loop_does_not_block_the_event_loop() -> None:
     previous = _APP.state.session_manager._session
     _APP.state.session_manager._session = session
 
-    async def _run() -> tuple[float, list[int]]:
+    async def _run() -> list[int]:
         payload = json.dumps(
             {
                 "messages": [{"role": "user", "content": "search"}],
@@ -1082,16 +1083,20 @@ def test_prepare_turn_in_the_react_loop_does_not_block_the_event_loop() -> None:
             _call("POST", "/v1/chat/completions", headers=headers, body=payload)
         )
         await asyncio.to_thread(session.prepare_blocked.wait, 5.0)
-        started = time.perf_counter()
-        status, _headers, _body = await _call("GET", "/health")
-        latency_ms = (time.perf_counter() - started) * 1000.0
+        # The prepare is blocked for up to 30 s; a health request that waited
+        # for it could not answer inside this bounded wait, while one that
+        # runs independently answers immediately.  This asserts the property
+        # (no wait) instead of a tight latency number.
+        status, _headers, _body = await asyncio.wait_for(
+            _call("GET", "/health"), timeout=5.0
+        )
         assert status == 200, "the health endpoint must answer"
         session.release_prepare.set()
         await task
-        return latency_ms, list(session.prepare_threads)
+        return list(session.prepare_threads)
 
     try:
-        latency_ms, prepare_threads = asyncio.run(_run())
+        prepare_threads = asyncio.run(_run())
     finally:
         session.release_prepare.set()
         _APP.state.session_manager._session = previous
@@ -1101,9 +1106,6 @@ def test_prepare_turn_in_the_react_loop_does_not_block_the_event_loop() -> None:
     assert len(prepare_threads) >= 2, "the loop must prepare again after the tool"
     assert prepare_threads[1] != threading.get_ident(), (
         "the in-loop prepare_turn must not run on the event loop thread"
-    )
-    assert latency_ms < 50.0, (
-        f"/health waited {latency_ms:.1f} ms for a blocked prepare_turn"
     )
 
 

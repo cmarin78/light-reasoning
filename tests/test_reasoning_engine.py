@@ -21,6 +21,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from reasoning import (
@@ -131,6 +133,7 @@ def test_forward_chaining_custom_deduction() -> None:
     assert len(second_pass) == 0
 
 
+@pytest.mark.load_sensitive
 def test_cognitive_rule_dead_end_decision_invariant() -> None:
     """Committed decisions adopting disproven dead-end concepts are invalidated at 0 tokens."""
     engine = DeterministicRuleEngine()

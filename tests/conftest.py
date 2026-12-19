@@ -23,8 +23,12 @@ LLAMA_SERVER_URL = "http://127.0.0.1:8081"
 
 
 def _gateway_is_reachable(url: str = "http://127.0.0.1:8000/health") -> bool:
+    # Generous timeout: a loaded machine must not turn a live gateway into a
+    # skipped run.  This probe decides whether @pytest.mark.live tests run, and
+    # a 0.3 s budget was observed to flip the whole default run between
+    # "646 passed" and "631 passed, 15 skipped" with the gateway up.
     try:
-        with urllib.request.urlopen(url, timeout=0.3) as resp:
+        with urllib.request.urlopen(url, timeout=2.0) as resp:
             return int(resp.status) == 200
     except (urllib.error.URLError, OSError, ValueError):
         return False
@@ -33,7 +37,7 @@ def _gateway_is_reachable(url: str = "http://127.0.0.1:8000/health") -> bool:
 def _llama_server_is_reachable(url: str = LLAMA_SERVER_URL) -> bool:
     """Return True when the local llama-server answers its health endpoint."""
     try:
-        with urllib.request.urlopen(f"{url}/health", timeout=0.5) as resp:
+        with urllib.request.urlopen(f"{url}/health", timeout=2.0) as resp:
             return int(resp.status) == 200
     except (urllib.error.URLError, OSError, ValueError):
         return False

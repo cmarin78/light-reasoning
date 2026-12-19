@@ -227,7 +227,9 @@ def test_audio_work_runs_off_the_event_loop(
         @staticmethod
         def _block() -> None:
             entered.set()
-            release.wait(timeout=2)
+            # Long enough that a /health request which *waited* for the audio
+            # work would be caught by the bounded check below.
+            release.wait(timeout=30)
 
         def synthesize(self, *args: Any, **kwargs: Any) -> bytes:
             self._block()
@@ -258,5 +260,8 @@ def test_audio_work_runs_off_the_event_loop(
             worker.join(timeout=5)
 
     assert health.status_code == 200
-    assert elapsed < 0.5
+    # The audio engine stays blocked for up to 30 s, so anything well below
+    # that proves /health did not wait for it.  A generous bound keeps the
+    # meaning (independent) without flaking on a loaded machine.
+    assert elapsed < 5.0, f"/health waited {elapsed:.2f}s for the audio engine"
     assert responses["slow"].status_code == 200

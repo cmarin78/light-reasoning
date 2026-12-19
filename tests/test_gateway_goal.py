@@ -117,14 +117,58 @@ async def test_goal_endpoint_validation() -> None:
 
 @pytest.mark.anyio
 async def test_goal_endpoint_streams_plan_and_complete() -> None:
-    """POST /api/goal must stream SSE events starting with plan."""
+    """POST /api/goal must stream SSE events starting with plan.
+
+    The plan is built for real, but the execution itself is stubbed: this test
+    asserts the SSE protocol (``plan`` then ``complete``), and letting the
+    offline orchestrator run every chapter only kept the module teardown
+    waiting on the goal worker for tens of seconds.  Execution is covered by
+    the orchestrator tests and the post-goal hooks by their own tests.
+    """
+    from reasoning.goal.models import GoalExecutionResult, GoalVerificationReport
+    from reasoning.post_mortem_consolidator import PostMortemConsolidator
+
+    def _fast_execute(self: Any, plan: Any, *args: Any, **kwargs: Any) -> Any:
+        return GoalExecutionResult(
+            plan=plan,
+            success=True,
+            verification=GoalVerificationReport(
+                passed=True,
+                files_checked=1,
+                files_present=1,
+                empty_files=[],
+                under_length_files=[],
+                total_words=3,
+                total_bytes=15,
+                estimated_pages=0.1,
+                details=[],
+            ),
+            elapsed_sec=0.01,
+            tasks_completed=len(plan.tasks),
+            tasks_failed=0,
+            total_tokens=6,
+        )
+
+    async def _no_consolidation(self: Any, universe_id: str | None = None) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(count=0)
+
     req_body = json.dumps({"objective": "crear capitulo de prueba"}).encode("utf-8")
-    status, headers, body = await _call(
-        "POST",
-        "/api/goal",
-        headers={"Content-Type": "application/json"},
-        body=req_body,
-    )
+    with (
+        patch("reasoning.goal_orchestrator.GoalOrchestrator.execute", _fast_execute),
+        patch(
+            "workspace.indexer.default_workspace_indexer.index_workspace",
+            lambda *args, **kwargs: None,
+        ),
+        patch.object(PostMortemConsolidator, "consolidate", _no_consolidation),
+    ):
+        status, headers, body = await _call(
+            "POST",
+            "/api/goal",
+            headers={"Content-Type": "application/json"},
+            body=req_body,
+        )
     assert status == 200
     assert "text/event-stream" in headers.get("content-type", "")
     text = body.decode("utf-8")

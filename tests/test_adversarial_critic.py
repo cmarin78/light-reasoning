@@ -117,6 +117,7 @@ def test_unreachable_pool_approves_without_raising() -> None:
     assert "unreachable" in verdict.error
 
 
+@pytest.mark.load_sensitive
 def test_slow_pool_approves_on_timeout() -> None:
     """A pool slower than the budget approves and the caller returns fast."""
     started = time.perf_counter()
@@ -127,6 +128,7 @@ def test_slow_pool_approves_on_timeout() -> None:
     assert elapsed < 3.0, f"the review took {elapsed:.2f}s with a dead pool"
 
 
+@pytest.mark.load_sensitive
 def test_async_review_is_bounded() -> None:
     """The asynchronous review never exceeds its budget."""
     critic = AdversarialCritic(worker_url="http://127.0.0.1:9", timeout_sec=0.2)

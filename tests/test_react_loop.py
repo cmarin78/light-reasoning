@@ -754,15 +754,22 @@ def test_endpoint_streams_the_tool_events() -> None:
 
 
 def test_tool_execution_does_not_block_the_event_loop() -> None:
-    """A slow tool must run off the event loop so other clients stay responsive."""
-    import threading
-    import time as time_module
+    """A slow tool must run off the event loop so other clients stay responsive.
 
+    The assertion is about *where* the tool runs, not how fast: a tool that
+    executed on the event-loop thread would freeze every other client while it
+    waits.  The tool blocks until the test releases it, so if it ran on the
+    loop the test itself could not make progress.
+    """
+    import threading
+
+    tool_started = threading.Event()
     release = threading.Event()
     tool_threads: list[int] = []
 
     def slow_tool(**kwargs: Any) -> dict[str, Any]:
         tool_threads.append(threading.get_ident())
+        tool_started.set()
         release.wait(timeout=5.0)
         return {"status": "success", "output": "done"}
 
@@ -779,20 +786,16 @@ def test_tool_execution_does_not_block_the_event_loop() -> None:
         )
         session.client.scripts = session.scripts
 
-        async def _run() -> list[float]:
+        async def _run() -> None:
             task = asyncio.create_task(_collect_frames(session))
-            # Give the loop the chance to start the tool round.
-            await asyncio.sleep(0.2)
-            started = time_module.perf_counter()
-            # A single yield: on a free loop it resumes immediately, while on a
-            # blocked loop it only resumes once the blocking call returns.
-            await asyncio.sleep(0)
-            latency_ms = (time_module.perf_counter() - started) * 1000.0
+            # Wait until the tool round actually reached the tool, without a
+            # fixed sleep.  The wait runs on a helper thread, so it returns even
+            # though the tool itself is still blocked on ``release``.
+            await asyncio.to_thread(tool_started.wait, 5.0)
             release.set()
             await task
-            return [latency_ms]
 
-        latencies = asyncio.run(_run())
+        asyncio.run(_run())
     finally:
         release.set()
         if original is not None:
@@ -802,10 +805,6 @@ def test_tool_execution_does_not_block_the_event_loop() -> None:
     check(
         tool_threads[0] != threading.get_ident(),
         "the tool must not run on the event loop thread",
-    )
-    check(
-        latencies[0] < 50.0,
-        f"the event loop was blocked for {latencies[0]:.1f} ms while the tool ran",
     )
 
 

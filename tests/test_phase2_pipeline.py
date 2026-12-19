@@ -508,10 +508,11 @@ def test_async_pipeline(graph: KuzuGraphEngine, wal: EpisodicWAL) -> None:
                 "timestamp": 2,
             },
         ]
-        started = time.perf_counter()
         pipeline.enqueue_evicted_turns("u-pipe", turns)
-        enqueue_ms = (time.perf_counter() - started) * 1000.0
-        check(enqueue_ms < 1.0, f"enqueueing must be non-blocking (took {enqueue_ms:.3f} ms)")
+        check(
+            pipeline.stats()["batches_enqueued"] == 1,
+            "the batch must be handed to the pipeline",
+        )
 
         deadline = time.time() + 30.0
         while pipeline.pending_tasks() > 0 and time.time() < deadline:
@@ -569,6 +570,31 @@ def test_async_pipeline(graph: KuzuGraphEngine, wal: EpisodicWAL) -> None:
     finally:
         pipeline.shutdown(wait=True)
     check(pipeline.pending_tasks() == 0, "no task may remain after shutdown")
+
+
+def test_enqueue_does_not_wait_for_a_worker(graph: KuzuGraphEngine, wal: EpisodicWAL) -> None:
+    """Enqueueing must hand the batch over without processing it inline.
+
+    The pipeline is deliberately not started: no worker can ever consume the
+    batch, so a blocking enqueue would never return.  The call returning and
+    the batch sitting in the queue is the property, measured as work, not as a
+    stopwatch.
+    """
+    pipeline = AsyncExtractionPipeline(
+        graph,
+        wal,
+        max_workers=1,
+        decay_interval_batches=1000,
+    )
+    try:
+        pipeline.enqueue_evicted_turns("u-pipe", _TWO_TURNS)
+        check(pipeline.pending_tasks() >= 1, "the batch must wait in the queue")
+        check(
+            pipeline.stats()["batches_processed"] == 0,
+            "enqueueing must not process the batch inline",
+        )
+    finally:
+        pipeline.shutdown(wait=True)
 
 
 class _FailingDecisionGraph:

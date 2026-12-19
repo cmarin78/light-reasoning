@@ -96,6 +96,7 @@ def test_refutation_detection() -> None:
     assert refutes_premise("Se usa await asyncio.parallel_sync_all() para todo.") is False
 
 
+@pytest.mark.load_sensitive
 def test_introspection_latency_budget() -> None:
     """The stdlib introspection must stay well below 0.5 ms."""
     grounder = StdlibGrounder()
@@ -107,6 +108,7 @@ def test_introspection_latency_budget() -> None:
     assert stats["p95_us"] < 500.0
 
 
+@pytest.mark.load_sensitive
 def test_scan_latency_budget() -> None:
     """Scanning a question for fictional symbols must stay in the sub-millisecond range."""
     grounder = StdlibGrounder()
