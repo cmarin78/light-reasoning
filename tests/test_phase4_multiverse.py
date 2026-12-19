@@ -738,6 +738,43 @@ def test_universe_branching(graph: KuzuGraphEngine, engine: MultiverseEngine) ->
     check(len(snapshot["decisions"]) >= 1, "the snapshot carries the decisions")
 
 
+def test_fork_twice_into_the_same_child_is_idempotent(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    """A retried fork must not duplicate the inherited decisions.
+
+    The snapshot ids are ``{child}~{origin}``, so re-forking into the same
+    child reuses primary keys. KùzuDB never reclaims a deleted key from its
+    on-disk index, so touching an existing key again is what made the graph
+    unopenable after a crash; the second fork must leave the rows untouched.
+    """
+    parent = engine.start_session("univ-retry-parent", "Parent")
+    graph.upsert_decision(
+        "dec-retry", "univ-retry-parent", "keep the snapshot", "idempotent copy", "COMMITTED", 0.7
+    )
+
+    first = parent.fork("univ-retry-child", "Child")
+    first_ids = [decision["id"] for decision in graph.fetch_decisions("univ-retry-child")]
+    second = parent.fork("univ-retry-child", "Child")
+    second_ids = [decision["id"] for decision in graph.fetch_decisions("univ-retry-child")]
+
+    check(len(first_ids) == 1, "the first fork inherits the parent decision")
+    check(
+        second_ids == first_ids,
+        f"the retried fork must not duplicate the snapshot, got {second_ids!r}",
+    )
+    check(
+        [decision["id"] for decision in second.export_snapshot()["decisions"]]
+        == [decision["id"] for decision in first.export_snapshot()["decisions"]],
+        "the retried snapshot reports the same child-scoped ids",
+    )
+    check(
+        first_ids[0].startswith("univ-retry-child~"),
+        "the snapshot id stays child-scoped",
+    )
+
+
 def test_multiverse_deterministic_reasoning_audit(
     graph: KuzuGraphEngine,
     engine: MultiverseEngine,
@@ -792,6 +829,7 @@ def main() -> int:
                 lambda: test_action_dead_end_needs_grounded_intent(graph, engine),
                 lambda: test_conflict_arbitration(graph, engine),
                 lambda: test_universe_branching(graph, engine),
+                lambda: test_fork_twice_into_the_same_child_is_idempotent(graph, engine),
                 lambda: test_multiverse_deterministic_reasoning_audit(graph, engine),
                 lambda: test_contradicting_universes_reconcile_into_a_superseding_state(
                     graph, engine

@@ -156,34 +156,63 @@ class UniverseGraphMixin(GraphPrimitives):
 
         The decisions and the episodic events recorded inside the universe are
         deleted with it, so a pruned branch leaves no orphan rows behind.
+        A node that is still contained by another universe survives: it is
+        shared evidence, not this branch's property.
         The concepts activated by the branch survive: they belong to the
         global ontology, not to the branch.
+
+        The whole deletion runs in one transaction: an interrupted prune must
+        not leave the universe half-deleted (orphan decisions whose keys a
+        later fork could collide with).
 
         Returns ``True`` when the universe existed and was deleted.
         """
         if self.fetch_universe_metadata(universe_id) is None:
             return False
-        self._execute(
-            """
-            MATCH (d:Decision)
-            WHERE d.universe_id = $universe_id
-            DETACH DELETE d
-            """,
-            {"universe_id": universe_id},
-        )
-        self._execute(
-            """
-            MATCH (e:EpisodicEvent)
-            WHERE e.universe_id = $universe_id
-            DETACH DELETE e
-            """,
-            {"universe_id": universe_id},
-        )
-        self._execute(
-            """
-            MATCH (u:Universe {id: $universe_id})
-            DETACH DELETE u
-            """,
-            {"universe_id": universe_id},
-        )
+        with self._transaction():
+            self._execute(
+                """
+                MATCH (d:Decision)
+                WHERE d.universe_id = $universe_id
+                DETACH DELETE d
+                """,
+                {"universe_id": universe_id},
+            )
+            self._execute(
+                """
+                MATCH (u:Universe {id: $universe_id})-[:CONTAINS]->(d:Decision)
+                WHERE NOT EXISTS {
+                    MATCH (other:Universe)-[:CONTAINS]->(d)
+                    WHERE other.id <> $universe_id
+                }
+                DETACH DELETE d
+                """,
+                {"universe_id": universe_id},
+            )
+            self._execute(
+                """
+                MATCH (e:EpisodicEvent)
+                WHERE e.universe_id = $universe_id
+                DETACH DELETE e
+                """,
+                {"universe_id": universe_id},
+            )
+            self._execute(
+                """
+                MATCH (u:Universe {id: $universe_id})-[:CONTAINS]->(e:EpisodicEvent)
+                WHERE NOT EXISTS {
+                    MATCH (other:Universe)-[:CONTAINS]->(e)
+                    WHERE other.id <> $universe_id
+                }
+                DETACH DELETE e
+                """,
+                {"universe_id": universe_id},
+            )
+            self._execute(
+                """
+                MATCH (u:Universe {id: $universe_id})
+                DETACH DELETE u
+                """,
+                {"universe_id": universe_id},
+            )
         return True

@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Mapping, Protocol, Sequence
@@ -277,6 +278,22 @@ def get_approach(name: str | None = None) -> DialecticApproach:
     return approach
 
 
+def _ephemeral_universe_id(problem: str, approach: str) -> str:
+    """Return a scratch universe id that is unique to this run.
+
+    The id keys the fork snapshot decisions (``{child}~{origin}``), so reusing
+    it reuses primary keys that a previous run may have inserted and deleted.
+    KùzuDB keeps a deleted key in its on-disk primary-key index, so a later
+    WAL replay of the re-insert fails with a duplicated-primary-key error and
+    the whole graph becomes unopenable. A random component makes every run
+    unique even when the wall clock repeats (same millisecond, frozen clock,
+    restored snapshot).
+    """
+    entropy = f"{approach}:{problem}:{time.time()}:{uuid.uuid4().hex}"
+    digest = hashlib.sha256(entropy.encode()).hexdigest()[:12]
+    return f"univ-dialectic-{digest}"
+
+
 @dataclass(frozen=True)
 class InnerTurn:
     """A single turn in the inner dialectic monologue."""
@@ -359,7 +376,7 @@ class InnerDialogueEngine:
 
         started = time.perf_counter()
         parent = parent_universe_id or self.session.universe_id
-        ephemeral_id = f"univ-dialectic-{hashlib.sha256(f'{problem}:{time.time()}'.encode()).hexdigest()[:12]}"
+        ephemeral_id = _ephemeral_universe_id(problem, selected.name)
 
         # 1. Fork isolated scratchpad universe
         try:
@@ -516,10 +533,7 @@ class InnerDialogueEngine:
         """Run a non-standard approach as its ordered sequence of roles."""
         started = time.perf_counter()
         parent = parent_universe_id or self.session.universe_id
-        ephemeral_id = (
-            "univ-dialectic-"
-            f"{hashlib.sha256(f'{approach.name}:{problem}:{time.time()}'.encode()).hexdigest()[:12]}"
-        )
+        ephemeral_id = _ephemeral_universe_id(problem, approach.name)
 
         try:
             self.session.fork_universe(

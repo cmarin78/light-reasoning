@@ -443,6 +443,44 @@ def test_dialectic_keeps_a_universe_referenced_by_a_decision(temp_graph_dir: str
     graph.close()
 
 
+def test_dialectic_identity_is_unique_and_the_graph_stays_bounded(
+    temp_graph_dir: str,
+) -> None:
+    """Two runs on the same problem must never share a scratch universe id.
+
+    The scratch id keys the fork snapshot primary keys. Reusing it reused keys
+    that a previous run had deleted, and KùzuDB keeps deleted keys in its
+    on-disk index, so the next WAL replay failed with a duplicated primary key
+    and the graph could not be opened. The clock is frozen here to prove the
+    identity does not depend on it, and the graph is reopened to prove the
+    pruning left nothing that could collide.
+    """
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = ForkingSession(graph)
+    engine = InnerDialogueEngine(session)
+
+    with patch("reasoning.inner_dialogue.time.time", return_value=1234.5), patch(
+        "urllib.request.urlopen", side_effect=_approving_worker()
+    ):
+        graph.upsert_decision(
+            "main-decision", "univ-main", "parent", "canonical", "COMMITTED", 0.8
+        )
+        first = engine.conduct_dialogue("¿El mismo problema dos veces?")
+        second = engine.conduct_dialogue("¿El mismo problema dos veces?")
+
+    assert first.ephemeral_universe_id != second.ephemeral_universe_id
+    assert graph.fetch_ids("Universe") == ["univ-main"]
+    assert graph.fetch_ids("Decision") == ["main-decision"]
+    graph.close()
+
+    reopened = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    try:
+        assert reopened.fetch_ids("Universe") == ["univ-main"]
+        assert reopened.fetch_ids("Decision") == ["main-decision"]
+    finally:
+        reopened.close()
+
+
 def test_autonomous_dream_loop_lifecycle() -> None:
     """The AutonomousDreamLoop respects idle thresholds and triggers autonomous cycles."""
     async def run_lifecycle() -> None:

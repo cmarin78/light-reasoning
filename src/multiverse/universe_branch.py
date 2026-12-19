@@ -108,15 +108,30 @@ class UniverseBranch:
         fork_point: int,
         child_universe_id: str,
     ) -> list[dict[str, Any]]:
-        """Copy the decisions recorded up to ``fork_point`` into the child."""
+        """Copy the decisions recorded up to ``fork_point`` into the child.
+
+        The copy is idempotent: a decision already present in the child (a
+        retried fork into the same universe) is reused instead of being
+        upserted again. KùzuDB never reclaims a deleted primary key from its
+        on-disk index, so re-inserting a key a previous run deleted would make
+        the graph unopenable at WAL replay; skipping the existing rows keeps a
+        fork from touching keys it does not own.
+        """
         if self._engine is None:
             return []
         decisions = self._engine.fetch_decisions(self.universe_id)
+        existing = {
+            str(decision["id"])
+            for decision in self._engine.fetch_decisions(child_universe_id)
+        }
         snapshot: list[dict[str, Any]] = []
         for decision in decisions:
             if decision["timestamp"] and decision["timestamp"] > fork_point:
                 continue
             child_id = f"{child_universe_id}~{decision['id']}"
+            snapshot.append({**decision, "id": child_id, "origin_id": decision["id"]})
+            if child_id in existing:
+                continue
             self._engine.upsert_decision(
                 child_id,
                 child_universe_id,
@@ -125,7 +140,7 @@ class UniverseBranch:
                 decision["state"],
                 decision["confidence"],
             )
-            snapshot.append({**decision, "id": child_id, "origin_id": decision["id"]})
+            existing.add(child_id)
         return snapshot
 
     # ------------------------------------------------------------------
