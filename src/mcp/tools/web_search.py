@@ -2,11 +2,14 @@
 
 Providers are selected through ``inference.config``:
 
-- ``SYNAP_SEARCH_PROVIDER=auto`` (default) runs the first key-backed provider
-  and otherwise SearXNG. ``searxng``, ``brave`` and ``tavily`` force one.
+- ``SYNAP_SEARCH_PROVIDER=auto`` (default) tries the key-backed providers in
+  order (brave, tavily, langsearch) and otherwise SearXNG. ``searxng``,
+  ``brave``, ``tavily`` and ``langsearch`` force one.
 - ``SYNAP_SEARXNG_URL`` points at the keyless SearXNG JSON endpoint.
 - ``SYNAP_BRAVE_SEARCH_API_KEY`` enables Brave (``SYNAP_BRAVE_SEARCH_URL``).
 - ``SYNAP_TAVILY_SEARCH_API_KEY`` enables Tavily (``SYNAP_TAVILY_SEARCH_URL``).
+- ``SYNAP_LANGSEARCH_API_KEY`` enables LangSearch
+  (``SYNAP_LANGSEARCH_SEARCH_URL``).
 
 A key-backed provider without its key is reported unavailable and SearXNG
 runs instead, so an empty result always explains which provider ran.
@@ -266,7 +269,10 @@ def _pool_item(item: dict[str, Any], rank: int) -> dict[str, Any]:
 
 
 #: Providers the seam knows how to run, in ``auto`` preference order.
-_SEARCH_PROVIDERS: Final[tuple[str, ...]] = ("brave", "tavily", "searxng")
+_SEARCH_PROVIDERS: Final[tuple[str, ...]] = ("brave", "tavily", "langsearch", "searxng")
+
+#: Key-backed providers, in the order ``auto`` tries them before SearXNG.
+_KEYED_PROVIDERS: Final[tuple[str, ...]] = ("brave", "tavily", "langsearch")
 
 
 def _engine_label(entry: Any) -> str:
@@ -288,25 +294,28 @@ def _provider_api_key(provider: str) -> str:
         return _config.BRAVE_SEARCH_API_KEY.strip()
     if provider == "tavily":
         return _config.TAVILY_SEARCH_API_KEY.strip()
+    if provider == "langsearch":
+        return _config.LANGSEARCH_API_KEY.strip()
     return ""
 
 
 def _resolve_search_provider() -> tuple[str, list[str]]:
     """Choose a provider from configuration and report unavailable ones.
 
-    ``auto`` returns the first key-backed provider, falling back to SearXNG.
-    An explicit provider without its key is reported unavailable and SearXNG
-    runs instead, so the caller can surface the mismatch in the observation.
+    ``auto`` tries the key-backed providers in order (brave, tavily,
+    langsearch) and falls back to SearXNG when none has a key. An explicit
+    provider without its key is reported unavailable and SearXNG runs instead,
+    so the caller can surface the mismatch in the observation.
     """
     requested = (_config.SEARCH_PROVIDER or "auto").strip().lower()
     if requested == "auto":
-        for candidate in ("brave", "tavily"):
+        for candidate in _KEYED_PROVIDERS:
             if _provider_api_key(candidate):
                 return candidate, []
         return "searxng", []
     if requested not in _SEARCH_PROVIDERS:
         return "searxng", [f"{requested}: unknown provider"]
-    if requested in ("brave", "tavily") and not _provider_api_key(requested):
+    if requested != "searxng" and not _provider_api_key(requested):
         return "searxng", [f"{requested}: missing API key"]
     return requested, []
 
@@ -426,6 +435,57 @@ def _tavily_search(
     return results, [] if results else ["tavily: no results returned"]
 
 
+def _langsearch_search(
+    query: str, *, timeout: float, max_results: int
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Query the LangSearch API and return ``(raw_results, unavailable_engines)``.
+
+    Request: ``POST <LANGSEARCH_SEARCH_URL>`` with ``Authorization: Bearer
+    <LANGSEARCH_API_KEY>``, ``Content-Type: application/json`` and body
+    ``{"query": query, "count": max_results}``.
+    Response: ``{"code": 200, "data": {"webPages": {"value": [{"name",
+    "url", "snippet" | "text", "datePublished"?, ...}]}}}``. Each item is
+    mapped onto the SearXNG shape: ``name`` -> ``title``, ``url`` -> ``url``,
+    ``snippet``/``text`` -> ``content``, ``engine="langsearch"`` and
+    ``datePublished`` -> ``publishedDate``. A non-200 ``code`` is an error
+    carrying the API message: it is reported as unavailable, never as a
+    silent empty result.
+    """
+    api_key = _provider_api_key("langsearch")
+    if not api_key:
+        return [], ["langsearch: missing API key"]
+    body = json.dumps({"query": query, "count": max_results}).encode("utf-8")
+    req = urllib.request.Request(
+        _config.LANGSEARCH_SEARCH_URL,
+        data=body,
+        method="POST",
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "Synap-Cognitive-Engine/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    code = data.get("code", 200)
+    if str(code) != "200":
+        message = str(data.get("message") or data.get("msg") or "unknown error")
+        return [], [f"langsearch: {code}: {message}"]
+    web_pages = (data.get("data") or {}).get("webPages") or {}
+    results = [
+        {
+            "title": str(item.get("name", "")),
+            "url": str(item.get("url", "")),
+            "content": str(item.get("snippet") or item.get("text") or ""),
+            "engine": "langsearch",
+            "publishedDate": str(item.get("datePublished") or ""),
+        }
+        for item in (web_pages.get("value") or [])
+    ]
+    return results, [] if results else ["langsearch: no results returned"]
+
+
 def _search_provider(
     provider: str,
     query: str,
@@ -444,6 +504,8 @@ def _search_provider(
         return _brave_search(query, timeout=timeout, max_results=max_results)
     if provider == "tavily":
         return _tavily_search(query, timeout=timeout, max_results=max_results)
+    if provider == "langsearch":
+        return _langsearch_search(query, timeout=timeout, max_results=max_results)
     return _searxng_search(query, searxng_url=searxng_url, timeout=timeout)
 
 

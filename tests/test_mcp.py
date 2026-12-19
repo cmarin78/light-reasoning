@@ -386,6 +386,95 @@ def test_tavily_provider_maps_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     assert body["search_depth"] == "basic"
 
 
+def test_langsearch_provider_maps_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LangSearch's POST body, bearer auth and webPages payload map onto the shared shape."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "langsearch")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "ls-key")
+    payload = {
+        "code": 200,
+        "data": {
+            "webPages": {
+                "value": [
+                    {
+                        "name": "LangSearch Docs",
+                        "url": "https://langsearch.example/docs",
+                        "snippet": "LangSearch result snippet",
+                        "datePublished": "2026-03-04T10:00:00Z",
+                    },
+                    {
+                        "name": "LangSearch Text",
+                        "url": "https://langsearch.example/text",
+                        "text": "Full text body",
+                    },
+                ]
+            }
+        },
+    }
+    captured: dict[str, Any] = {}
+
+    def fake_urlopen(req: Any, timeout: Any = None) -> Any:
+        captured["req"] = req
+        return _mock_http_response(payload)
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        result = web_search("langsearch query", max_results=3, verify_sources=False)
+
+    assert result["provider"] == "langsearch"
+    assert result["engines_unavailable"] == []
+    by_url = {item["url"]: item for item in result["results"]}
+    docs = by_url["https://langsearch.example/docs"]
+    assert docs["engine"] == "langsearch"
+    assert docs["snippet"] == "LangSearch result snippet"
+    assert docs["published_date"].startswith("2026-03-04")
+    assert by_url["https://langsearch.example/text"]["snippet"] == "Full text body"
+
+    req = captured["req"]
+    assert req.get_method() == "POST"
+    assert req.full_url == _config.LANGSEARCH_SEARCH_URL
+    assert req.get_header("Authorization") == "Bearer ls-key"
+    assert req.get_header("Content-type") == "application/json"
+    body = json.loads(req.data.decode("utf-8"))
+    assert body["query"] == "langsearch query"
+    assert body["count"] >= 3
+
+
+def test_langsearch_non_200_code_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A LangSearch error payload is reported, never treated as an empty result."""
+    from inference import config as _config
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "langsearch")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "ls-key")
+    payload = {"code": 429, "message": "daily quota exceeded"}
+
+    with patch("urllib.request.urlopen", return_value=_mock_http_response(payload)):
+        result = web_search("langsearch query", max_results=3, verify_sources=False)
+
+    assert result["provider"] == "langsearch"
+    assert result["total_found"] == 0
+    assert any(
+        "daily quota exceeded" in note for note in result["engines_unavailable"]
+    )
+
+
+def test_search_provider_auto_prefers_langsearch_after_brave_and_tavily(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`auto` uses LangSearch only when Brave and Tavily have no key."""
+    from inference import config as _config
+    from mcp.tools.web_search import _resolve_search_provider
+
+    monkeypatch.setattr(_config, "SEARCH_PROVIDER", "auto")
+    monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "ls-key")
+    assert _resolve_search_provider() == ("langsearch", [])
+
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "tavily-key")
+    assert _resolve_search_provider() == ("tavily", [])
+
+
 def test_searxng_provider_surfaces_unresponsive_engines(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
