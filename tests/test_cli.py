@@ -767,3 +767,14 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_cli_entrypoint_imports_without_a_circular_import() -> None:
+    """The console-script entry point must import in a fresh interpreter."""
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import cli.main"], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr[-600:]

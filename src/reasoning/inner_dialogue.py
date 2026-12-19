@@ -16,7 +16,6 @@ clean while valuable dead-ends and validated concepts are preserved in KùzuDB.
 
 from __future__ import annotations
 
-from inference.client import InferenceClient
 from inference.config import CPU_WORKER_URL
 import asyncio
 import hashlib
@@ -39,6 +38,7 @@ if TYPE_CHECKING:
     # Imported for annotations only: ``core`` imports this package through
     # ``core.session``, so a module-level runtime import would be circular.
     from core.micro_agents import MicroAgentResult
+    from inference.client import InferenceClient
 
 logger = logging.getLogger("synap.reasoning.inner_dialogue")
 
@@ -413,6 +413,10 @@ class InnerDialogueEngine:
 
         client = self._micro_agent_client
         if client is None:
+            # Imported here: ``inference.client`` imports the pipeline, which
+            # imports this package, so a module-level import is circular.
+            from inference.client import InferenceClient
+
             client = InferenceClient(
                 base_url=self.worker_url,
                 model=self.model,
