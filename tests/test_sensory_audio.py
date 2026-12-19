@@ -4,12 +4,27 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+
+import pytest
+
 from sensory.audio_engine import (
+    AudioEngine,
+    AudioUnavailableError,
     get_audio_engine,
     resolve_transcription_language,
     resolve_voice,
     split_speech_chunks,
 )
+
+
+def _voice_engine() -> AudioEngine:
+    """Return the audio engine, skipping when the optional voice stack is absent."""
+    engine = get_audio_engine()
+    try:
+        engine.list_voices()
+    except AudioUnavailableError as error:
+        pytest.skip(f"voice stack unavailable: {error}")
+    return engine
 
 
 def test_audio_engine_singleton() -> None:
@@ -19,7 +34,7 @@ def test_audio_engine_singleton() -> None:
 
 
 def test_kokoro_voices_listing() -> None:
-    engine = get_audio_engine()
+    engine = _voice_engine()
     voices = engine.list_voices()
     assert isinstance(voices, list)
     assert len(voices) > 0
@@ -27,7 +42,9 @@ def test_kokoro_voices_listing() -> None:
 
 
 def test_speech_synthesis_and_transcription_roundtrip(tmp_path: Path) -> None:
-    engine = get_audio_engine()
+    engine = _voice_engine()
+    pytest.importorskip("soundfile", reason="synthesize requires soundfile")
+    pytest.importorskip("faster_whisper", reason="transcribe requires faster-whisper")
     phrase = "Prueba de síntesis de voz en español para Synap."
 
     # 1. Synthesize WAV bytes

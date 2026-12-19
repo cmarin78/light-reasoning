@@ -25,7 +25,16 @@ def _make_app(tmp_path: Path) -> FastAPI:
     )
 
 
+def _require_voice_stack() -> None:
+    """Skip when the real Kokoro voice models or dependencies are absent."""
+    try:
+        audio_engine_module.get_audio_engine().list_voices()
+    except audio_engine_module.AudioUnavailableError as error:
+        pytest.skip(f"voice stack unavailable: {error}")
+
+
 def test_audio_voices_endpoint(tmp_path: Path) -> None:
+    _require_voice_stack()
     app = create_app(
         db_path=str(tmp_path / "kuzu_test"),
         wal_path=str(tmp_path / "wal_test.duckdb"),
@@ -41,6 +50,9 @@ def test_audio_voices_endpoint(tmp_path: Path) -> None:
 
 
 def test_audio_synthesize_and_transcribe_endpoints(tmp_path: Path) -> None:
+    _require_voice_stack()
+    pytest.importorskip("soundfile", reason="synthesize requires soundfile")
+    pytest.importorskip("faster_whisper", reason="transcribe requires faster-whisper")
     app = create_app(
         db_path=str(tmp_path / "kuzu_test2"),
         wal_path=str(tmp_path / "wal_test2.duckdb"),
