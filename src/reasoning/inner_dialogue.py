@@ -16,22 +16,29 @@ clean while valuable dead-ends and validated concepts are preserved in KùzuDB.
 
 from __future__ import annotations
 
+from inference.client import InferenceClient
 from inference.config import CPU_WORKER_URL
 import asyncio
 import hashlib
 import json
 import logging
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Final, Mapping, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Final, Mapping, Protocol, Sequence
 
 from mcp.tools.record_dead_end import record_dead_end
 from mcp.tools.web_search import web_search
 from storage.kuzu_graph import STATE_VALIDATED
 from storage.ports import GraphStore
+
+if TYPE_CHECKING:
+    # Imported for annotations only: ``core`` imports this package through
+    # ``core.session``, so a module-level runtime import would be circular.
+    from core.micro_agents import MicroAgentResult
 
 logger = logging.getLogger("synap.reasoning.inner_dialogue")
 
@@ -129,11 +136,15 @@ class InnerDialogueEngine:
         worker_url: str = DEFAULT_DIALECTIC_WORKER_URL,
         model: str = DEFAULT_DIALECTIC_MODEL,
         timeout_sec: float = 15.0,
+        micro_agent_client: InferenceClient | None = None,
     ) -> None:
         self.session = session
         self.worker_url = worker_url.rstrip("/")
         self.model = model
         self.timeout_sec = timeout_sec
+        # Injectable so tests can script the micro-agent executor offline; by
+        # default the roles it serves target this engine's own worker.
+        self._micro_agent_client = micro_agent_client
 
     def conduct_dialogue(
         self,
@@ -334,7 +345,31 @@ class InnerDialogueEngine:
             pass
 
     def _call_worker(self, system_prompt: str, user_content: str) -> str:
-        """Call the CPU worker pool (:8082) for an inner speech turn."""
+        """Call the CPU worker pool (:8082) for an inner speech turn.
+
+        The analytic roles (skeptic and empiricist) run through the shared
+        micro-agent executor: their prompt is a generic critique or evidence
+        summary, which the built-in ``reflection`` agent serves, and the role's
+        own prompt intent is kept verbatim as the task text. The proposer keeps
+        the direct worker call because no built-in agent generates a proposal,
+        and the executive never reaches this method (its synthesis is string
+        assembly). An error result yields ``""``, exactly like a failed direct
+        call, so the caller's existing fallback runs unchanged.
+        """
+        if system_prompt in (SKEPTIC_SYSTEM_PROMPT, EMPIRICIST_SYSTEM_PROMPT):
+            result = self._run_micro_agent(
+                "reflection",
+                f"{system_prompt}\n\n{user_content}",
+            )
+            if result.ok:
+                return result.text.strip()
+            logger.warning(
+                "Dialectic micro-agent %r failed (%s); using the empty fallback",
+                result.agent_name,
+                result.error,
+            )
+            return ""
+
         payload = {
             "model": self.model,
             "messages": [
@@ -359,6 +394,66 @@ class InnerDialogueEngine:
         except Exception as exc:
             logger.warning("Dialectic CPU worker call failed: %s", exc)
             return ""
+
+    def _run_micro_agent(self, agent_name: str, task: str) -> MicroAgentResult:
+        """Drive the async micro-agent executor from this synchronous turn.
+
+        ``conduct_dialogue`` is synchronous and usually runs in a background
+        thread that owns no event loop, so :func:`asyncio.run` can safely own a
+        fresh loop there. When a loop is already running in this thread (a
+        direct call from async code), :func:`asyncio.run` would raise, so the
+        coroutine is driven on its own loop in a short-lived thread and the
+        result is joined back. The executor never raises, so only an
+        unexpected thread failure can escape, and it is re-raised in the
+        caller's thread.
+        """
+        # Imported here, not at module scope: ``core`` imports this package
+        # through ``core.session``, so a top-level import would be circular.
+        from core.micro_agents import MicroAgentResult, get_micro_agent, run_micro_agent
+
+        client = self._micro_agent_client
+        if client is None:
+            client = InferenceClient(
+                base_url=self.worker_url,
+                model=self.model,
+                timeout_sec=self.timeout_sec,
+            )
+        coro = run_micro_agent(get_micro_agent(agent_name), task, client=client)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                return asyncio.run(coro)
+            except Exception as exc:  # noqa: BLE001 - a bridge failure is an error result, not a crash
+                return self._bridge_error(agent_name, exc)
+
+        outcome: dict[str, MicroAgentResult] = {}
+        failure: dict[str, BaseException] = {}
+
+        def _drive() -> None:
+            try:
+                outcome["result"] = asyncio.run(coro)
+            except BaseException as exc:  # noqa: BLE001 - reported as an error result
+                failure["error"] = exc
+
+        worker = threading.Thread(target=_drive, name="dialectic-micro-agent", daemon=True)
+        worker.start()
+        worker.join()
+        if "error" in failure:
+            return self._bridge_error(agent_name, failure["error"])
+        return outcome["result"]
+
+    @staticmethod
+    def _bridge_error(agent_name: str, exc: BaseException) -> MicroAgentResult:
+        """Turn an unexpected bridge failure into an error result (never raise)."""
+        from core.micro_agents import MicroAgentResult
+
+        logger.warning("Dialectic micro-agent bridge failed: %s", exc)
+        return MicroAgentResult(
+            agent_name=agent_name,
+            ok=False,
+            error=f"{type(exc).__name__}: {exc}",
+        )
 
     @staticmethod
     def _parse_json(raw: str) -> dict[str, Any] | None:

@@ -10,21 +10,26 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, Generator
+from typing import Any, AsyncGenerator, Generator, Mapping
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+from core.micro_agents import get_micro_agent
+from inference.client import InferenceClient
 from reasoning.curiosity_engine import CuriosityEngine, CuriosityExplorationReport
 from reasoning.dream_loop import AutonomousDreamLoop
 from reasoning.inner_dialogue import (
     DialecticReport,
+    EMPIRICIST_SYSTEM_PROMPT,
     InnerDialogueEngine,
+    PROPOSER_SYSTEM_PROMPT,
     ROLE_EMPIRICIST,
     ROLE_PROPOSER,
     ROLE_SKEPTIC,
+    SKEPTIC_SYSTEM_PROMPT,
 )
 from storage.kuzu_graph import (
     STATE_CURIOUS_PENDING,
@@ -116,29 +121,69 @@ def _approving_worker() -> Any:
     return fake_post
 
 
-
-def test_inner_dialogue_approved(temp_graph_dir: str) -> None:
-    """When the Skeptic approves the thesis, consensus is reached without arbiter overhead."""
-    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
-    session = FakeSession(graph)
-    engine = InnerDialogueEngine(session)
-
-    proposer_reply = "Usar un ring buffer SPSC con alignas(64) y memory_order_acquire/release."
-    skeptic_reply = json.dumps({"verdict": "APPROVE", "objection": "", "claim_to_verify": None})
-
-    call_count = 0
+def _urlopen_reply(content: str) -> Any:
+    """Build a urlopen stand-in that always answers with ``content``."""
 
     def fake_post(req: Any, timeout: float = 15.0) -> Any:
-        nonlocal call_count
-        call_count += 1
-        content = proposer_reply if call_count == 1 else skeptic_reply
         mock_response = MagicMock()
         payload = {"choices": [{"message": {"content": content}}]}
         mock_response.read.return_value = json.dumps(payload).encode("utf-8")
         mock_response.__enter__.return_value = mock_response
         return mock_response
 
-    with patch("urllib.request.urlopen", side_effect=fake_post):
+    return fake_post
+
+
+class _ScriptedTransport:
+    """Offline transport replaying one scripted reply per stream call.
+
+    A reply may be an exception instance, in which case the stream raises it so
+    the executor's failure isolation is exercised without a live stack.
+    """
+
+    def __init__(self, replies: list[Any]) -> None:
+        self._replies = list(replies)
+        self.payloads: list[dict[str, Any]] = []
+        self.calls = 0
+        self.last_finish_reason = "stop"
+
+    @property
+    def time_scale(self) -> float:
+        return 1.0
+
+    async def stream(
+        self, payload: Mapping[str, Any]
+    ) -> AsyncGenerator[str, None]:
+        self.payloads.append(dict(payload))
+        self.calls += 1
+        reply = self._replies.pop(0) if self._replies else ""
+        if isinstance(reply, Exception):
+            raise reply
+        if reply:
+            yield str(reply)
+
+
+def _engine_with_replies(
+    session: FakeSession, replies: list[Any]
+) -> tuple[InnerDialogueEngine, _ScriptedTransport]:
+    """Build an engine whose micro-agent calls replay ``replies`` offline."""
+    transport = _ScriptedTransport(replies)
+    engine = InnerDialogueEngine(
+        session, micro_agent_client=InferenceClient(transport=transport)
+    )
+    return engine, transport
+
+
+def test_inner_dialogue_approved(temp_graph_dir: str) -> None:
+    """When the Skeptic approves the thesis, consensus is reached without arbiter overhead."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = FakeSession(graph)
+
+    proposer_reply = "Usar un ring buffer SPSC con alignas(64) y memory_order_acquire/release."
+    skeptic_reply = json.dumps({"verdict": "APPROVE", "objection": "", "claim_to_verify": None})
+    engine, _ = _engine_with_replies(session, [skeptic_reply])
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen_reply(proposer_reply)):
         report = engine.conduct_dialogue("¿Cómo resolver una condición de carrera?")
 
     assert report.consensus_reached is True
@@ -156,7 +201,6 @@ def test_inner_dialogue_challenged_triggers_empiricist_and_dead_end(temp_graph_d
     """When the Skeptic challenges a false abstraction, the Empiricist resolves it and marks dead-end."""
     graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
     session = FakeSession(graph)
-    engine = InnerDialogueEngine(session)
 
     proposer_reply = "Usar folly::ConcurrentQueue en la GPU."
     skeptic_reply = json.dumps({
@@ -165,31 +209,14 @@ def test_inner_dialogue_challenged_triggers_empiricist_and_dead_end(temp_graph_d
         "claim_to_verify": "folly ConcurrentQueue CUDA GPU support",
     })
     empiricist_reply = "La documentación de Folly confirma que es exclusiva de CPU y no compila en CUDA."
-
-    call_count = 0
-
-    def fake_post(req: Any, timeout: float = 15.0) -> Any:
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            content = proposer_reply
-        elif call_count == 2:
-            content = skeptic_reply
-        else:
-            content = empiricist_reply
-
-        mock_response = MagicMock()
-        payload = {"choices": [{"message": {"content": content}}]}
-        mock_response.read.return_value = json.dumps(payload).encode("utf-8")
-        mock_response.__enter__.return_value = mock_response
-        return mock_response
+    engine, _ = _engine_with_replies(session, [skeptic_reply, empiricist_reply])
 
     mock_search = {
         "status": "success",
         "results": [{"snippet": "Folly is a collection of C++17 components developed at Facebook for Linux x86."}],
     }
 
-    with patch("urllib.request.urlopen", side_effect=fake_post), \
+    with patch("urllib.request.urlopen", side_effect=_urlopen_reply(proposer_reply)), \
          patch("reasoning.inner_dialogue.web_search", return_value=mock_search):
         report = engine.conduct_dialogue("condición de carrera en GPU")
 
@@ -211,6 +238,97 @@ def test_inner_dialogue_challenged_triggers_empiricist_and_dead_end(temp_graph_d
     assert concept["name"] == report.dead_end_identified
     assert concept["penalty_weight"] > 0.0
 
+    graph.close()
+
+
+def test_skeptic_turn_runs_through_the_reflection_micro_agent(temp_graph_dir: str) -> None:
+    """The skeptic role is served by the reflection micro-agent, not a raw worker call."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = FakeSession(graph)
+    skeptic_reply = json.dumps({"verdict": "APPROVE", "objection": "", "claim_to_verify": None})
+    engine, transport = _engine_with_replies(session, [skeptic_reply])
+
+    with patch("urllib.request.urlopen") as urlopen:
+        out = engine._call_worker(SKEPTIC_SYSTEM_PROMPT, "auditá la propuesta")
+
+    urlopen.assert_not_called()
+    assert transport.calls == 1
+    prompt = str(transport.payloads[0]["prompt"])
+    # The reflection agent owns the system slot; the role prompt survives as task text.
+    assert get_micro_agent("reflection").system_prompt in prompt
+    assert SKEPTIC_SYSTEM_PROMPT in prompt
+    assert out == skeptic_reply
+    graph.close()
+
+
+def test_proposer_keeps_the_direct_worker_call(temp_graph_dir: str) -> None:
+    """The proposer stays on the direct worker: no built-in agent generates a proposal."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = FakeSession(graph)
+    engine, transport = _engine_with_replies(session, [])
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen_reply("propuesta directa")):
+        out = engine._call_worker(PROPOSER_SYSTEM_PROMPT, "problema")
+
+    assert out == "propuesta directa"
+    assert transport.calls == 0
+    graph.close()
+
+
+def test_empiricist_falls_back_when_the_micro_agent_errors(temp_graph_dir: str) -> None:
+    """An error MicroAgentResult routes through the engine's existing fallback, never raising."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = FakeSession(graph)
+    skeptic_reply = json.dumps({
+        "verdict": "CHALLENGE",
+        "objection": "incompatible con GPU",
+        "claim_to_verify": None,
+    })
+    engine, _ = _engine_with_replies(session, [skeptic_reply, RuntimeError("worker down")])
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen_reply("propuesta")), \
+         patch("reasoning.inner_dialogue.web_search", return_value={"status": "success", "results": []}):
+        report = engine.conduct_dialogue("condición de carrera")
+
+    assert report.challenged is True
+    assert report.turns[2].role == ROLE_EMPIRICIST
+    assert "Evidencia empírica sobre" in report.turns[2].content
+    assert "La objeción técnica es válida" in report.turns[2].content
+    graph.close()
+
+
+def test_call_worker_writes_no_memory(temp_graph_dir: str) -> None:
+    """A micro-agent turn is ephemeral: no turns, forks, dead ends or decisions are written."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = FakeSession(graph)
+    skeptic_reply = json.dumps({"verdict": "CHALLENGE", "objection": "x", "claim_to_verify": None})
+    engine, _ = _engine_with_replies(session, [skeptic_reply])
+
+    with patch("reasoning.inner_dialogue.record_dead_end") as record:
+        out = engine._call_worker(SKEPTIC_SYSTEM_PROMPT, "auditá")
+
+    assert out == skeptic_reply
+    record.assert_not_called()
+    assert session.turns == []
+    assert session.forked == {}
+    assert graph.fetch_ids("Decision") == []
+    graph.close()
+
+
+def test_call_worker_bridges_inside_a_running_event_loop(temp_graph_dir: str) -> None:
+    """Called from async code, the executor runs on its own loop instead of nesting asyncio.run."""
+    graph = KuzuGraphEngine(temp_graph_dir, buffer_pool_gb=1, num_threads=2)
+    session = FakeSession(graph)
+    engine, transport = _engine_with_replies(session, ["respuesta"])
+
+    async def scenario() -> str:
+        assert asyncio.get_running_loop()
+        return engine._call_worker(SKEPTIC_SYSTEM_PROMPT, "auditá")
+
+    out = asyncio.run(scenario())
+
+    assert out == "respuesta"
+    assert transport.calls == 1
     graph.close()
 
 
