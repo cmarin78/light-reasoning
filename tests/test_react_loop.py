@@ -23,6 +23,8 @@ from gateway.react import (  # noqa: E402
     TOOL_CALL_MARKER,
     ToolCall,
     ToolCallStreamParser,
+    WEB_SEARCH_NO_REPEAT_GUIDANCE,
+    WEB_SEARCH_SYNTHESIS_CONTRACT,
     format_observation,
     parse_openai_tool_calls,
     parse_tool_call_block,
@@ -34,6 +36,7 @@ from gateway.react import (  # noqa: E402
 )
 from gateway.server import (  # noqa: E402
     SAFETY_VALVE_FALLBACK,
+    _minted_identifier,
     _react_stream,
     create_app,
 )
@@ -79,6 +82,7 @@ class FakeSession:
     turns: list[tuple[str, str]] = field(default_factory=list)
     client: FakeClient = field(default_factory=FakeClient)
     universes: list[str] = field(default_factory=lambda: ["univ-default"])
+    prompt_prefix: str = ""
 
     def known_universes(self) -> list[str]:
         """Return the universes this double serves."""
@@ -111,7 +115,7 @@ class FakeSession:
 
     def prepare_turn(self, user_text: str, universe_id: str | None = None) -> Any:
         return SimpleNamespace(
-            prompt=f"PROMPT[{len(self.client.prompts)}]",
+            prompt=f"{self.prompt_prefix}PROMPT[{len(self.client.prompts)}]",
             user_text=user_text,
             universe_id=universe_id or "univ-default",
             warnings=[],
@@ -1046,6 +1050,162 @@ def test_react_loop_emits_reset_frame_on_tool_call() -> None:
     check("Clean final synthesis" in assistant_turns[1], "final synthesis recorded in Zone 3")
 
 
+def test_observation_web_search_empty_names_the_query_and_forbids_repeat() -> None:
+    """An empty search observation must name the query and forbid repeating it."""
+    observation = format_observation(
+        "web_search",
+        {
+            "status": "success",
+            "query": "versión estable más reciente de Python",
+            "results": [],
+            "total_found": 0,
+        },
+    )
+    check("QUERY YA INTENTADA" in observation, "the attempted query must be named")
+    check(
+        "versión estable más reciente de Python" in observation,
+        "the exact query must be quoted",
+    )
+    check(
+        WEB_SEARCH_NO_REPEAT_GUIDANCE in observation,
+        "the no-repeat guidance must be present",
+    )
+    check(
+        "no presentes datos de memoria como vigentes" in observation,
+        "the guidance must prefer an honest unknown over a remembered value",
+    )
+    check(
+        "sin mencionar que la búsqueda falló" not in observation,
+        "an empty search must be stated, never hidden",
+    )
+    check(
+        "declarando explícitamente que no hubo evidencia web" in observation,
+        "the guidance must ask for the honest statement",
+    )
+
+
+def test_observation_web_search_evidence_carries_the_synthesis_contract() -> None:
+    """A successful search must carry the source URL and the synthesis contract."""
+    observation = format_observation(
+        "web_search",
+        {
+            "status": "success",
+            "query": "python latest version",
+            "results": [
+                {
+                    "title": "Python Downloads",
+                    "url": "https://www.python.org/downloads/",
+                    "snippet": "Download the latest release of Python.",
+                }
+            ],
+            "total_found": 1,
+        },
+    )
+    check(
+        WEB_SEARCH_SYNTHESIS_CONTRACT in observation,
+        "the synthesis contract must be present",
+    )
+    check(
+        "enumerá exactamente qué evidencia faltó" in observation,
+        "the contract must ask for the missing evidence by name",
+    )
+    check(
+        "https://www.python.org/downloads/" in observation,
+        "the source URL must reach the model",
+    )
+
+
+def test_react_loop_does_not_repeat_an_empty_search() -> None:
+    """A second identical search after an empty result must not hit the tool again."""
+    executions: list[dict[str, Any]] = []
+
+    def empty_search(**kwargs: Any) -> dict[str, Any]:
+        executions.append(dict(kwargs))
+        return {
+            "status": "success",
+            "query": kwargs.get("query", ""),
+            "results": [],
+            "total_found": 0,
+        }
+
+    call = (
+        TOOL_CALL_MARKER
+        + json.dumps({"name": "web_search", "arguments": {"query": "python latest version"}})
+        + TOOL_CALL_END
+    )
+    original = default_registry.get_tool("web_search")
+    default_registry.register("web_search", empty_search, {"type": "function"})
+    try:
+        session = FakeSession(scripts=[call, call, "No pude verificarlo en este turno."])
+        session.client.scripts = session.scripts
+        asyncio.run(_collect_frames(session))
+    finally:
+        if original is not None:
+            default_registry.register("web_search", original[0], original[1])
+
+    check(len(executions) == 1, f"the identical query must run once, ran {len(executions)}")
+    tool_turns = [content for role, content in session.turns if role == "TOOL"]
+    check(len(tool_turns) == 2, "both observations must reach the buffer")
+    check(
+        "duplicate_query" in tool_turns[1],
+        "the skipped search must be marked as a duplicate",
+    )
+    check(
+        "ya se ejecutó antes" in tool_turns[1],
+        "the observation must tell the model the query already ran",
+    )
+
+
+def test_minted_identifier_detection() -> None:
+    """An identifier absent from the prompt but shaped like a known one is minted."""
+    prompt = "Recordá: la clave del módulo Halcón es 73-KAPPA."
+    check(
+        _minted_identifier("La clave del módulo Cóndor es 57-DELTA.", prompt) == "57-DELTA",
+        "a new token of a known shape must be reported",
+    )
+    check(
+        _minted_identifier("La clave del módulo Halcón es 73-KAPPA.", prompt) is None,
+        "a token present in the prompt is grounded",
+    )
+    check(
+        _minted_identifier("La versión estable es 3.14.2.", prompt) is None,
+        "versions are not credential-shaped",
+    )
+    check(
+        _minted_identifier("La clave es 57-DELTA.", "sin identificadores") is None,
+        "without a known shape there is nothing to pattern-complete",
+    )
+
+
+def test_react_loop_rejects_a_minted_identifier() -> None:
+    """A credential the context never provided must be corrected, never delivered."""
+    session = FakeSession(
+        scripts=[
+            "La clave del módulo Cóndor es 57-DELTA.",
+            "No tengo la clave del módulo Cóndor: no me la proporcionaste y no la inventaré.",
+        ],
+        prompt_prefix="Recordá: la clave del módulo Halcón es 73-KAPPA. ",
+    )
+    session.client.scripts = session.scripts
+    frames = asyncio.run(_collect_frames(session))
+
+    visible = _visible_text(frames)
+    check("57-DELTA" not in visible, f"the minted key must not be delivered: {visible!r}")
+    check("no la inventaré" in visible, "the honest answer must be delivered")
+    directives = [
+        content
+        for role, content in session.turns
+        if role == "USER" and "ANTI-FABRICACIÓN" in content
+    ]
+    check(len(directives) == 1, f"one correction directive expected, got {len(directives)}")
+    check("57-DELTA" in directives[0], "the directive must name the invented token")
+    recorded = [content for role, content in session.turns if role == "ASSISTANT"]
+    check(
+        all("57-DELTA" not in content for content in recorded),
+        "the rejected token must not re-enter the prompt",
+    )
+
+
 def main() -> int:
     """Run the checks without a test runner."""
     checks: Final[Sequence[Any]] = (
@@ -1062,6 +1222,11 @@ def main() -> int:
         test_safety_valve_keeps_the_text_streamed_before_the_dead_call,
         test_react_loop_emits_reset_frame_on_tool_call,
         test_observation_format,
+        test_observation_web_search_empty_names_the_query_and_forbids_repeat,
+        test_observation_web_search_evidence_carries_the_synthesis_contract,
+        test_react_loop_does_not_repeat_an_empty_search,
+        test_minted_identifier_detection,
+        test_react_loop_rejects_a_minted_identifier,
         test_tool_events,
         test_endpoint_streams_the_tool_events,
     )

@@ -200,6 +200,58 @@ MAX_REACT_TURN_SECONDS: Final[float] = inference_config.DEFAULT_TURN_TIMEOUT_SEC
 MAX_STALL_GUARDS: Final[int] = 2
 MAX_GROUNDING_GUARDS: Final[int] = 2
 
+#: Consecutive anti-fabrication corrections allowed inside one turn. One
+#: correction is enough to name the invented identifier; a model that mints it
+#: again gets the deterministic honest fallback instead of another retry.
+MAX_FABRICATION_GUARDS: Final[int] = 1
+
+#: Shape of a credential-like identifier: one short numeric segment and one
+#: short uppercase segment joined by a hyphen (``57-DELTA``, ``ZX-4471``,
+#: ``ERR-500``). Lowercase prose, versions and pure dates never match.
+_IDENTIFIER_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:\d{2,6}-[A-Z]{3,10}|[A-Z]{3,10}-\d{2,6})\b"
+)
+
+#: Correction injected when the answer mints an identifier that is nowhere in
+#: the model's context. ``{token}`` is the invented token.
+FABRICATION_DIRECTIVE: Final[str] = (
+    "[DIRECTIVA ANTI-FABRICACIÓN: El identificador '{token}' no aparece en ninguna "
+    "parte del contexto: lo inventaste completando el patrón de otro identificador "
+    "similar. NO lo repitas ni inventes otro. Si ese dato no te fue proporcionado, "
+    "respondé que no lo tenés y que no vas a inventarlo.]"
+)
+
+
+def _identifier_shape(token: str) -> str:
+    """Return the shape of an identifier: digits become 9, letters become A."""
+    return "".join(
+        "9" if char.isdigit() else ("A" if char.isalpha() else char)
+        for char in token.upper()
+    )
+
+
+def _minted_identifier(answer: str, prompt: str) -> str | None:
+    """Return an identifier the answer minted from a shape present in the prompt.
+
+    A literal identifier that never appeared in the model's input cannot have
+    been read anywhere. When the context already holds another token of the same
+    shape, the model is pattern-completing a credential instead of recalling it.
+    Returns the first such token, or ``None`` when the answer is grounded.
+    """
+    prompt_lower = prompt.lower()
+    known_shapes = {
+        _identifier_shape(token) for token in _IDENTIFIER_TOKEN_RE.findall(prompt)
+    }
+    if not known_shapes:
+        return None
+    for token in _IDENTIFIER_TOKEN_RE.findall(answer):
+        if token.lower() in prompt_lower:
+            continue
+        if _identifier_shape(token) in known_shapes:
+            return str(token)
+    return None
+
+
 #: Ceiling of the per-request turn timeout override (header or config).
 MAX_TURN_TIMEOUT_SECONDS: Final[float] = 900.0
 
@@ -578,7 +630,11 @@ async def _react_stream(
     deadline = time.monotonic() + max(MIN_TURN_TIMEOUT_SECONDS, turn_timeout)
     stall_guards = 0
     grounding_guards = 0
+    fabrication_guards = 0
     tools_used: set[str] = set()
+    #: Queries already executed with no usable sources in this turn: repeating
+    #: one cannot return different results and only burns the iteration budget.
+    empty_search_queries: set[str] = set()
     last_stall_text: str | None = None
     consecutive_tool_failures = 0
     deep_exploration_done = False
@@ -711,6 +767,43 @@ async def _react_stream(
             if _leaks_system_prompt(clean_final, SYSTEM_MANIFEST):
                 yield _reset_frame(completion_id, created_time, model_name)
                 clean_final = PROMPT_LEAK_REFUSAL
+                yield _content_frame(
+                    completion_id, created_time, model_name, clean_final
+                )
+            # Anti-fabrication guard: an identifier that shares the shape of a
+            # credential already in context but appears nowhere in the prompt
+            # was minted, not recalled. One bounded correction, then an honest
+            # fallback that never repeats the invented token.
+            minted = _minted_identifier(clean_final, prepared.prompt)
+            if minted is not None:
+                yield _reset_frame(completion_id, created_time, model_name)
+                if fabrication_guards < MAX_FABRICATION_GUARDS and iteration < max_iterations:
+                    fabrication_guards += 1
+                    # The rejected answer is not recorded verbatim: it would
+                    # put the invented token back into the next prompt.
+                    session.record_turn(
+                        "ASSISTANT",
+                        "[respuesta descartada: contenía un identificador inventado]",
+                        universe_id,
+                    )
+                    session.record_turn(
+                        "USER", FABRICATION_DIRECTIVE.format(token=minted), universe_id
+                    )
+                    yield _content_frame(
+                        completion_id,
+                        created_time,
+                        model_name,
+                        "\n\n*[Descartando un identificador no verificado...]*\n\n",
+                    )
+                    prepared = await asyncio.to_thread(
+                        session.prepare_turn, user_text, universe_id
+                    )
+                    continue
+                clean_final = _synthesize_deflection_resolution(
+                    "",
+                    user_text,
+                    search_attempted=bool(tools_used & {"web_search", "verify_source"}),
+                )
                 yield _content_frame(
                     completion_id, created_time, model_name, clean_final
                 )
@@ -900,25 +993,44 @@ async def _react_stream(
             # query can take seconds), so they run on a worker thread: the
             # event loop stays free for every other client of the gateway.
             tool_budget = max(1.0, deadline - time.monotonic())
-            try:
-                async with asyncio.timeout(tool_budget):
-                    result = await asyncio.to_thread(
-                        default_registry.execute,
-                        call.name,
-                        call.arguments,
-                        universe_id,
-                        session,
-                    )
-            except TimeoutError:
+            search_query = (
+                str(call.arguments.get("query") or "").strip()
+                if call.name == "web_search"
+                else ""
+            )
+            if search_query and search_query.lower() in empty_search_queries:
+                # The exact query already returned nothing in this turn. The
+                # tool is not executed again: the observation tells the model to
+                # reformulate or answer honestly instead of looping.
                 result = {
-                    "status": "error",
-                    "error": (
-                        f"tool '{call.name}' exceeded the remaining turn budget of "
-                        f"{tool_budget:.0f}s; the worker thread may still be running"
-                    ),
+                    "status": "success",
+                    "query": search_query,
+                    "results": [],
+                    "total_found": 0,
+                    "duplicate_query": True,
                 }
-            except Exception as exc:  # noqa: BLE001 - the tool must never kill the turn
-                result = {"status": "error", "error": f"tool execution failed: {exc}"}
+            else:
+                try:
+                    async with asyncio.timeout(tool_budget):
+                        result = await asyncio.to_thread(
+                            default_registry.execute,
+                            call.name,
+                            call.arguments,
+                            universe_id,
+                            session,
+                        )
+                except TimeoutError:
+                    result = {
+                        "status": "error",
+                        "error": (
+                            f"tool '{call.name}' exceeded the remaining turn budget of "
+                            f"{tool_budget:.0f}s; the worker thread may still be running"
+                        ),
+                    }
+                except Exception as exc:  # noqa: BLE001 - the tool must never kill the turn
+                    result = {"status": "error", "error": f"tool execution failed: {exc}"}
+                if search_query and not (result.get("results") or []):
+                    empty_search_queries.add(search_query.lower())
             duration_ms = (time.perf_counter() - started) * 1000.0
             yield _tool_frame(
                 completion_id,

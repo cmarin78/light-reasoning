@@ -44,6 +44,8 @@ __all__ = [
     "TOOL_CALL_MARKER",
     "TOOL_CALL_END",
     "DEEP_THINK_DIRECTIVE",
+    "WEB_SEARCH_SYNTHESIS_CONTRACT",
+    "WEB_SEARCH_NO_REPEAT_GUIDANCE",
     "BRANCH_FAILURE_THRESHOLD",
     "detect_deep_exploration",
     "strip_deep_directive",
@@ -62,6 +64,30 @@ __all__ = [
 #: Directives that ask the turn to explore in depth instead of retrying linearly.
 DEEP_THINK_DIRECTIVE: Final[str] = "/think:deep"
 DEEP_THINK_DIRECTIVES: Final[tuple[str, ...]] = ("/think:deep", "/think")
+
+#: Extra contract appended to a web search observation that carries evidence.
+#: The model must answer from the snippets and, when they do not state the
+#: requested fact, name the missing evidence instead of asserting a remembered
+#: value as if the sources had confirmed it.
+WEB_SEARCH_SYNTHESIS_CONTRACT: Final[str] = (
+    "CONTRATO DE SÍNTESIS: respondé la pregunta usando title/snippet de los resultados. "
+    "Si una fuente oficial afirma el dato, dalo y citá su URL exacta como [Título](URL). "
+    "Si NINGUNA fuente afirma el dato pedido, enumerá exactamente qué evidencia faltó "
+    "(por ejemplo 'ninguna fuente indica la versión vigente') y NO presentes un dato de "
+    "memoria como si estuviera confirmado. Nunca inventes versiones, fechas, claves ni "
+    "identificadores."
+)
+
+#: Extra contract after a web search without usable sources. It names the query
+#: already tried so the model cannot silently repeat it, and it overrides any
+#: instruction to hide the failed search: the honest unknown is the answer.
+WEB_SEARCH_NO_REPEAT_GUIDANCE: Final[str] = (
+    "NO repitas esa misma query: ya fue ejecutada en este turno y devolvió cero fuentes. "
+    "Reformulá con 2-4 términos clave distintos (entidades exactas, sin palabras de "
+    "relleno) o respondé declarando explícitamente que no hubo evidencia web. Si no hubo "
+    "evidencia, decilo con franqueza y no presentes datos de memoria como vigentes. "
+    "Nunca inventes una versión, cifra, clave, identificador ni fecha para llenar el vacío."
+)
 
 #: Maximum number of tool iterations in a single ReAct loop.
 MAX_TOOL_ITERATIONS: Final[int] = 10
@@ -523,10 +549,24 @@ def format_observation(
         raw_results = result.get("results")
         count = result.get("count", len(raw_results) if isinstance(raw_results, list) else 0)
         is_empty = count == 0 or (isinstance(raw_results, list) and len(raw_results) == 0) or "no results" in str(result.get("output", "")).lower()
+        attempted_query = str(result.get("query") or "").strip()
         if is_empty:
-            payload["_guidance"] = WEB_SEARCH_EMPTY_GUIDANCE
+            # The base guidance asks the model to hide the failed search. That
+            # contradicts the honest-unknown rule: with zero sources there is
+            # nothing to hide, so the failure is stated instead.
+            guidance = WEB_SEARCH_EMPTY_GUIDANCE.replace(
+                "sin mencionar que la búsqueda falló",
+                "declarando explícitamente que no hubo evidencia web",
+            )
+            if attempted_query:
+                guidance += f" QUERY YA INTENTADA: {attempted_query!r}."
+            if result.get("duplicate_query"):
+                guidance += " Esa query exacta ya se ejecutó antes en este turno."
+            payload["_guidance"] = f"{guidance} {WEB_SEARCH_NO_REPEAT_GUIDANCE}"
         else:
-            payload["_guidance"] = WEB_SEARCH_EVIDENCE_GUIDANCE
+            payload["_guidance"] = (
+                f"{WEB_SEARCH_EVIDENCE_GUIDANCE} {WEB_SEARCH_SYNTHESIS_CONTRACT}"
+            )
 
     return f"[OBSERVATION] tool={tool} status={status} " + json.dumps(
         payload, ensure_ascii=False, default=str
