@@ -10,16 +10,16 @@ working context and the local inference path described in
 
 | Module | Responsibility |
 | --- | --- |
-| `src/inference/context_assembler.py` | Renders the four-zone 60k working context with byte-invariant Zone 1, deterministic Zone 2 and budget enforcement. |
+| `src/inference/context_assembler.py` | Renders the four-zone 32k working context with byte-invariant Zone 1, deterministic Zone 2 and budget enforcement. |
 | `src/inference/llama_server_manager.py` | Supervises the `llama-server` process (argument vector, health polling, graceful shutdown). |
 | `src/inference/client.py` | Streaming client with TTFT / throughput / prefix-cache telemetry, plus an offline hardware simulator. |
 
 ## 2. `ContextAssembler`
 
 ```python
-ContextAssembler(prefix_tokens=4096, subgraph_tokens=16384,
-                 buffer_tokens=31520, headroom_tokens=8000,
-                 prompt_reserve_tokens=4096)
+ContextAssembler(prefix_tokens=2048, subgraph_tokens=8192,
+                 buffer_tokens=17664, headroom_tokens=4096,
+                 prompt_reserve_tokens=2048)
 
 assembler.assemble_context(system_manifest, activated_subgraph,
                            episodic_turns, user_prompt) -> str
@@ -30,10 +30,10 @@ assembler.validate_budget(full_prompt, strict=True) -> dict[str, int]
 
 | Zone | Marker | Budget |
 | --- | --- | --- |
-| 1 — immutable prefix | `#<<<ZONE1_IMMUTABLE_PREFIX>>>` | 4,096 |
-| 2 — activated subgraph | `#<<<ZONE2_ACTIVATED_SUBGRAPH>>>` | 16,384 |
-| 3 — rolling buffer | `#<<<ZONE3_ROLLING_BUFFER>>>` | 31,520 (minus the prompt reserve) |
-| 4 — user prompt | `#<<<ZONE4_USER_PROMPT>>>` | prompt reserve (4,096) |
+| 1 — immutable prefix | `#<<<ZONE1_IMMUTABLE_PREFIX>>>` | 2,048 |
+| 2 — activated subgraph | `#<<<ZONE2_ACTIVATED_SUBGRAPH>>>` | 8,192 |
+| 3 — rolling buffer | `#<<<ZONE3_ROLLING_BUFFER>>>` | 17,664 (minus the prompt reserve) |
+| 4 — user prompt | `#<<<ZONE4_USER_PROMPT>>>` | prompt reserve (2,048) |
 
 The markers make the zones machine-readable: `extract_zone(prompt, n)` returns
 a zone verbatim and `prefix_digest(prompt)` returns the SHA256 of Zone 1 —
@@ -53,7 +53,7 @@ cache can be reused.
   budget that shrank with the prompt size would shift the rolling content on
   every turn and invalidate the resident KV prefix, which is precisely what
   the cache-invariance rule forbids. The prompt draws from a reserved slice
-  (4,096 tokens) instead.
+  (2,048 tokens) instead.
 
 ### 2.3 Zone 3 — ordinal question indexing
 
@@ -99,29 +99,29 @@ Design rules:
 
 ### 2.4 Token accounting
 
-The assembly path must stay under 5 ms for a full 60k context, so:
+The assembly path must stay under 5 ms for a full 32k context, so:
 
 * Zone 1 is counted once and cached.
 * Zone 2 is counted exactly (the frontier is capped at a few hundred rows).
 * Zone 3 reuses the token counts computed by the eviction monitor and adds a
-  conservative per-turn overhead; counting 31,520 tokens of dialogue directly
+  conservative per-turn overhead; counting the Zone 3 dialogue directly
   costs ~8 ms, which alone would blow the budget. The question ordinal adds
   its own conservative overhead (`_QUESTION_INDEX_OVERHEAD_TOKENS`, 4 tokens
   per indexed user turn: the rendered prefix grows from `[USER] ` to
   `[USER q=123] `), and the legend is counted exactly. The estimate therefore
   never under-counts the rendered zone.
 * `validate_budget` performs the exact, zone-by-zone accounting on the
-  rendered prompt and raises `ContextBudgetError` above the 52,000-token
-  input budget.
+  rendered prompt and raises `ContextBudgetError` above the 27,904-token
+  input budget (32,000 total including the 4,096-token generation headroom).
 
 The shared token counter (`pipeline.eviction_monitor.HeuristicTokenCounter`)
-uses `re.findall` instead of `re.finditer` (~1.7x faster on 60k contexts).
+uses `re.findall` instead of `re.finditer` (~1.7x faster on 32k contexts).
 
 ## 3. `LlamaServerManager`
 
 ```python
 LlamaServerManager(model_path, draft_model_path=None, host="127.0.0.1",
-                   port=8080, ctx_size=65536, threads=16)
+                   port=8081, ctx_size=32768, threads=16)
 manager.build_command() -> list[str]
 manager.start() -> None            # non-blocking, output pumped in a thread
 manager.wait_until_ready(timeout_sec=30.0) -> bool
@@ -132,10 +132,10 @@ manager.is_running() -> bool
 The argument vector matches the architecture document:
 
 ```
-llama-server --model <main.gguf> --ctx-size 65536 --flash-attn
+llama-server --model <main.gguf> --ctx-size 32768 --flash-attn
              --cache-type-k q4_0 --cache-type-v q4_0 --paged-attention
              --cont-batching --threads 16 --n-gpu-layers 99 --parallel 1
-             --host 127.0.0.1 --port 8080 --metrics
+             --host 127.0.0.1 --port 8081 --metrics
              [--model-draft <draft.gguf> --draft-max 5 --draft-min 1
               --draft-p-min 0.75]
 ```
@@ -175,7 +175,7 @@ buffer, 4,888-token immutable prefix):
 | Cold TTFT (uncached) | telemetry | 6,646 ms |
 | Generation throughput | 30-45 tok/s | **38.9 tok/s** |
 | Prefix cache reuse | required | hit on the warm request |
-| Input budget | ≤ 52,000 tokens | 17,208 tokens (within budget) |
+| Input budget | ≤ 27,904 tokens | 17,208 tokens (within budget) |
 
 ```bash
 .venv/bin/python tests/benchmark_phase3.py     # JSON compliance report

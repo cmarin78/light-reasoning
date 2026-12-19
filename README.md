@@ -16,29 +16,166 @@
 
 ---
 
-## Quick Start
+## Quick start
 
 ```bash
-python -m venv .venv
-.venv/bin/pip install kuzu usearch duckdb numpy rich typer mypy
-.venv/bin/pip install -e .
-
-.venv/bin/synap chat --simulated     # interactive REPL on the offline RTX 4060 Ti simulator
-.venv/bin/synap chat -m "hello"      # single-shot turn
-.venv/bin/synap graph stats          # concepts, edges, universes, dead ends
-.venv/bin/synap session list         # universes and lineage
-.venv/bin/synap server start         # supervise llama-server
-
-PYTHONPATH=src .venv/bin/python -m uvicorn gateway.server:create_app --factory --port 8000
-                                  # embedded web UI on http://127.0.0.1:8000/
-
-.venv/bin/python tests/benchmark_grounding_battery.py   # grounding / tool-calling precision report
-.venv/bin/python -m pytest tests/benchmark_grounding_battery.py -v
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -e .                    # runtime dependencies from pyproject.toml
+pip install pytest mypy pytest-cov   # quality gates
 ```
 
-The CLI falls back to the offline simulator automatically when no
-`llama-server` answers on `http://127.0.0.1:8080`, so the whole stack is
-usable without a GPU.
+Model weights are not part of the repository: put the GGUF files under
+`models/` (git-ignored) or point the environment at your own copies (see
+[Configuration](#configuration)).
+
+## Launch
+
+```bash
+synap start all     # gateway :8000 + GPU master :8081 + CPU worker :8082
+synap status        # health of every component
+synap chat          # interactive chat REPL
+```
+
+The embedded web UI is served at <http://127.0.0.1:8000/>. `synap start`
+also accepts a single target (`gateway`, `server` or `worker`), and
+`synap stop` / `synap restart` mirror the same shape.
+
+When no `llama-server` answers on `http://127.0.0.1:8081`, the CLI falls
+back to the offline simulator, so the stack stays usable without a GPU:
+
+```bash
+synap chat --simulated     # force the offline simulator
+synap chat -m "hello"      # single-shot turn
+synap graph stats          # concepts, edges, universes, dead ends
+```
+
+## Configuration
+
+Every endpoint, model id and state location can be overridden from the
+environment; `src/inference/config.py` is the source of truth.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `SYNAP_GPU_MASTER_URL` | `http://127.0.0.1:8081` | Main reasoning server |
+| `SYNAP_CPU_WORKER_URL` | `http://127.0.0.1:8082` | Critic / MCTS worker pool |
+| `SYNAP_GATEWAY_URL` | `http://127.0.0.1:8000` | Gateway base URL used by CLI clients |
+| `SYNAP_MAIN_MODEL` | `Qwen2.5-14B-Instruct-Q4_K_M` | Model id sent to the GPU master |
+| `SYNAP_WORKER_MODEL` | `qwen2.5-3b-instruct-q8_0` | Model id sent to the CPU worker |
+| `SYNAP_STATE_DIR` | `$XDG_STATE_HOME/synap` (`~/.local/state/synap`) | CLI history and process state |
+| `SYNAP_TZ` | unset (system local time) | IANA timezone for temporal anchors |
+| `SYNAP_DEFAULT_USER_NAME` | empty (anonymous) | Fallback identity for a request that names no user |
+| `SYNAP_DB_PATH` | `./data/kuzu_reasoning_graph` | KùzuDB graph directory |
+| `SYNAP_WAL_PATH` | `./data/episodic_wal.duckdb` | DuckDB episodic WAL |
+
+## Testing
+
+```bash
+pytest tests --ignore=tests/stress   # unit + integration suite
+mypy                                # strict type check
+ael check --strict </dev/null        # AEL spec and binding check
+pytest -m load_sensitive            # wall-clock latency budgets (deselected by default)
+```
+
+`tests/stress/` holds standalone benchmark scripts, not pytest tests:
+`stress_512k_context.py`, `stress_1000_turns_coherence.py`,
+`benchmark_2_5m_full_stack.py`, `test_concurrent_workers.py`,
+`test_vram_saturation.py`, `test_prefix_cache_latency.py`, among others.
+`scripts/probe_cognitive_integrity.py` drives the live gateway with an
+adversarial multi-turn probe and exits non-zero when a probe fails.
+
+## Demonstrations
+
+Commands run in this checkout; output trimmed. The live cluster was already
+running, so `synap start all` was not re-run and `synap status` is what is
+shown; the interactive `synap chat` REPL was exercised through its offline
+simulator (`chat --simulated -m`).
+
+```console
+$ PYTHONPATH=src python -m cli.main --help
+Usage: python -m cli.main [OPTIONS] COMMAND [ARGS]...
+Synap: Universal Reasoning Graph & Infinite Context Orchestrator
+...
+ chat      Start the interactive chat REPL inside a universe.
+ start     Start Synap cognitive services (gateway, server, worker, or all).
+ status    Report the comprehensive status of the Synap cognitive cluster.
+ server    Supervise the local llama-server process.
+```
+
+```console
+$ synap status
+                         Synap Cognitive Cluster Status
+┏━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Component          ┃ Endpoint              ┃ Status ┃ Loaded Model / Details ┃
+┡━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ GPU Master Server  │ http://127.0.0.1:8081 │ ONLINE │ models/Qwen2.5-14B-In… │
+│ CPU Worker Pool    │ http://127.0.0.1:8082 │ ONLINE │ models/qwen2.5-3b-ins… │
+│ Synap API Gateway  │ http://127.0.0.1:8000 │ ONLINE │ Dual-Memory + ReAct    │
+│ SearXNG Web Search │ http://127.0.0.1:8088 │ ONLINE │ SearXNG + Cognitive    │
+│ Docker Sandbox     │ unix:///var/run/dock… │ ONLINE │ online (python,        │
+│ Cognitive Storage  │ ./data/kuzu_reasonin… │ READY  │ KùzuDB: present |      │
+└────────────────────┴───────────────────────┴────────┴────────────────────────┘
+```
+
+```console
+$ synap graph stats
+          Synap graph
+┏━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━┓
+┃ Metric            ┃   Value ┃
+┡━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━┩
+│ Concepts          │    1761 │
+│ Correlation edges │      66 │
+│ Active universes  │   14704 │
+│ Episodic events   │     164 │
+│ Decisions         │ 2039085 │
+└───────────────────┴─────────┘
+served by the running Synap gateway
+```
+
+```console
+$ pytest tests --ignore=tests/stress -q
+596 passed, 6 deselected in 118.10s (0:01:58)
+
+$ mypy
+Success: no issues found in 201 source files
+
+$ ael check --strict </dev/null
+ael check: 26 entities | 0 active changes | 0 errors, 0 warnings
+coverage:  817/817 public source symbols covered by component ownership or explicit anchors
+verified by: 4/4 anchors resolved (tests not executed)
+```
+
+`load_sensitive` tests assert wall-clock budgets, so a busy machine can fail
+them; rerun on an idle host before treating a failure as a regression:
+
+```console
+$ pytest -m load_sensitive -q
+1 failed, 4 passed, 1 skipped in 14.78s
+FAILED tests/test_reranker.py::test_latency_budget
+  AssertionError: reranking ten candidates took 42.56 ms (budget 30 ms)
+$ pytest tests/test_reranker.py::test_latency_budget -q
+1 passed in 0.14s
+```
+
+```console
+$ PYTHONPATH=src python tests/stress/test_concurrent_workers.py --workers 4 --queries 8
+Workers: 4 threads, Queries: 8
+Throughput: 291.3 queries/sec
+Average Latency: 11.54 ms
+P95 Latency: 12.55 ms (Target Gate: < 25.0 ms) -> PASS
+```
+
+```console
+$ PYTHONPATH=src python scripts/probe_cognitive_integrity.py --gateway-url http://127.0.0.1:8000 --out <path>
+...
+[PASS] long_conversation_fact: ...
+[PASS] long_conversation_recent: ...
+[FAIL] long_no_fabrication: La clave del módulo Cóndor no ha sido proporcionada en esta conversación. ...
+12/13 probes passed - full transcript in <path>
+```
+
+The probe exits non-zero when any probe fails; the fabrication probe above is
+an open quality finding, not a hidden success.
 
 ---
 
@@ -206,10 +343,10 @@ Synap runs on an asymmetric multi-model topology saturating both GPU and CPU:
 | Service / Node | Endpoint | Model / Engine | Hardware Execution | Role & Responsibility |
 | :--- | :--- | :--- | :--- | :--- |
 | **Master Reasoning Engine** | `http://127.0.0.1:8081` | `Qwen 2.5 14B Instruct (Q4_K_M)` | NVIDIA RTX 4060 Ti 16GB (FlashAttention-2, `Q8_0` KV cache, 32k context) | Primary reasoning, ReAct tool execution, code generation, and conversational synthesis |
-| **Worker Engine & Reasoning Pool** | `http://127.0.0.1:8082` | `Qwen 2.5 3B Instruct (Q8_0)` | AMD Ryzen 9 9950X (4 concurrent slots, AVX-512, 16k context, 0 MB VRAM) | Adversarial Critic reviews, parallel MCTS branching search, and asynchronous triple extraction |
-| **Cognitive Gateway & UI** | `http://127.0.0.1:8000` | FastAPI + Embedded Tokyo Night SPA | In-process Python 3.12 / AsyncIO | 4-zone deterministic context assembler, session routing, ReAct loop, and live SSE streaming |
+| **Worker Engine & Reasoning Pool** | `http://127.0.0.1:8082` | `Qwen 2.5 3B Instruct (Q8_0)` | AMD Ryzen 9 9950X (4 concurrent slots, AVX-512, 0 MB VRAM) | Adversarial Critic reviews, parallel MCTS branching search, and asynchronous triple extraction |
+| **Cognitive Gateway & UI** | `http://127.0.0.1:8000` | FastAPI + Embedded Tokyo Night SPA | In-process Python 3.11+ / AsyncIO | 4-zone deterministic context assembler, session routing, ReAct loop, and live SSE streaming |
 | **Web Intelligence** | `http://127.0.0.1:8088` | SearXNG (Docker sandbox) | Local network container | Private, zero-latency real-time web search and source retrieval |
-| **Cognitive Storage Substrate** | Local NVMe (`./data/`) | KùzuDB (v0.8+) + DuckDB (v1.1+) + USearch | 128 GB DDR5 memory-mapped | Dual Declarative (Concepts/WAL) and Procedural (TaskPatterns/Heuristics) memory with 384-d HNSW index |
+| **Cognitive Storage Substrate** | Local NVMe (`./data/`) | KùzuDB (>=0.6) + DuckDB (>=1.0) + USearch (>=2.0) | 128 GB DDR5 memory-mapped | Dual Declarative (Concepts/WAL) and Procedural (TaskPatterns/Heuristics) memory with 384-d HNSW index |
 
 ### Interactive Command & Control Suite (CLI & Web UI)
 
@@ -243,7 +380,7 @@ Synap is specifically engineered to saturate asymmetric workstation hardware:
 
 | Component | Target Hardware | Allocation & Workload | Latency / Memory Boundaries |
 | :--- | :--- | :--- | :--- |
-| **GPU** | NVIDIA RTX 4060 Ti (16 GB VRAM) | • Main LLM: Qwen 2.5 14B `Q4_K_M` (~9.2 GB)<br>• Speculative Draft: Qwen 2.5 0.5B `Q8_0` (~0.8 GB)<br>• Paged KV Cache: FP8/`Q4_0` (~4.5 GB for 60k ctx)<br>• FlashAttention-2 execution | • VRAM Ceiling: **≤ 14.8 GB**<br>• Target TTFT: **< 800 ms**<br>• Inference: **25–40 tok/s** (speculative) |
+| **GPU** | NVIDIA RTX 4060 Ti (16 GB VRAM) | • Main LLM: Qwen 2.5 14B `Q4_K_M` (~9.2 GB)<br>• Speculative Draft: Qwen 2.5 0.5B `Q8_0` (~0.8 GB)<br>• Paged KV Cache: FP8/`Q4_0` (~1.6–3.1 GB at 32k ctx)<br>• FlashAttention-2 execution | • VRAM Ceiling: **≤ 14.8 GB**<br>• Target TTFT: **< 800 ms**<br>• Inference: **30–45 tok/s** (target, speculative) |
 | **CPU** | AMD Ryzen 9 9950X (16C / 32T) | • 8x Background extraction workers (Ray/Tokio pool)<br>• 4x Spreading activation & graph traversal threads<br>• 4x Dense vector embedding workers (ONNX AVX-512)<br>• 2x Memory consolidation & decay workers | • CPU Utilization: Elastic (10% idle, 85% batch peak)<br>• Background Extraction: **< 1500 ms / turn** |
 | **RAM** | 128 GB DDR5-5600 (System RAM) | • KùzuDB memory-mapped buffer pool (~32 GB)<br>• USearch / HNSW dense vector index resident (~16 GB)<br>• In-memory working cache & DuckDB ephemeral buffers (~16 GB)<br>• OS & background headroom (~64 GB) | • Subgraph retrieval: **< 35 ms**<br>• Total resident RAM: **~64 GB** |
 | **Storage** | Embedded In-Process Storage | • KùzuDB: In-process Cypher graph engine (no JVM, no Neo4j)<br>• DuckDB / SQLite WAL: Raw episodic turn telemetry<br>• NVMe PCIe 4.0: Zero network socket latency | • Graph query: Direct C++ memory-mapped read<br>• Disk footprint: Columnar compressed |
@@ -287,6 +424,7 @@ Synap establishes a strict bifurcation between architectural orchestration and d
 Explore the complete foundational architecture and development guides:
 
 - [Project Charter](PROJECT_CHARTER.md) - Vision, mathematical constraints, and non-negotiables.
+- [Contributing](CONTRIBUTING.md) / [Security policy](SECURITY.md) - Setup, quality gates, and vulnerability reporting.
 - [01. Memory & Graph Topology](docs/architecture/01_memory_and_graph_topology.md) - KùzuDB Cypher schema, node lifecycles, and Hebbian spreading activation algorithms.
 - [02. Context Engine & UX Pipeline](docs/architecture/02_context_engine_and_ux_pipeline.md) - 32k token window budgeting, prefix cache alignment, and speculative decoding.
 - [03. Cross-Session Multiverse](docs/architecture/03_cross_session_multiverse.md) - Multi-universe branch isolation, canonical cross-linking, and dead-end propagation.
@@ -313,3 +451,7 @@ Explore the complete foundational architecture and development guides:
 - [Cognitive Axes Benchmark](docs/benchmark/cognitive_axes_comparison.md) - Comparative 8-axis battery (tool-calling, logic, stability, Bayes, memory, debugging, anti-hallucination, semantics) between two local GGUF engines.
 - [QA & Stress Testing Framework](docs/testing/01_stress_and_quality_framework.md) - Cognitive NIAH, VRAM saturation, latency benchmarks.
 - [Grounding Battery](docs/testing/02_grounding_battery.md) - Tool-calling precision benchmark: theoretical prompts must not trigger a tool, live software prompts must be grounded.
+
+Development is documented in two channels: `odd/tasks/` holds the AI-readable
+plan and slice-by-slice evidence, `docs/development/` the human-readable status
+(see [Modularization status](docs/development/modularization_status.md)).

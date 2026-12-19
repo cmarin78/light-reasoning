@@ -88,12 +88,12 @@ In the context assembler, `FAILED_DEAD_END` recipes are rendered as high-priorit
 
 ## 4. Deterministic 4-Zone Context Partitioning
 
-Zone 2 (16,384 tokens) is partitioned into two deterministic sections:
+Zone 2 (8,192 tokens) is partitioned into two deterministic sections:
 1. **Zone 2A: Procedural Recipes & Guidelines:** Top-ranked active recipes matching the detected intent signature, followed by active procedural dead-end warnings.
 2. **Zone 2B: Declarative Knowledge Subgraph:** Spreading activation concept nodes, ontology tables, and semantic dead ends.
 
 ### Invariance Guarantee:
-Zone 1 (Immutable Prefix, 4,096 tokens) remains 100% byte-identical across turns regardless of which procedural recipes are selected, preserving full GPU KV cache residency and enabling sub-250 ms Time to First Token (TTFT).
+Zone 1 (Immutable Prefix, 2,048 tokens) remains 100% byte-identical across turns regardless of which procedural recipes are selected, preserving full GPU KV cache residency and enabling sub-250 ms Time to First Token (TTFT).
 
 ---
 

@@ -24,9 +24,9 @@ The modern paradigm of large language model (LLM) reasoning relies on an unsusta
 +----------------------------------------------------------------------------------------------------+
                                                   vs.
 +----------------------------------------------------------------------------------------------------+
-|                                 AGY: COGNITIVE GRAPH ABSTRACTION                                   |
-| [Active Window: Fixed 60k Tokens]                                                                  |
-|  - Immutable Prefix (~4k) + Dynamic Injected Subgraph (~16k) + Rolling Buffer (~32k) + Scratchpad  |
+|                                SYNAP: COGNITIVE GRAPH ABSTRACTION                                  |
+| [Active Window: Fixed 32k Tokens]                                                                  |
+|  - Immutable Prefix (~2k) + Dynamic Injected Subgraph (~8k) + Rolling Buffer (~17.7k) + Scratchpad (~4k) |
 |                                                  ^                                                 |
 |                                       Spreading Activation (<50ms)                                 |
 |                                                  |                                                 |

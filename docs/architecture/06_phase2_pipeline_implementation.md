@@ -13,7 +13,7 @@ and the extraction contract of
 
 | Module | Responsibility |
 | --- | --- |
-| `src/pipeline/eviction_monitor.py` | Zone 3 rolling buffer: token accounting, FIFO turn eviction at the 31,520-token watermark. |
+| `src/pipeline/eviction_monitor.py` | Zone 3 rolling buffer: token accounting, FIFO turn eviction at the 17,664-token watermark. |
 | `src/pipeline/triple_extractor.py` | `MiniMaxTripleExtractionResponse` audit gate, extraction prompt builder, offline heuristic extractor. |
 | `src/pipeline/hebbian_decay.py` | Temporal synaptic decay, Hebbian reinforcement and pruning/compaction. |
 | `src/pipeline/async_worker.py` | Bounded queue + `ThreadPoolExecutor` background workers: WAL logging, extraction, graph ingest, periodic decay. |
@@ -125,7 +125,7 @@ lock; only the commits are serialised.
 ## 4. Compliance Numbers
 
 Measured by `tests/benchmark_phase2.py` (500 simulated turns overflowing the
-31,520-token Zone 3 buffer, 8 workers, embedded engines):
+17,664-token Zone 3 buffer, 8 workers, embedded engines):
 
 | Gate | Budget | Measured |
 | --- | --- | --- |

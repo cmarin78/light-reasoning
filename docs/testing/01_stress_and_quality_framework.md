@@ -2,10 +2,10 @@
 
 ## 1. Overview & Evaluation Philosophy
 
-Synap decouples active prefrontal working context (60k tokens) from an in-process persistent knowledge graph (KùzuDB) and vector index (USearch). Traditional evaluation harnesses measure only raw token perplexity or single-turn QA accuracy. In Synap, cognitive reliability demands validating:
+Synap decouples active prefrontal working context (32k tokens) from an in-process persistent knowledge graph (KùzuDB) and vector index (USearch). Traditional evaluation harnesses measure only raw token perplexity or single-turn QA accuracy. In Synap, cognitive reliability demands validating:
 1. **Relational Multi-Session Recall:** Associative multi-hop discovery across long temporal horizons ($>500\text{k}$ cumulative tokens across $20+$ independent sessions).
 2. **Negative Knowledge Enforcement:** Disproven hypotheses (`FAILED_DEAD_END`) must reliably suppress invalid reasoning paths and trigger explicit warning markers.
-3. **Synaptic Noise Pruning:** Cold, superseded, or irrelevant nodes must decay asymptotically without polluting the active 60k working context budget.
+3. **Synaptic Noise Pruning:** Cold, superseded, or irrelevant nodes must decay asymptotically without polluting the active 32k working context budget.
 4. **Hardware Saturation Envelopes:** Continuous stability under 16 GB VRAM constraints (RTX 4060 Ti) and multi-threaded scaling over the 32 threads of the AMD Ryzen 9 9950X.
 
 ---
@@ -50,12 +50,12 @@ $$W_{ij}(t) = W_{ij}(0) \cdot e^{-\lambda \Delta t} + \alpha \cdot \ln(1 + \text
 ## 3. Hardware & Resource Boundary Tests
 
 ### 3.1 KV-Cache Saturation (RTX 4060 Ti 16 GB)
-- **Target:** Validate that 58,000 input tokens + 2,000 generation tokens remain strictly within 14.8 GB VRAM.
+- **Target:** Validate that 27,904 input tokens + 4,096 generation tokens remain strictly within 14.8 GB VRAM.
 - **Quantization:** FP8 / `Q4_0` Paged KV Cache.
 - **Test:** Generate continuous batches under synthetic maximum context; assert zero CUDA out-of-memory exceptions over 12 hours of continuous cycling.
 
 ### 3.2 Prefix Caching & TTFT Latency
-- **Target:** Validate that Zone 1 (Immutable Prefix, 4,096 tokens) remains pinned in GPU SRAM/VRAM.
+- **Target:** Validate that Zone 1 (Immutable Prefix, 2,048 tokens) remains pinned in GPU SRAM/VRAM.
 - **Cold TTFT:** Uncached prompt prefill baseline.
 - **Warm TTFT:** Identical prefix prompt with modified tail.
 - **Assertion:** Warm TTFT must consistently record $< 800$ ms.
@@ -82,8 +82,8 @@ $$W_{ij}(t) = W_{ij}(0) \cdot e^{-\lambda \Delta t} + \alpha \cdot \ln(1 + \text
 
 | Quality Gate | Metric / Target | Test Suite | Action on Failure |
 | :--- | :--- | :--- | :--- |
-| **QG-1: Warm TTFT** | **$< 800$ ms** at 60k context | `test_prefix_cache_latency.py` | Reject prompt prefix mutation; lock Zone 1 tokens. |
-| **QG-2: Generation Speed** | **$\ge 30$ tok/s** at 45k context | `test_vram_saturation.py` | Adjust speculative decoding draft model acceptance threshold. |
+| **QG-1: Warm TTFT** | **$< 800$ ms** at 32k context | `test_prefix_cache_latency.py` | Reject prompt prefix mutation; lock Zone 1 tokens. |
+| **QG-2: Generation Speed** | **$\ge 30$ tok/s** at 32k context | `test_vram_saturation.py` | Adjust speculative decoding draft model acceptance threshold. |
 | **QG-3: VRAM Ceiling** | **$\le 14.8$ GB** (Peak) | `test_vram_saturation.py` | Evict generation headroom; verify FP8/`Q4_0` KV quantization. |
 | **QG-4: Graph Traversal** | **$< 25$ ms** (2-Hop Walk) | `test_concurrent_workers.py` | Reduce frontier beam width; compact KùzuDB staging tables. |
 | **QG-5: Hallucination Rate** | **$< 2.0\%$** on cross-session facts| `eval_hallucination_rate.py` | Increase retrieval activation threshold $\theta_{\text{inject}}$. |
