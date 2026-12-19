@@ -103,16 +103,20 @@ class EpisodicWAL:
         """Return the most recent ``limit`` turns of a universe, oldest first."""
         if limit <= 0:
             return []
-        rows = self._execute(
-            """
-            SELECT id, universe_id, turn_index, role, content, timestamp
-            FROM events
-            WHERE universe_id = ?
-            ORDER BY turn_index DESC
-            LIMIT ?
-            """,
-            [universe_id, int(limit)],
-        ).fetchall()
+        # Fetch the rows while the lock is held: the shared DuckDB connection
+        # must never be used by two threads at once (the result cursor of an
+        # unfinished fetch keeps the connection busy).
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, universe_id, turn_index, role, content, timestamp
+                FROM events
+                WHERE universe_id = ?
+                ORDER BY turn_index DESC
+                LIMIT ?
+                """,
+                [universe_id, int(limit)],
+            ).fetchall()
         turns = [
             {
                 "id": str(row[0]),
@@ -129,13 +133,43 @@ class EpisodicWAL:
 
     def count_events(self, universe_id: str | None = None) -> int:
         """Count stored events, optionally restricted to one universe."""
-        if universe_id is None:
-            row = self._execute("SELECT count(*) FROM events").fetchone()
-        else:
-            row = self._execute(
-                "SELECT count(*) FROM events WHERE universe_id = ?", [universe_id]
-            ).fetchone()
+        with self._lock:
+            if universe_id is None:
+                row = self._conn.execute("SELECT count(*) FROM events").fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT count(*) FROM events WHERE universe_id = ?", [universe_id]
+                ).fetchone()
         return int(row[0]) if row else 0
+
+    def fetch_event(self, event_id: str) -> dict[str, Any] | None:
+        """Return one stored event by id, or ``None`` when it is not logged yet.
+
+        This is the idempotency probe of the persistence path: an evicted turn
+        that already reached the WAL is reused (same ``turn_index``) instead of
+        being appended twice.
+        """
+        if not event_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT id, universe_id, turn_index, role, content, timestamp
+                FROM events
+                WHERE id = ?
+                """,
+                [event_id],
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": str(row[0]),
+            "universe_id": str(row[1]),
+            "turn_index": int(row[2]),
+            "role": str(row[3]),
+            "content": str(row[4]),
+            "timestamp": int(row[5]),
+        }
 
     def search_verbatim(
         self,
@@ -336,13 +370,6 @@ class EpisodicWAL:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    def _execute(self, query: str, params: list[Any] | None = None) -> Any:
-        """Run a statement under the log lock."""
-        with self._lock:
-            if params is None:
-                return self._conn.execute(query)
-            return self._conn.execute(query, params)
-
     def close(self) -> None:
         """Close the underlying DuckDB connection."""
         with self._lock:

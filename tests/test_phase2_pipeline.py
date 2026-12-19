@@ -1157,3 +1157,124 @@ def test_evicted_turns_are_immediately_recoverable(tmp_path: Path) -> None:
         prepared = session.prepare_turn("¿Cuál es la clave del módulo Halcón?", universe)
 
         assert "73-KAPPA" in prepared.prompt
+
+
+# ----------------------------------------------------------------------
+# WAL persistence independent from extraction
+# ----------------------------------------------------------------------
+class _SlowStubExtractor(_StubExtractor):
+    """Stub extractor that keeps the single worker busy so the queue saturates."""
+
+    def __init__(self, delay: float = 0.08) -> None:
+        super().__init__()
+        self.delay = delay
+
+    def extract(self, text: str, universe_id: str) -> dict[str, Any]:
+        time.sleep(self.delay)
+        return super().extract(text, universe_id)
+
+
+def test_saturated_queue_still_persists_every_evicted_turn(
+    graph: KuzuGraphEngine, wal: EpisodicWAL
+) -> None:
+    """Dropped extraction batches must never lose an evicted turn."""
+    graph.upsert_universe("u-saturate", "saturate", "main", {})
+    pipeline = AsyncExtractionPipeline(
+        graph,
+        wal,
+        max_workers=1,
+        queue_size=1,
+        decay_interval_batches=1000,
+        audit_interval_batches=1000,
+        extractor=_SlowStubExtractor(),
+    )
+    expected_ids: list[str] = []
+    pipeline.start()
+    try:
+        for batch in range(10):
+            turns = [
+                {
+                    "id": f"turn-{batch * 2 + offset}",
+                    "role": "USER",
+                    "content": f"evicted turn {batch * 2 + offset}",
+                    "timestamp": batch * 2 + offset,
+                }
+                for offset in range(2)
+            ]
+            expected_ids.extend(f"u-saturate:{turn['id']}" for turn in turns)
+            pipeline.enqueue_evicted_turns("u-saturate", turns)
+        _drain(pipeline)
+        stats = pipeline.stats()
+        stored = wal.fetch_turns("u-saturate", limit=1000)
+        events = graph.fetch_query(
+            "MATCH (e:EpisodicEvent) RETURN e.id, e.raw_storage_ref"
+        )
+    finally:
+        pipeline.shutdown(wait=True)
+
+    check(stats["batches_dropped"] >= 1, "the saturated queue must have dropped a batch")
+    stored_ids = [str(row["id"]) for row in stored]
+    check(
+        len(stored_ids) == len(expected_ids),
+        f"every evicted turn must be persisted once: {len(stored_ids)} != {len(expected_ids)}",
+    )
+    check(
+        sorted(stored_ids) == sorted(expected_ids),
+        "the WAL must hold exactly the evicted turns",
+    )
+    check(len(set(stored_ids)) == len(stored_ids), "no turn may be persisted twice")
+
+    by_index = {int(row["turn_index"]): row for row in stored}
+    check(len(events) >= 1, "the surviving batches must reach the graph")
+    for event_id, raw_ref in events:
+        prefix, _, index_text = str(raw_ref).rpartition("/")
+        check(prefix == "wal://u-saturate", f"unexpected raw_ref {raw_ref}")
+        row = by_index.get(int(index_text))
+        check(row is not None, f"raw_ref {raw_ref} points at a missing WAL row")
+        assert row is not None
+        check(
+            str(row["id"]) == str(event_id),
+            "the graph reference must point at its own WAL row",
+        )
+
+
+class _FailingAppendWAL:
+    """WAL proxy whose append always fails, to exercise the failure report."""
+
+    def __init__(self, inner: EpisodicWAL) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def append_event(self, *_args: Any, **_kwargs: Any) -> str:
+        raise RuntimeError("injected WAL failure")
+
+
+def test_persistence_failure_is_reported_not_swallowed(
+    graph: KuzuGraphEngine, wal: EpisodicWAL
+) -> None:
+    """A WAL append that keeps failing must surface in the pipeline counters."""
+    failing_wal = cast(EpisodicWAL, _FailingAppendWAL(wal))
+    pipeline = AsyncExtractionPipeline(
+        graph, failing_wal, max_workers=1, decay_interval_batches=1000
+    )
+    try:
+        pipeline.enqueue_evicted_turns(
+            "u-persist-fail",
+            [{"id": "turn-0", "role": "USER", "content": "x", "timestamp": 0}],
+        )
+        deadline = time.time() + 10.0
+        while pipeline.stats()["persistence_failures"] == 0 and time.time() < deadline:
+            time.sleep(0.01)
+        stats = pipeline.stats()
+        last_error = pipeline.last_error()
+    finally:
+        pipeline.shutdown(wait=True)
+
+    check(stats["persistence_failures"] >= 1, "the persistence failure must be counted")
+    check(stats["turns_persisted_at_eviction"] == 0, "a failed append persists nothing")
+    check(
+        last_error is not None and "injected WAL failure" in last_error,
+        f"the persistence failure must surface as the last error, got {last_error!r}",
+    )

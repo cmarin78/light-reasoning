@@ -1,12 +1,14 @@
 """Asynchronous multi-threaded extraction and ingestion pipeline (Synap, Phase 2).
 
 Evicted turns leave the synchronous working context and are digested in the
-background: raw turns are written to the episodic WAL, relational triples are
-extracted (by a MiniMax worker or by the offline heuristic fallback) and the
-result is committed to the KùzuDB graph.
+background: raw turns are durably written to the episodic WAL by a dedicated
+writer thread (independent from extraction), relational triples are extracted
+(by a MiniMax worker or by the offline heuristic fallback) and the result is
+committed to the KùzuDB graph.
 
 The pipeline never blocks the inference loop: ``enqueue_evicted_turns`` only
-hands the batch over to a bounded queue, and the workers do the heavy lifting.
+hands the batch over to two queues (durable WAL persistence and bounded
+extraction), and the background threads do the heavy lifting.
 """
 
 from __future__ import annotations
@@ -54,6 +56,12 @@ DEFAULT_CHAPTER_EPOCHS: Final[int] = 5
 
 #: Upper bound of the in-memory event id cache (the graph stays authoritative).
 _MAX_CACHED_EVENT_IDS: Final[int] = 20_000
+
+#: Attempts of one WAL append before it is reported as a persistence failure.
+_PERSISTENCE_ATTEMPTS: Final[int] = 3
+
+#: Base backoff between two persistence attempts, multiplied by the attempt.
+_PERSISTENCE_RETRY_SECONDS: Final[float] = 0.01
 
 
 @dataclass(frozen=True)
@@ -120,7 +128,18 @@ class AsyncExtractionPipeline:
         self._started = False
         self._metrics_lock = threading.Lock()
         self._turn_index: dict[str, int] = {}
-        self._turn_index_lock = threading.Lock()
+        # Re-entrant: the append path holds it while it allocates an index and
+        # writes to the WAL, and ``_next_turn_index`` is called from there.
+        self._turn_index_lock = threading.RLock()
+        # Dedicated WAL writer: evicted turns are persisted independently from
+        # extraction so a dropped or failed batch can never lose a raw turn.
+        self._persistence_queue: queue.Queue[tuple[str, dict[str, Any]] | None] = (
+            queue.Queue()
+        )
+        self._persistence_thread: threading.Thread | None = None
+        self._persistence_lock = threading.Lock()
+        self._persistence_closed = False
+        self._persistence_pending = 0
         self._known_concepts: set[str] = set()
         self._known_decisions: set[str] = set()
         self._known_events: set[str] = set()
@@ -137,6 +156,9 @@ class AsyncExtractionPipeline:
             "batches_failed": 0,
             "batches_retried": 0,
             "batches_dropped": 0,
+            "turns_persisted_at_eviction": 0,
+            "persistence_failures": 0,
+            "persistence_retries": 0,
             "turns_processed": 0,
             "events_ingested": 0,
             "concepts_ingested": 0,
@@ -164,20 +186,22 @@ class AsyncExtractionPipeline:
         self._started = True
 
     def shutdown(self, wait: bool = True) -> None:
-        """Stop the worker pool; drains the queue when ``wait`` is true."""
-        if not self._started:
-            return
-        self._stop_event.set()
-        executor = self._executor
-        self._executor = None
-        self._started = False
-        if executor is not None:
-            for _ in range(self.max_workers):
-                try:
-                    self._queue.put_nowait(None)
-                except queue.Full:  # pragma: no cover - queue is draining
-                    pass
-            executor.shutdown(wait=wait)
+        """Stop the background threads; drains both queues when ``wait`` is true."""
+        if self._started:
+            self._stop_event.set()
+            executor = self._executor
+            self._executor = None
+            self._started = False
+            if executor is not None:
+                for _ in range(self.max_workers):
+                    try:
+                        self._queue.put_nowait(None)
+                    except queue.Full:  # pragma: no cover - queue is draining
+                        pass
+                executor.shutdown(wait=wait)
+        # The WAL writer is stopped after the extraction pool so every turn
+        # handed over before the shutdown is durably persisted before we return.
+        self._stop_persistence(wait)
 
     def __enter__(self) -> "AsyncExtractionPipeline":
         self.start()
@@ -197,8 +221,11 @@ class AsyncExtractionPipeline:
     ) -> None:
         """Hand an evicted batch over to the background workers.
 
-        This call is allocation-only: it never touches the database and never
-        blocks, so the synchronous inference loop stays responsive.
+        The raw turns are first handed to the durable WAL writer and only then
+        to the bounded extraction queue. This call stays allocation-only: it
+        never touches the database and never blocks, so the synchronous
+        inference loop stays responsive and a saturated extraction queue can
+        drop a batch without losing its turns.
         """
         if not universe_id:
             raise ValueError("universe_id must be a non-empty string")
@@ -207,11 +234,14 @@ class AsyncExtractionPipeline:
             turns=[dict(turn) for turn in turns],
             raw_payload=dict(raw_payload) if raw_payload is not None else None,
         )
+        for turn in batch.turns:
+            self._dispatch_persistence(universe_id, turn)
         try:
             self._queue.put_nowait(batch)
         except queue.Full:
             # The queue is saturated: shed the oldest batch so the freshest
-            # context is always processed, and account for the loss.
+            # context is always processed, and account for the loss. The shed
+            # batch's turns are already safe in the WAL writer queue.
             try:
                 self._queue.get_nowait()
                 self._queue.task_done()
@@ -225,7 +255,8 @@ class AsyncExtractionPipeline:
         """Number of batches queued plus batches currently being processed."""
         with self._metrics_lock:
             in_flight = self._in_flight
-        return self._queue.qsize() + in_flight
+            persistence_pending = self._persistence_pending
+        return self._queue.qsize() + in_flight + persistence_pending
 
     def submit_background(self, job: Callable[[], None]) -> None:
         """Run one maintenance job in the worker pool without blocking.
@@ -254,6 +285,80 @@ class AsyncExtractionPipeline:
             self._known_concepts.clear()
             self._known_decisions.clear()
             self._known_events.clear()
+
+    # ------------------------------------------------------------------
+    # Durable WAL persistence (independent from extraction)
+    # ------------------------------------------------------------------
+    def _dispatch_persistence(self, universe_id: str, turn: Mapping[str, Any]) -> None:
+        """Hand one evicted turn to the dedicated WAL writer (non-blocking)."""
+        with self._persistence_lock:
+            if self._persistence_closed:
+                thread_running = False
+            else:
+                thread_running = True
+                if self._persistence_thread is None:
+                    thread = threading.Thread(
+                        target=self._persistence_loop,
+                        name="synap-wal-writer",
+                        daemon=True,
+                    )
+                    self._persistence_thread = thread
+                    thread.start()
+        if not thread_running:
+            # The pipeline is already shut down: persist inline rather than
+            # silently losing a turn that arrives late.
+            self._persist_turn_reliably(universe_id, turn)
+            return
+        with self._metrics_lock:
+            self._persistence_pending += 1
+        self._persistence_queue.put((universe_id, dict(turn)))
+
+    def _persistence_loop(self) -> None:
+        """Drain the persistence queue until the shutdown sentinel arrives."""
+        while True:
+            item = self._persistence_queue.get()
+            try:
+                if item is None:
+                    return
+                universe_id, turn = item
+                try:
+                    self._persist_turn_reliably(universe_id, turn)
+                finally:
+                    with self._metrics_lock:
+                        self._persistence_pending -= 1
+            finally:
+                self._persistence_queue.task_done()
+
+    def _stop_persistence(self, wait: bool) -> None:
+        """Send the writer sentinel once and optionally join it."""
+        with self._persistence_lock:
+            if self._persistence_closed:
+                return
+            self._persistence_closed = True
+            thread = self._persistence_thread
+        if thread is None:
+            return
+        self._persistence_queue.put(None)
+        if wait:
+            thread.join()
+
+    def _persist_turn_reliably(self, universe_id: str, turn: Mapping[str, Any]) -> None:
+        """Persist one turn with bounded retries, reporting a final failure."""
+        for attempt in range(1, _PERSISTENCE_ATTEMPTS + 1):
+            try:
+                self._append_turn(universe_id, turn)
+                self._increment("turns_persisted_at_eviction")
+                return
+            except Exception as error:  # noqa: BLE001 - one turn must not kill the writer
+                if attempt < _PERSISTENCE_ATTEMPTS:
+                    self._increment("persistence_retries")
+                    time.sleep(_PERSISTENCE_RETRY_SECONDS * attempt)
+                    continue
+                with self._metrics_lock:
+                    self._last_error = f"{type(error).__name__}: {error}"
+                self._increment("persistence_failures")
+                logger.warning("could not persist evicted turn to the WAL: %s", error)
+                return
 
     # ------------------------------------------------------------------
     # Worker
@@ -316,7 +421,7 @@ class AsyncExtractionPipeline:
             self.kuzu_engine, self.episodic_wal, self._vector_index
         ) as unit:
             # 1. Lossless episodic log.
-            event_rows = self._persist_events(universe_id, turns, unit)
+            event_rows = self._persist_events(universe_id, turns)
 
             # 2. Relational extraction (LLM CPU worker when reachable, heuristic fallback).
             payload = batch.raw_payload
@@ -376,33 +481,15 @@ class AsyncExtractionPipeline:
         self,
         universe_id: str,
         turns: Sequence[Mapping[str, Any]],
-        unit: MemoryUnitOfWork,
     ) -> list[dict[str, Any]]:
-        """Write the raw turns to the WAL and register episodic event nodes."""
-        rows: list[dict[str, Any]] = []
-        for turn in turns:
-            content = str(turn.get("content", ""))
-            role = str(turn.get("role", "USER"))
-            turn_index = self._next_turn_index(universe_id)
-            event_id = f"{universe_id}:{turn.get('id', turn_index)}"
-            try:
-                content_hash = unit.append_event(
-                    event_id, universe_id, turn_index, role, content
-                )
-            except duckdb.ConstraintException:
-                # The turn is already logged (batch retry): keep the batch
-                # idempotent instead of failing on the primary key.
-                content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            rows.append(
-                {
-                    "id": event_id,
-                    "universe_id": universe_id,
-                    "turn_index": turn_index,
-                    "role": role,
-                    "content_hash": content_hash,
-                    "raw_ref": f"wal://{universe_id}/{turn_index}",
-                }
-            )
+        """Durably log the raw turns and register episodic event nodes.
+
+        The WAL append is idempotent by event id and reuses the ``turn_index``
+        of a row that already exists, so the ``raw_ref`` of the graph node
+        always points at a real WAL row: the turn may have been persisted when
+        it was evicted, or by a previous attempt of this batch.
+        """
+        rows = [self._append_turn(universe_id, turn) for turn in turns]
         if rows:
             self.kuzu_engine.upsert_episodic_events_bulk(rows)
             # Scope the events to their universe so that the isolation query
@@ -411,6 +498,84 @@ class AsyncExtractionPipeline:
                 universe_id, "EpisodicEvent", [str(row["id"]) for row in rows]
             )
         return rows
+
+    def _append_turn(
+        self, universe_id: str, turn: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Append one turn to the WAL exactly once and return its graph row.
+
+        The turn index is allocated through the existing monotonic counter;
+        when the event id is already logged, the stored row (and its index) is
+        reused instead of allocating a new one.
+        """
+        content = str(turn.get("content", ""))
+        role = str(turn.get("role", "USER"))
+        turn_id = turn.get("id")
+        with self._turn_index_lock:
+            if turn_id is not None:
+                event_id = f"{universe_id}:{turn_id}"
+                existing = self.episodic_wal.fetch_event(event_id)
+                if existing is not None:
+                    return self._event_row(
+                        event_id,
+                        universe_id,
+                        int(existing["turn_index"]),
+                        str(existing["role"]),
+                        hashlib.sha256(
+                            str(existing["content"]).encode("utf-8")
+                        ).hexdigest(),
+                    )
+            turn_index = self._next_turn_index(universe_id)
+            event_id = f"{universe_id}:{turn.get('id', turn_index)}"
+            try:
+                content_hash = self.episodic_wal.append_event(
+                    event_id, universe_id, turn_index, role, content
+                )
+            except duckdb.ConstraintException:
+                # Another writer logged the turn first: reuse its row.
+                stored = self.episodic_wal.fetch_event(event_id)
+                self._release_turn_index(universe_id, turn_index)
+                if stored is None:
+                    raise
+                return self._event_row(
+                    event_id,
+                    universe_id,
+                    int(stored["turn_index"]),
+                    str(stored["role"]),
+                    hashlib.sha256(str(stored["content"]).encode("utf-8")).hexdigest(),
+                )
+            except Exception:
+                # The index was never written: give it back so the next turn
+                # cannot leave a hole that a restart would mistake for a free
+                # slot (the turn_index is not a unique column).
+                self._release_turn_index(universe_id, turn_index)
+                raise
+        return self._event_row(
+            event_id, universe_id, turn_index, role, content_hash
+        )
+
+    @staticmethod
+    def _event_row(
+        event_id: str,
+        universe_id: str,
+        turn_index: int,
+        role: str,
+        content_hash: str,
+    ) -> dict[str, Any]:
+        return {
+            "id": event_id,
+            "universe_id": universe_id,
+            "turn_index": turn_index,
+            "role": role,
+            "content_hash": content_hash,
+            "raw_ref": f"wal://{universe_id}/{turn_index}",
+        }
+
+    def _release_turn_index(self, universe_id: str, turn_index: int) -> None:
+        """Undo the last allocation when its WAL insert did not happen."""
+        with self._turn_index_lock:
+            if self._turn_index.get(universe_id) == turn_index + 1:
+                self._turn_index[universe_id] = turn_index
 
     def _next_turn_index(self, universe_id: str) -> int:
         """Return the next monotonic turn index of a universe."""

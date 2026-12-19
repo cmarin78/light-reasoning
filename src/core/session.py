@@ -579,10 +579,11 @@ class ChatSession:
         # never waits for a whole retrieval.
         self._prepare_lock = threading.Lock()
         self._state_lock = threading.RLock()
-        # Evicted turns are handed to the extraction pipeline asynchronously:
-        # the WAL write happens later, in the workers. This bounded cache keeps
-        # them searchable in the meantime so a turn is never unrecoverable just
-        # because extraction is behind.
+        # Evicted turns are handed to the extraction pipeline asynchronously.
+        # The pipeline's dedicated WAL writer makes them durable independently
+        # of extraction; this bounded cache keeps them searchable in the
+        # meantime so a turn is never unrecoverable just because extraction is
+        # behind.
         self._pending_evicted: deque[tuple[str, dict[str, Any]]] = deque(maxlen=512)
         self._closed = False
 
@@ -1230,8 +1231,9 @@ class ChatSession:
             )
         if evicted:
             self._pending_evicted.extend((universe_id, turn) for turn in evicted)
-            # Non-blocking hand-off: the pipeline digests the turns in the
-            # background while the user keeps typing.
+            # Non-blocking hand-off: the pipeline persists the turns to the
+            # WAL and digests them in the background while the user keeps
+            # typing.
             self.pipeline.enqueue_evicted_turns(universe_id, evicted)
             self._maybe_consolidate(monitor.evicted_turns, universe_id)
 
@@ -1304,6 +1306,9 @@ class ChatSession:
             "pipeline_pending": self.pipeline.pending_tasks(),
             "pipeline_processed": pipeline_stats["batches_processed"],
             "pipeline_failed": pipeline_stats["batches_failed"],
+            "pipeline_dropped": pipeline_stats["batches_dropped"],
+            "turns_persisted_at_eviction": pipeline_stats["turns_persisted_at_eviction"],
+            "persistence_failures": pipeline_stats["persistence_failures"],
             "pipeline_audits": pipeline_stats["audits_executed"],
             "pipeline_inferences": pipeline_stats["inferences_derived"],
             "server_reachable": self.server_is_reachable(),
