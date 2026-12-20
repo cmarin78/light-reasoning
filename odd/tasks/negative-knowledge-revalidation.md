@@ -88,3 +88,57 @@ New tests in `tests/test_phase4_multiverse.py`:
 `test_bounded_revalidation_protects_durable_dead_ends`; and the revalidate
 command is covered by `test_cli_graph_stats_and_dead_ends` in
 `tests/test_cli.py`.
+
+## Evaluation of alternative designs
+
+A controlled evaluation compares the designs instead of assuming one.
+`scripts/eval_negative_knowledge.py` builds one synthetic graph per variant,
+injects a fixed clock (age-dependent policies must not read the wall clock) and
+runs the same scenario set through the real storage and activation code:
+
+- a durable dead end (unsafe deserialization) that must always block;
+- an environmental dead end whose fingerprint still matches, but learned 90
+  days ago, that must block;
+- a stale environmental dead end that must warn without hard-blocking;
+- a superseded dead end that must never surface;
+- a live path adjacent to every dead end, plus a node reachable only through
+  the dead end, which makes propagation observable;
+- a bounded revalidation sequence, run twice.
+
+The variants are selected by the `policy` switch
+(`NEGATIVE_KNOWLEDGE_POLICIES`): `baseline` (current behaviour: raw penalty in
+activation, staleness only on the warning surface), `stale_aware` (activation
+also uses the staleness-adjusted penalty), `evidence_decay` (penalty also
+decays with time since the last confirmation, floored at
+`EVIDENCE_DECAY_FLOOR`) and `class_ttl` (environmental dead ends also
+revalidate after `ENVIRONMENTAL_REVALIDATION_TTL_MS`).
+
+| variant | correct | missed | false | warn! | invariant! | work | bounded | idempotent | deterministic |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| baseline | 2 | 0 | 0 | 0 | 0 | 3 | yes | yes | yes |
+| stale_aware | 2 | 0 | 0 | 0 | 0 | 3 | yes | yes | yes |
+| evidence_decay | 1 | 1 | 0 | 0 | 0 | 3 | yes | yes | yes |
+| class_ttl | 2 | 0 | 0 | 0 | 0 | 5 | yes | yes | yes |
+
+Columns: correct blocks, missed blocks (danger), false blocks
+(over-constraint), incorrect warnings, activation-invariant violations,
+revalidation work. Winner: **baseline**.
+
+Conclusion:
+
+- `baseline` and `stale_aware` tie on every metric. Under the invariant that a
+  dead end never propagates, the activation penalty of a dead end is
+  unobservable: the node is excluded before its energy can be used, so
+  changing that penalty cannot change an outcome. The tie is broken by the
+  declared policy order, which keeps the incumbent.
+- `evidence_decay` is rejected: it misses one block (danger). The still-valid
+  environmental dead end is old, and decay downgrades it to a warning even
+  though its fingerprint matches.
+- `class_ttl` is rejected: it doubles the revalidation work (5 vs 3) with no
+  safety gain, because a fingerprint that already matches is only refreshed.
+- Every variant keeps the invariant and is bounded, idempotent and
+  deterministic, so none is disqualified; the winner is decided by the
+  metrics.
+
+`DEFAULT_NEGATIVE_KNOWLEDGE_POLICY` therefore stays `baseline`; every variant
+remains reachable through the switch.

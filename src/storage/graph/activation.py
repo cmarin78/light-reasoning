@@ -8,10 +8,19 @@ from typing import Any, Mapping
 
 from .base import GraphPrimitives
 from .constants import (
+    DEAD_END_SURFACE_ACTIVATION,
+    DEFAULT_DEAD_END_CLASS,
+    DEFAULT_NEGATIVE_KNOWLEDGE_POLICY,
     FRONTIER_MIN_ACTIVATION,
     STATE_FAILED_DEAD_END,
     STATE_SUPERSEDED,
     SUPERSEDED_GAMMA,
+)
+from .dead_ends import (
+    dead_end_confirmed_at,
+    effective_dead_end_penalty,
+    is_stale_dead_end,
+    normalize_negative_knowledge_policy,
 )
 from .penalty import suppression
 
@@ -25,6 +34,10 @@ class ActivationGraphMixin(GraphPrimitives):
         damping: float = 0.65,
         max_hops: int = 2,
         threshold: float = 0.42,
+        *,
+        negative_policy: str = DEFAULT_NEGATIVE_KNOWLEDGE_POLICY,
+        current_fingerprint: str = "",
+        now_ms: int | None = None,
     ) -> list[dict[str, Any]]:
         """Run the two-hop spreading activation walk with dead-end suppression.
 
@@ -34,13 +47,21 @@ class ActivationGraphMixin(GraphPrimitives):
                               - gamma_i * P_i)
 
         Nodes in state ``FAILED_DEAD_END`` receive a ``gamma = 1.5`` penalty
-        proportional to their accumulated ``penalty_weight``; they are excluded
+        proportional to the penalty a policy assigns them; they are excluded
         from the returned frontier and never propagate energy further.
+
+        ``negative_policy`` selects how the penalty of a dead end is computed
+        (see :mod:`storage.graph.dead_ends`). It never relaxes the propagation
+        rule: under every policy a dead end is a terminal node of the walk.
+        ``current_fingerprint`` and ``now_ms`` feed the staleness and age of
+        environmental dead ends; both are injectable for determinism.
         """
         if not seed_scores:
             return []
         if max_hops < 0:
             raise ValueError("max_hops must be non-negative")
+        resolved_policy = normalize_negative_knowledge_policy(negative_policy)
+        now = self._now_ms() if now_ms is None else int(now_ms)
 
         activation: dict[str, float] = {
             node_id: float(score) for node_id, score in seed_scores.items()
@@ -79,7 +100,11 @@ class ActivationGraphMixin(GraphPrimitives):
                 MATCH (s:Concept)-[r:CORRELATES_WITH]->(t:Concept)
                 WHERE s.id IN $frontier
                 RETURN s.id, t.id, t.name, t.state,
-                       coalesce(t.penalty_weight, 0.0), r.weight
+                       coalesce(t.penalty_weight, 0.0), r.weight,
+                       coalesce(t.dead_end_class, ''),
+                       coalesce(t.environment_fingerprint, ''),
+                       coalesce(t.recorded_at, 0),
+                       coalesce(t.revalidated_at, 0)
                 """,
                 {"frontier": sorted(frontier)},
             )
@@ -94,7 +119,19 @@ class ActivationGraphMixin(GraphPrimitives):
 
             incoming: dict[str, float] = {}
             new_metadata: dict[str, tuple[str, str, float]] = {}
-            for source_id, target_id, name, state, penalty, weight in rows:
+            dead_end_energy: dict[str, float] = {}
+            for (
+                source_id,
+                target_id,
+                name,
+                state,
+                penalty,
+                weight,
+                dead_end_class,
+                fingerprint,
+                recorded_at,
+                revalidated_at,
+            ) in rows:
                 src = str(source_id)
                 tgt = str(target_id)
                 if src in dead_ends:
@@ -108,6 +145,30 @@ class ActivationGraphMixin(GraphPrimitives):
                     continue
                 incoming[tgt] = incoming.get(tgt, 0.0) + transfer
                 new_metadata[tgt] = (str(name), str(state), float(penalty))
+                if state == STATE_FAILED_DEAD_END:
+                    resolved_class = str(dead_end_class or "") or DEFAULT_DEAD_END_CLASS
+                    stale = is_stale_dead_end(
+                        resolved_class,
+                        str(fingerprint or ""),
+                        current_fingerprint,
+                    )
+                    age_ms = max(
+                        0,
+                        now
+                        - dead_end_confirmed_at(
+                            int(recorded_at or 0), int(revalidated_at or 0)
+                        ),
+                    )
+                    dead_end_energy[tgt] = suppression(
+                        effective_dead_end_penalty(
+                            float(penalty),
+                            resolved_class,
+                            stale,
+                            policy=resolved_policy,
+                            surface=DEAD_END_SURFACE_ACTIVATION,
+                            age_ms=age_ms,
+                        )
+                    )
 
             if not incoming:
                 break
@@ -117,7 +178,7 @@ class ActivationGraphMixin(GraphPrimitives):
                 name, state, penalty = new_metadata[target_id]
                 penalty_energy = 0.0
                 if state == STATE_FAILED_DEAD_END:
-                    penalty_energy = suppression(penalty)
+                    penalty_energy = dead_end_energy.get(target_id, suppression(penalty))
                 elif state == STATE_SUPERSEDED:
                     penalty_energy = SUPERSEDED_GAMMA * penalty
                 prior = activation.get(target_id, 0.0)

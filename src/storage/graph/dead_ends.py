@@ -29,8 +29,20 @@ from .constants import (
     DEAD_END_CLASS_DURABLE,
     DEAD_END_CLASS_ENVIRONMENTAL,
     DEAD_END_CLASSES,
+    DEAD_END_SURFACE_ACTIVATION,
+    DEAD_END_SURFACE_WARNING,
+    DEAD_END_SURFACES,
     DEFAULT_DEAD_END_CLASS,
+    DEFAULT_NEGATIVE_KNOWLEDGE_POLICY,
     DURABLE_RATIONALE_HINTS,
+    ENVIRONMENTAL_REVALIDATION_TTL_MS,
+    EVIDENCE_DECAY_FLOOR,
+    EVIDENCE_DECAY_HALF_LIFE_MS,
+    NEGATIVE_KNOWLEDGE_POLICIES,
+    NEGATIVE_KNOWLEDGE_POLICY_BASELINE,
+    NEGATIVE_KNOWLEDGE_POLICY_CLASS_TTL,
+    NEGATIVE_KNOWLEDGE_POLICY_EVIDENCE_DECAY,
+    NEGATIVE_KNOWLEDGE_POLICY_STALE_AWARE,
     STALE_PENALTY_FACTOR,
     STATE_FAILED_DEAD_END,
 )
@@ -38,9 +50,14 @@ from .constants import (
 __all__ = [
     "DeadEndGraphMixin",
     "classify_dead_end",
+    "dead_end_confirmed_at",
+    "dead_end_needs_revalidation",
     "effective_dead_end_penalty",
+    "evidence_decay_factor",
     "is_stale_dead_end",
     "normalize_dead_end_class",
+    "normalize_dead_end_surface",
+    "normalize_negative_knowledge_policy",
     "staleness_sort_key",
 ]
 
@@ -117,19 +134,141 @@ def is_stale_dead_end(
     return recorded_fingerprint != current_fingerprint
 
 
+def normalize_negative_knowledge_policy(explicit: str | None) -> str:
+    """Return a validated negative-knowledge policy.
+
+    ``None`` or an empty value selects the product default.
+
+    Raises:
+        ValueError: when ``explicit`` is not one of
+            :data:`NEGATIVE_KNOWLEDGE_POLICIES`.
+    """
+    if explicit is None:
+        return DEFAULT_NEGATIVE_KNOWLEDGE_POLICY
+    value = explicit.strip().lower()
+    if not value:
+        return DEFAULT_NEGATIVE_KNOWLEDGE_POLICY
+    if value not in NEGATIVE_KNOWLEDGE_POLICIES:
+        allowed = ", ".join(NEGATIVE_KNOWLEDGE_POLICIES)
+        raise ValueError(
+            f"unknown negative-knowledge policy {explicit!r}; expected one of: {allowed}"
+        )
+    return value
+
+
+def normalize_dead_end_surface(explicit: str | None) -> str:
+    """Return a validated penalty surface name (defaults to warnings).
+
+    Raises:
+        ValueError: when ``explicit`` is not one of :data:`DEAD_END_SURFACES`.
+    """
+    if explicit is None:
+        return DEAD_END_SURFACE_WARNING
+    value = explicit.strip().lower()
+    if not value:
+        return DEAD_END_SURFACE_WARNING
+    if value not in DEAD_END_SURFACES:
+        allowed = ", ".join(DEAD_END_SURFACES)
+        raise ValueError(f"unknown dead-end surface {explicit!r}; expected one of: {allowed}")
+    return value
+
+
+def dead_end_confirmed_at(recorded_at: int, revalidated_at: int) -> int:
+    """Return when a dead end was last confirmed.
+
+    A revalidation is a newer confirmation than the original recording, so the
+    most recent of the two timestamps wins. Both may be zero for legacy rows.
+    """
+    return max(int(recorded_at), int(revalidated_at))
+
+
+def evidence_decay_factor(age_ms: int) -> float:
+    """Return the evidence-decay multiplier for an age in milliseconds.
+
+    The factor halves every :data:`EVIDENCE_DECAY_HALF_LIFE_MS` and never drops
+    below :data:`EVIDENCE_DECAY_FLOOR`, so old knowledge warns forever instead
+    of silently disappearing. A non-positive age means just confirmed: 1.0.
+    """
+    if age_ms <= 0:
+        return 1.0
+    halvings = float(age_ms) / float(EVIDENCE_DECAY_HALF_LIFE_MS)
+    decayed: float = 0.5**halvings
+    return max(EVIDENCE_DECAY_FLOOR, decayed)
+
+
 def effective_dead_end_penalty(
     penalty: float,
     dead_end_class: str,
     stale: bool,
+    *,
+    policy: str = DEFAULT_NEGATIVE_KNOWLEDGE_POLICY,
+    surface: str = DEAD_END_SURFACE_WARNING,
+    age_ms: int = 0,
 ) -> float:
-    """Return the penalty a dead end contributes when it is surfaced.
+    """Return the penalty a dead end contributes on one surface.
 
-    A stale environmental dead end keeps only :data:`STALE_PENALTY_FACTOR` of
-    its stored penalty; durable and fresh dead ends keep the full weight.
+    Every policy protects durable dead ends: they are a safety truth and keep
+    the full weight. For environmental dead ends:
+
+    * ``baseline`` -- the warning surface halves a stale penalty; activation
+      keeps the raw weight (the current behaviour).
+    * ``stale_aware`` -- both surfaces halve a stale penalty.
+    * ``evidence_decay`` -- the penalty is multiplied by the staleness factor
+      and by :func:`evidence_decay_factor` of ``age_ms``, floored at
+      :data:`EVIDENCE_DECAY_FLOOR`.
+    * ``class_ttl`` -- both surfaces behave like ``stale_aware``; the TTL only
+      changes which dead ends revalidation selects.
     """
-    if stale and dead_end_class == DEAD_END_CLASS_ENVIRONMENTAL:
-        return float(penalty) * STALE_PENALTY_FACTOR
-    return float(penalty)
+    resolved_policy = normalize_negative_knowledge_policy(policy)
+    resolved_surface = normalize_dead_end_surface(surface)
+    raw = float(penalty)
+    environmental = dead_end_class == DEAD_END_CLASS_ENVIRONMENTAL
+    if not environmental:
+        return raw
+
+    if resolved_policy == NEGATIVE_KNOWLEDGE_POLICY_BASELINE:
+        if resolved_surface == DEAD_END_SURFACE_ACTIVATION:
+            return raw
+        return raw * STALE_PENALTY_FACTOR if stale else raw
+
+    if resolved_policy in (
+        NEGATIVE_KNOWLEDGE_POLICY_STALE_AWARE,
+        NEGATIVE_KNOWLEDGE_POLICY_CLASS_TTL,
+    ):
+        return raw * STALE_PENALTY_FACTOR if stale else raw
+
+    # evidence_decay
+    factor = evidence_decay_factor(age_ms)
+    if stale:
+        factor *= STALE_PENALTY_FACTOR
+    return raw * max(EVIDENCE_DECAY_FLOOR, factor)
+
+
+def dead_end_needs_revalidation(
+    dead_end_class: str,
+    recorded_fingerprint: str,
+    current_fingerprint: str,
+    *,
+    policy: str = DEFAULT_NEGATIVE_KNOWLEDGE_POLICY,
+    recorded_at: int = 0,
+    revalidated_at: int = 0,
+    now_ms: int = 0,
+) -> bool:
+    """Return whether a dead end is due for revalidation under a policy.
+
+    Durable dead ends never are. Environmental dead ends are due when stale;
+    ``class_ttl`` additionally makes them due once
+    :data:`ENVIRONMENTAL_REVALIDATION_TTL_MS` passed since the last
+    confirmation, even if the fingerprint did not change.
+    """
+    if dead_end_class != DEAD_END_CLASS_ENVIRONMENTAL:
+        return False
+    if is_stale_dead_end(dead_end_class, recorded_fingerprint, current_fingerprint):
+        return True
+    if normalize_negative_knowledge_policy(policy) == NEGATIVE_KNOWLEDGE_POLICY_CLASS_TTL:
+        confirmed = dead_end_confirmed_at(recorded_at, revalidated_at)
+        return int(now_ms) - confirmed >= ENVIRONMENTAL_REVALIDATION_TTL_MS
+    return False
 
 
 def staleness_sort_key(entry: Mapping[str, Any]) -> tuple[int, int, int, str]:
@@ -173,7 +312,7 @@ class DeadEndGraphMixin(GraphPrimitives):
             SET c.dead_end_class = $dead_end_class,
                 c.environment_fingerprint = $environment_fingerprint,
                 c.revalidated_at = CASE
-                    WHEN $revalidated_at <> 0 THEN $revalidated_at
+                    WHEN $revalidated_at <> 0 THEN CAST($revalidated_at AS INT64)
                     ELSE coalesce(c.revalidated_at, 0)
                 END
             """,
@@ -216,9 +355,21 @@ class DeadEndGraphMixin(GraphPrimitives):
         ]
 
     def fetch_dead_end_environments(
-        self, current_fingerprint: str
+        self,
+        current_fingerprint: str,
+        *,
+        policy: str = DEFAULT_NEGATIVE_KNOWLEDGE_POLICY,
+        now_ms: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Return every dead end annotated with staleness and effective penalty."""
+        """Return every dead end annotated with staleness and effective penalty.
+
+        ``policy`` selects which negative-knowledge design computes the
+        effective penalty and the revalidation urgency; the default is the
+        evaluated product policy. ``now_ms`` is injectable so age-dependent
+        policies stay deterministic in tests.
+        """
+        resolved_policy = normalize_negative_knowledge_policy(policy)
+        now = self._now_ms() if now_ms is None else int(now_ms)
         entries = self._fetch_dead_end_environments()
         for entry in entries:
             stale = is_stale_dead_end(
@@ -226,9 +377,28 @@ class DeadEndGraphMixin(GraphPrimitives):
                 entry["environment_fingerprint"],
                 current_fingerprint,
             )
+            confirmed = dead_end_confirmed_at(
+                entry["recorded_at"], entry["revalidated_at"]
+            )
+            age_ms = max(0, now - confirmed)
             entry["stale"] = stale
+            entry["age_ms"] = age_ms
             entry["effective_penalty_weight"] = effective_dead_end_penalty(
-                entry["penalty_weight"], entry["dead_end_class"], stale
+                entry["penalty_weight"],
+                entry["dead_end_class"],
+                stale,
+                policy=resolved_policy,
+                surface=DEAD_END_SURFACE_WARNING,
+                age_ms=age_ms,
+            )
+            entry["needs_revalidation"] = dead_end_needs_revalidation(
+                entry["dead_end_class"],
+                entry["environment_fingerprint"],
+                current_fingerprint,
+                policy=resolved_policy,
+                recorded_at=entry["recorded_at"],
+                revalidated_at=entry["revalidated_at"],
+                now_ms=now,
             )
         entries.sort(key=staleness_sort_key)
         return entries
@@ -277,6 +447,8 @@ class DeadEndGraphMixin(GraphPrimitives):
         limit: int = 10,
         verifier: Callable[[Mapping[str, Any]], bool] | None = None,
         reconcile: Callable[[str], Mapping[str, Any] | None] | None = None,
+        policy: str = DEFAULT_NEGATIVE_KNOWLEDGE_POLICY,
+        now_ms: int | None = None,
     ) -> dict[str, Any]:
         """Re-check at most ``limit`` stale environmental dead ends.
 
@@ -291,24 +463,35 @@ class DeadEndGraphMixin(GraphPrimitives):
 
         Durable dead ends are never selected, so they can never be downgraded.
         The operation is bounded by ``limit`` and returns a small report.
+        ``policy`` selects the candidate set: every policy revalidates stale
+        environmental dead ends, and ``class_ttl`` also revalidates the ones
+        whose confirmation is older than the TTL.
         """
+        resolved_policy = normalize_negative_knowledge_policy(policy)
         durable = sum(
             1
             for entry in self._fetch_dead_end_environments()
             if entry["dead_end_class"] == DEAD_END_CLASS_DURABLE
         )
-        candidates = self.fetch_stale_environmental_dead_ends(
-            current_fingerprint, limit=limit
-        )
+        candidates = [
+            entry
+            for entry in self.fetch_dead_end_environments(
+                current_fingerprint, policy=resolved_policy, now_ms=now_ms
+            )
+            if entry["needs_revalidation"]
+        ]
+        if limit > 0:
+            candidates = candidates[:limit]
         report: dict[str, Any] = {
             "current_fingerprint": current_fingerprint,
+            "policy": resolved_policy,
             "limit": int(limit),
             "examined": len(candidates),
             "revalidated": 0,
             "superseded": 0,
             "protected": durable,
         }
-        timestamp = self._now_ms()
+        timestamp = self._now_ms() if now_ms is None else int(now_ms)
         for entry in candidates:
             concept_id = str(entry["concept_id"])
             verified = bool(verifier(entry)) if verifier is not None else False
