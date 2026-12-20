@@ -7,6 +7,8 @@ import re
 import unicodedata
 from typing import Any, Final, Sequence
 
+from inference.config import environment_fingerprint
+from storage.graph.dead_ends import classify_dead_end
 from storage.graph.penalty import reinforced_penalty
 
 logger = logging.getLogger("synap.mcp.record_dead_end")
@@ -101,8 +103,17 @@ def record_dead_end(
     session: Any | None = None,
     universe_id: str = "univ-default",
     trigger_keywords: Sequence[str] | str | None = None,
+    dead_end_class: str | None = None,
 ) -> dict[str, Any]:
-    """Persist a disproven path, antipattern or prohibited library into the cognitive graph."""
+    """Persist a disproven path, antipattern or prohibited library into the cognitive graph.
+
+    ``dead_end_class`` overrides the automatic classification. Without it, a
+    rationale that names a logical/safety hazard is ``durable`` and anything
+    else defaults to ``environmental`` (see
+    :func:`storage.graph.dead_ends.classify_dead_end`). The environment
+    fingerprint that learned the dead end is recorded with it, so a later
+    runtime can tell whether it still applies.
+    """
     clean_name = concept_name.strip()
     clean_rationale = rationale.strip()
     if not clean_name:
@@ -110,6 +121,13 @@ def record_dead_end(
     if not clean_rationale:
         return {"status": "error", "error": "rationale cannot be empty"}
 
+    try:
+        classification = classify_dead_end(
+            clean_rationale, concept_name=clean_name, explicit=dead_end_class
+        )
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
+    fingerprint = environment_fingerprint()
     penalty = reinforced_penalty(0.0, penalty_weight)
     concept_id = _slugify(clean_name)
     triggers = _extract_triggers(clean_name, clean_rationale, trigger_keywords)
@@ -126,6 +144,16 @@ def record_dead_end(
                     state="FAILED_DEAD_END",
                     penalty_weight=penalty,
                 )
+
+                # 1b. Record the environment that learned this dead end and its
+                # class, so a later runtime can tell whether it still applies.
+                annotate = getattr(session, "annotate_dead_end", None)
+                if callable(annotate):
+                    annotate(
+                        concept_id,
+                        dead_end_class=classification,
+                        environment_fingerprint=fingerprint,
+                    )
 
                 # 2. Topologically bridge related trigger concepts via CORRELATES_WITH edges
                 for trigger in triggers:
@@ -177,6 +205,8 @@ def record_dead_end(
                 "penalty_weight": penalty,
                 "universe_id": universe_id,
                 "triggers": triggers,
+                "dead_end_class": classification,
+                "environment_fingerprint": fingerprint,
                 "message": (
                     f"Dead-end '{clean_name}' successfully recorded and topologically "
                     f"bridged with triggers {triggers} across all universes."
@@ -199,6 +229,8 @@ def record_dead_end(
         "penalty_weight": penalty,
         "universe_id": universe_id,
         "triggers": triggers,
+        "dead_end_class": classification,
+        "environment_fingerprint": fingerprint,
         "message": f"Dead-end '{clean_name}' not persisted (session-less mode).",
         "error": "no active cognitive session: the dead-end was not persisted",
     }
@@ -243,6 +275,16 @@ RECORD_DEAD_END_SCHEMA: Final[dict[str, Any]] = {
                         "(e.g. ['serializar', 'serializacion', 'deserializacion', 'guardar objeto', 'unpickle']). "
                         "These terms form topological CORRELATES_WITH edges in the graph and vector associations, "
                         "ensuring questions about the problem domain immediately trigger warnings."
+                    ),
+                },
+                "dead_end_class": {
+                    "type": "string",
+                    "enum": ["durable", "environmental"],
+                    "description": (
+                        "Whether the dead end is a durable logical/safety truth ('durable', "
+                        "e.g. unsafe deserialization) or depends on the runtime that learned it "
+                        "('environmental', e.g. a tool that failed on one model version). "
+                        "Defaults to environmental unless the rationale names a safety hazard."
                     ),
                 },
             },

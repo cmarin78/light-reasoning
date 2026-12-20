@@ -8,7 +8,10 @@ use from any layer (inference, gateway, reasoning, mcp, pipeline, core).
 
 from __future__ import annotations
 
+import hashlib
 import os
+import platform
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
@@ -127,6 +130,65 @@ def search_provider_status() -> dict[str, object]:
 HARDWARE_GPU_LABEL: Final[str] = _env("SYNAP_HARDWARE_GPU_LABEL", "GPU Master")
 HARDWARE_CPU_LABEL: Final[str] = _env("SYNAP_HARDWARE_CPU_LABEL", "CPU Worker Pool")
 HARDWARE_RAM_LABEL: Final[str] = _env("SYNAP_HARDWARE_RAM_LABEL", "System RAM")
+
+
+#: Application version embedded in the environment fingerprint. The default is
+#: the package version; a deployment can pin the exact build it runs.
+APP_VERSION: Final[str] = _env("SYNAP_APP_VERSION", "0.1.0")
+
+#: Git commit of the running build, when the deployment knows it. Empty means
+#: unknown, which still yields a stable fingerprint.
+GIT_COMMIT: Final[str] = _env("SYNAP_GIT_COMMIT", "")
+
+#: Hardware/OS label of the runtime. Like the other HARDWARE_* labels it
+#: describes the deployment, never a measurement.
+HARDWARE_OS_LABEL: Final[str] = _env(
+    "SYNAP_HARDWARE_OS_LABEL", f"{platform.system()}-{platform.machine()}".strip("-")
+)
+
+#: Tool family the runtime exposes (for example ``kuzu``), when known.
+TOOL_FAMILY: Final[str] = _env("SYNAP_TOOL_FAMILY", "")
+
+#: Ordered components of the environment fingerprint. The order is part of the
+#: contract: it makes the serialisation canonical regardless of input order.
+ENVIRONMENT_FINGERPRINT_KEYS: Final[tuple[str, ...]] = (
+    "model",
+    "version",
+    "commit",
+    "hardware",
+    "os",
+    "tool_family",
+)
+
+
+def current_environment() -> dict[str, str]:
+    """Return the runtime environment components used by the fingerprint."""
+    return {
+        "model": MAIN_MODEL,
+        "version": APP_VERSION,
+        "commit": GIT_COMMIT,
+        "hardware": HARDWARE_GPU_LABEL,
+        "os": HARDWARE_OS_LABEL,
+        "tool_family": TOOL_FAMILY,
+    }
+
+
+def environment_fingerprint(env: Mapping[str, str] | None = None) -> str:
+    """Return a small deterministic fingerprint of a runtime environment.
+
+    It is a pure function of the supplied mapping (or of
+    :func:`current_environment` when none is given): the same components always
+    produce the same digest, and the mapping order never matters. Missing keys
+    count as empty, so a partially-known environment still yields a stable
+    value. The wall clock is deliberately ignored: running it twice in the same
+    environment is a no-op, which is what makes staleness comparable.
+    """
+    source = current_environment() if env is None else env
+    canonical = "\n".join(
+        f"{key}={str(source.get(key, '')).strip()}"
+        for key in ENVIRONMENT_FINGERPRINT_KEYS
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def resolve_state_dir() -> Path:

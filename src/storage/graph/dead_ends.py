@@ -1,16 +1,334 @@
-"""Dead-end aggregate: origins and enumeration of discarded branches."""
+"""Dead-end aggregate: origins, environment awareness and bounded revalidation.
+
+A dead end is negative knowledge: a branch that was already proven fatal. It is
+not always universal. A logical or safety truth (unsafe deserialization) holds
+in every environment, but a runtime failure (a tool that crashed on one model
+version) may stop applying once the environment changes. Every dead end
+therefore records the environment fingerprint that learned it and a class:
+
+* ``durable`` -- a logical/safety truth; always keeps its full penalty.
+* ``environmental`` -- runtime/version/tooling dependent; when the current
+  fingerprint differs from the recorded one it is *stale*: it still warns, at a
+  reduced penalty (:data:`STALE_PENALTY_FACTOR`), so it informs without
+  blocking.
+
+Revalidation is explicit and bounded. It never deletes a dead end: it either
+refreshes the recorded fingerprint (the dead end still holds in this
+environment) or, on verified success, hands the concept to the existing
+``SUPERSEDES`` reconciliation.
+"""
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+import unicodedata
+from collections.abc import Callable, Mapping
+from typing import Any, Final, Sequence
 
 from .base import GraphPrimitives
-from .constants import STATE_FAILED_DEAD_END
+from .constants import (
+    DEAD_END_CLASS_DURABLE,
+    DEAD_END_CLASS_ENVIRONMENTAL,
+    DEAD_END_CLASSES,
+    DEFAULT_DEAD_END_CLASS,
+    DURABLE_RATIONALE_HINTS,
+    STALE_PENALTY_FACTOR,
+    STATE_FAILED_DEAD_END,
+)
+
+__all__ = [
+    "DeadEndGraphMixin",
+    "classify_dead_end",
+    "effective_dead_end_penalty",
+    "is_stale_dead_end",
+    "normalize_dead_end_class",
+    "staleness_sort_key",
+]
+
+#: Columns that describe a dead end's environment. They are read together so a
+#: row shape stays in one place.
+_DEAD_END_ENV_COLUMNS: Final[str] = (
+    "coalesce(c.dead_end_class, ''), "
+    "coalesce(c.environment_fingerprint, ''), "
+    "coalesce(c.revalidated_at, 0), "
+    "coalesce(c.recorded_at, 0)"
+)
+
+
+def _fold(text: str) -> str:
+    """Lower-case and strip accents so hints match regardless of spelling."""
+    normalized = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in normalized if not unicodedata.combining(c)).lower()
+
+
+def normalize_dead_end_class(explicit: str | None) -> str | None:
+    """Return a validated class, or ``None`` when nothing was requested.
+
+    Raises:
+        ValueError: when ``explicit`` is not one of :data:`DEAD_END_CLASSES`.
+    """
+    if explicit is None:
+        return None
+    value = explicit.strip().lower()
+    if not value:
+        return None
+    if value not in DEAD_END_CLASSES:
+        allowed = ", ".join(DEAD_END_CLASSES)
+        raise ValueError(f"unknown dead-end class {explicit!r}; expected one of: {allowed}")
+    return value
+
+
+def classify_dead_end(
+    rationale: str,
+    *,
+    concept_name: str = "",
+    explicit: str | None = None,
+) -> str:
+    """Return the class of a dead end.
+
+    An explicit override always wins. Otherwise a rationale that names a
+    logical/safety hazard is durable, and anything unknown defaults to
+    environmental: a missing explanation is not evidence that a failure is
+    universal.
+    """
+    override = normalize_dead_end_class(explicit)
+    if override is not None:
+        return override
+    text = _fold(f"{concept_name} {rationale}")
+    if any(hint in text for hint in DURABLE_RATIONALE_HINTS):
+        return DEAD_END_CLASS_DURABLE
+    return DEFAULT_DEAD_END_CLASS
+
+
+def is_stale_dead_end(
+    dead_end_class: str,
+    recorded_fingerprint: str,
+    current_fingerprint: str,
+) -> bool:
+    """Return whether an environmental dead end was learned elsewhere.
+
+    Durable dead ends are never stale. An empty recorded fingerprint means the
+    dead end predates fingerprinting or has no environment: it is treated as
+    not stale so existing knowledge is never retroactively downgraded.
+    """
+    if dead_end_class != DEAD_END_CLASS_ENVIRONMENTAL:
+        return False
+    if not recorded_fingerprint or not current_fingerprint:
+        return False
+    return recorded_fingerprint != current_fingerprint
+
+
+def effective_dead_end_penalty(
+    penalty: float,
+    dead_end_class: str,
+    stale: bool,
+) -> float:
+    """Return the penalty a dead end contributes when it is surfaced.
+
+    A stale environmental dead end keeps only :data:`STALE_PENALTY_FACTOR` of
+    its stored penalty; durable and fresh dead ends keep the full weight.
+    """
+    if stale and dead_end_class == DEAD_END_CLASS_ENVIRONMENTAL:
+        return float(penalty) * STALE_PENALTY_FACTOR
+    return float(penalty)
+
+
+def staleness_sort_key(entry: Mapping[str, Any]) -> tuple[int, int, int, str]:
+    """Order dead ends by how much they need revalidation.
+
+    Stale first, then the ones never revalidated, then the oldest recorded, and
+    finally the id so the order is total and deterministic.
+    """
+    return (
+        0 if entry.get("stale") else 1,
+        int(entry.get("revalidated_at", 0)),
+        int(entry.get("recorded_at", 0)),
+        str(entry.get("concept_id", "")),
+    )
 
 
 class DeadEndGraphMixin(GraphPrimitives):
     """Dead ends methods of KuzuGraphEngine."""
 
+    # ------------------------------------------------------------------
+    # Environment metadata
+    # ------------------------------------------------------------------
+    def annotate_dead_end(
+        self,
+        concept_id: str,
+        *,
+        dead_end_class: str,
+        environment_fingerprint: str,
+        revalidated_at: int = 0,
+    ) -> bool:
+        """Record the class and environment fingerprint of a dead end.
+
+        The lifecycle state and the penalty are left untouched: this is
+        metadata, never a resurrection. ``revalidated_at`` is only advanced
+        when a non-zero value is supplied. Returns whether the concept exists.
+        """
+        resolved_class = normalize_dead_end_class(dead_end_class) or DEFAULT_DEAD_END_CLASS
+        self._execute(
+            """
+            MATCH (c:Concept {id: $concept_id})
+            SET c.dead_end_class = $dead_end_class,
+                c.environment_fingerprint = $environment_fingerprint,
+                c.revalidated_at = CASE
+                    WHEN $revalidated_at <> 0 THEN $revalidated_at
+                    ELSE coalesce(c.revalidated_at, 0)
+                END
+            """,
+            {
+                "concept_id": concept_id,
+                "dead_end_class": resolved_class,
+                "environment_fingerprint": environment_fingerprint,
+                "revalidated_at": int(revalidated_at),
+            },
+        )
+        return bool(
+            self._fetch(
+                "MATCH (c:Concept {id: $concept_id}) RETURN c.id",
+                {"concept_id": concept_id},
+            )
+        )
+
+    def _fetch_dead_end_environments(self) -> list[dict[str, Any]]:
+        """Return every dead end with its environment metadata."""
+        rows = self._fetch(
+            f"""
+            MATCH (c:Concept)
+            WHERE c.state = $state
+            RETURN c.id, c.name, coalesce(c.penalty_weight, 0.0),
+                   {_DEAD_END_ENV_COLUMNS}
+            """,
+            {"state": STATE_FAILED_DEAD_END},
+        )
+        return [
+            {
+                "concept_id": str(row[0]),
+                "concept_name": str(row[1]),
+                "penalty_weight": float(row[2] or 0.0),
+                "dead_end_class": str(row[3] or "") or DEFAULT_DEAD_END_CLASS,
+                "environment_fingerprint": str(row[4] or ""),
+                "revalidated_at": int(row[5] or 0),
+                "recorded_at": int(row[6] or 0),
+            }
+            for row in rows
+        ]
+
+    def fetch_dead_end_environments(
+        self, current_fingerprint: str
+    ) -> list[dict[str, Any]]:
+        """Return every dead end annotated with staleness and effective penalty."""
+        entries = self._fetch_dead_end_environments()
+        for entry in entries:
+            stale = is_stale_dead_end(
+                entry["dead_end_class"],
+                entry["environment_fingerprint"],
+                current_fingerprint,
+            )
+            entry["stale"] = stale
+            entry["effective_penalty_weight"] = effective_dead_end_penalty(
+                entry["penalty_weight"], entry["dead_end_class"], stale
+            )
+        entries.sort(key=staleness_sort_key)
+        return entries
+
+    def fetch_stale_environmental_dead_ends(
+        self, current_fingerprint: str, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Return the stalest environmental dead ends, most urgent first."""
+        stale = [
+            entry
+            for entry in self.fetch_dead_end_environments(current_fingerprint)
+            if entry["stale"]
+        ]
+        if limit is not None and limit > 0:
+            return stale[:limit]
+        return stale
+
+    def dead_end_environment_stats(self, current_fingerprint: str) -> dict[str, int]:
+        """Count dead ends by class, staleness, revalidation and supersession."""
+        entries = self.fetch_dead_end_environments(current_fingerprint)
+        superseded_rows = self._fetch(
+            "MATCH (:Decision)-[r:SUPERSEDES]->(:Decision) RETURN count(r)"
+        )
+        return {
+            "dead_ends": len(entries),
+            "durable": sum(
+                1 for entry in entries if entry["dead_end_class"] == DEAD_END_CLASS_DURABLE
+            ),
+            "environmental": sum(
+                1
+                for entry in entries
+                if entry["dead_end_class"] == DEAD_END_CLASS_ENVIRONMENTAL
+            ),
+            "stale": sum(1 for entry in entries if entry["stale"]),
+            "revalidated": sum(1 for entry in entries if entry["revalidated_at"] > 0),
+            "superseded": int(superseded_rows[0][0]) if superseded_rows else 0,
+        }
+
+    # ------------------------------------------------------------------
+    # Bounded revalidation
+    # ------------------------------------------------------------------
+    def revalidate_dead_ends(
+        self,
+        current_fingerprint: str,
+        *,
+        limit: int = 10,
+        verifier: Callable[[Mapping[str, Any]], bool] | None = None,
+        reconcile: Callable[[str], Mapping[str, Any] | None] | None = None,
+    ) -> dict[str, Any]:
+        """Re-check at most ``limit`` stale environmental dead ends.
+
+        For each selected dead end:
+
+        * ``verifier`` (when given) gets the entry and may prove the path now
+          succeeds. A verified success is handed to ``reconcile`` -- the
+          existing ``SUPERSEDES`` arbitration -- and never deleted here.
+        * otherwise the recorded fingerprint is refreshed to the current one
+          (``revalidated_at`` is stamped), so the dead end stops being stale
+          but stays a dead end with its state and penalty intact.
+
+        Durable dead ends are never selected, so they can never be downgraded.
+        The operation is bounded by ``limit`` and returns a small report.
+        """
+        durable = sum(
+            1
+            for entry in self._fetch_dead_end_environments()
+            if entry["dead_end_class"] == DEAD_END_CLASS_DURABLE
+        )
+        candidates = self.fetch_stale_environmental_dead_ends(
+            current_fingerprint, limit=limit
+        )
+        report: dict[str, Any] = {
+            "current_fingerprint": current_fingerprint,
+            "limit": int(limit),
+            "examined": len(candidates),
+            "revalidated": 0,
+            "superseded": 0,
+            "protected": durable,
+        }
+        timestamp = self._now_ms()
+        for entry in candidates:
+            concept_id = str(entry["concept_id"])
+            verified = bool(verifier(entry)) if verifier is not None else False
+            if verified and reconcile is not None:
+                resolution = reconcile(concept_id)
+                if resolution:
+                    report["superseded"] += 1
+                    continue
+            self.annotate_dead_end(
+                concept_id,
+                dead_end_class=str(entry["dead_end_class"]),
+                environment_fingerprint=current_fingerprint,
+                revalidated_at=timestamp,
+            )
+            report["revalidated"] += 1
+        return report
+
+    # ------------------------------------------------------------------
+    # Origins
+    # ------------------------------------------------------------------
     def fetch_dead_end_origins(
         self,
         concept_ids: Sequence[str],
@@ -18,25 +336,38 @@ class DeadEndGraphMixin(GraphPrimitives):
         """Return the failure provenance of the dead-end concepts.
 
         Each entry describes the universe that proved the path fatal, the
-        rationale of the rejected decision and the applied penalty. The dead
-        ends are resolved first and their provenance second, so the rel
-        tables are only joined for the concepts that actually failed.
+        rationale of the rejected decision, the applied penalty and the
+        environment that learned it (class, fingerprint and last
+        revalidation). Staleness itself is judged by the consumer that knows the
+        current runtime, because the storage layer must not depend on the
+        inference configuration that computes it. The dead ends are resolved
+        first and their provenance second, so the rel tables are only joined
+        for the concepts that actually failed.
         """
         if not concept_ids:
             return []
         dead_ends = self._fetch(
-            """
+            f"""
             MATCH (c:Concept)
             WHERE c.id IN $ids AND c.state = $dead_end_state
-            RETURN c.id, c.name, c.penalty_weight
+            RETURN c.id, c.name, coalesce(c.penalty_weight, 0.0),
+                   {_DEAD_END_ENV_COLUMNS}
             """,
-            {"ids": list(concept_ids), "dead_end_state": "FAILED_DEAD_END"},
+            {"ids": list(concept_ids), "dead_end_state": STATE_FAILED_DEAD_END},
         )
         if not dead_ends:
             return []
         dead_ids = [str(row[0]) for row in dead_ends]
         names = {str(row[0]): str(row[1]) for row in dead_ends}
         penalties = {str(row[0]): float(row[2] or 0.0) for row in dead_ends}
+        environments: dict[str, dict[str, Any]] = {}
+        for row in dead_ends:
+            concept_id = str(row[0])
+            environments[concept_id] = {
+                "dead_end_class": str(row[3] or "") or DEFAULT_DEAD_END_CLASS,
+                "environment_fingerprint": str(row[4] or ""),
+                "revalidated_at": int(row[5] or 0),
+            }
 
         rows = self._fetch(
             """
@@ -60,6 +391,7 @@ class DeadEndGraphMixin(GraphPrimitives):
                     "rationale": str(row[3]),
                     "penalty_weight": penalties.get(concept_id, 0.0),
                     "outcome_status": "FAILED_DEAD_END",
+                    **environments.get(concept_id, {}),
                 }
             )
         for dead_id in dead_ids:
@@ -73,6 +405,7 @@ class DeadEndGraphMixin(GraphPrimitives):
                         "rationale": "Prohibited antipattern or security hazard.",
                         "penalty_weight": penalties.get(dead_id, 2.0),
                         "outcome_status": "FAILED_DEAD_END",
+                        **environments.get(dead_id, {}),
                     }
                 )
         return origins

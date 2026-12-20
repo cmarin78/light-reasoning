@@ -20,6 +20,8 @@ import unicodedata
 from typing import Any, Final, Mapping
 
 from retrieval.text import STOPWORDS
+from inference.config import environment_fingerprint
+from storage.graph.dead_ends import effective_dead_end_penalty, is_stale_dead_end
 from storage.graph.penalty import reinforced_penalty
 from storage.ports import GraphStore
 
@@ -210,6 +212,7 @@ class DeadEndPropagator:
                     bridged.add(neighbour)
 
         origins = self.kuzu_engine.fetch_dead_end_origins(candidates)
+        current_fingerprint = environment_fingerprint()
         warnings: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         for origin in origins:
@@ -217,13 +220,22 @@ class DeadEndPropagator:
             cross_universe = origin_universe != target_universe_id
             if not cross_universe and not include_local:
                 continue
+            raw_penalty = float(origin["penalty_weight"])
+            # A stale environmental dead end still warns, at a reduced penalty,
+            # so it informs without blocking. Durable dead ends keep full weight.
+            dead_end_class = str(origin.get("dead_end_class", "environmental"))
+            stale = is_stale_dead_end(
+                dead_end_class,
+                str(origin.get("environment_fingerprint", "")),
+                current_fingerprint,
+            )
+            effective_penalty = effective_dead_end_penalty(
+                raw_penalty, dead_end_class, stale
+            )
             # A dead end without penalty carries no negative evidence: it is
             # informative only when the user explicitly names it, never when it
             # merely sits near the query in the embedding space.
-            if (
-                float(origin["penalty_weight"]) <= 0.0
-                and str(origin["concept_id"]) not in explicit_hits
-            ):
+            if raw_penalty <= 0.0 and str(origin["concept_id"]) not in explicit_hits:
                 continue
             # An embedding-only match is recall, not evidence: it is accepted
             # only when it is explicitly named, reached through a trigger
@@ -248,7 +260,13 @@ class DeadEndPropagator:
                     "concept_name": str(origin["concept_name"]),
                     "origin_universe_id": origin_universe,
                     "outcome_status": str(origin["outcome_status"]),
-                    "penalty_weight": float(origin["penalty_weight"]),
+                    "penalty_weight": effective_penalty,
+                    "recorded_penalty_weight": raw_penalty,
+                    "stale": stale,
+                    "dead_end_class": dead_end_class,
+                    "environment_fingerprint": str(
+                        origin.get("environment_fingerprint", "")
+                    ),
                     "summary": str(origin["summary"]),
                     "rationale": str(origin["rationale"]),
                     "cross_universe": cross_universe,
@@ -283,6 +301,17 @@ class DeadEndPropagator:
                 f"- **Outcome Status:** `{warning['outcome_status']}` "
                 f"(Penalty: {float(warning['penalty_weight']):.2f})"
             )
+            if warning.get("stale"):
+                lines.append(
+                    "- **Environment:** stale — learned in another runtime "
+                    f"(`{warning.get('environment_fingerprint', '')}`), so its "
+                    "penalty is reduced. Re-check it before trusting it fully."
+                )
+            elif warning.get("dead_end_class") == "durable":
+                lines.append(
+                    "- **Environment:** durable — a logical/safety truth that "
+                    "holds in every runtime."
+                )
             lines.append(
                 f"- **Verified Rationale:** {warning['rationale']} "
                 "Do not propose or re-attempt."

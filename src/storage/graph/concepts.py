@@ -524,7 +524,9 @@ class ConceptGraphMixin(BulkGraphMixin):
             MATCH (c:Concept {id: $id})
             RETURN c.id, c.name, c.domain, c.state,
                    coalesce(c.penalty_weight, 0.0), coalesce(c.activation_score, 0.0),
-                   coalesce(c.valid_from, 0), coalesce(c.valid_until, 0), coalesce(c.recorded_at, 0)
+                   coalesce(c.valid_from, 0), coalesce(c.valid_until, 0), coalesce(c.recorded_at, 0),
+                   coalesce(c.dead_end_class, ''), coalesce(c.environment_fingerprint, ''),
+                   coalesce(c.revalidated_at, 0)
             """,
             {"id": concept_id},
         )
@@ -541,6 +543,9 @@ class ConceptGraphMixin(BulkGraphMixin):
             "valid_from": int(row[6]) if row[6] is not None else 0,
             "valid_until": int(row[7]) if row[7] is not None else 0,
             "recorded_at": int(row[8]) if row[8] is not None else 0,
+            "dead_end_class": str(row[9]) if row[9] is not None else "",
+            "environment_fingerprint": str(row[10]) if row[10] is not None else "",
+            "revalidated_at": int(row[11]) if row[11] is not None else 0,
         }
 
     def fetch_concepts(self, limit: int = 50) -> list[dict[str, Any]]:

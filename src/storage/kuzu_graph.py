@@ -111,6 +111,9 @@ SCHEMA_DDL: Final[tuple[str, ...]] = (
         valid_from INT64,
         valid_until INT64,
         recorded_at INT64,
+        dead_end_class STRING,
+        environment_fingerprint STRING,
+        revalidated_at INT64,
         PRIMARY KEY (id)
     )
     """,
@@ -373,6 +376,7 @@ class KuzuGraphEngine(
             )
         self._migrate_activates_pairs()
         self._migrate_bitemporal_columns()
+        self._migrate_negative_knowledge_columns()
 
     def _migrate_bitemporal_columns(self) -> None:
         """Ensure bi-temporal columns exist on existing Concept and Decision tables."""
@@ -385,6 +389,26 @@ class KuzuGraphEngine(
                         self._conn.execute(f"ALTER TABLE {table} ADD {col} INT64 DEFAULT 0")
                     except Exception:
                         pass
+
+    def _migrate_negative_knowledge_columns(self) -> None:
+        """Ensure the dead-end environment columns exist on an existing Concept table.
+
+        Kùzu is schema-full, so a database created before negative knowledge
+        became environment-aware needs an explicit ``ALTER TABLE`` per column,
+        exactly like the bi-temporal migration above.
+        """
+        for col, ddl_type in (
+            ("dead_end_class", "STRING DEFAULT ''"),
+            ("environment_fingerprint", "STRING DEFAULT ''"),
+            ("revalidated_at", "INT64 DEFAULT 0"),
+        ):
+            try:
+                self._conn.execute(f"MATCH (n:Concept) RETURN n.{col} LIMIT 1")
+            except Exception:
+                try:
+                    self._conn.execute(f"ALTER TABLE Concept ADD {col} {ddl_type}")
+                except Exception:
+                    pass
 
     def _migrate_activates_pairs(self) -> None:
         """Add the ``Universe -> Concept`` pair to an existing ACTIVATES table.

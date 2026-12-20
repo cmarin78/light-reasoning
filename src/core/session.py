@@ -675,6 +675,30 @@ class ChatSession:
         )
         return str(res.get("concept_id", name))
 
+    def annotate_dead_end(
+        self,
+        concept_id: str,
+        *,
+        dead_end_class: str,
+        environment_fingerprint: str,
+        revalidated_at: int = 0,
+    ) -> bool:
+        """Record a dead end's class and environment fingerprint.
+
+        ``self.graph`` is a :class:`GraphStore` port, but the running adapter is
+        the Kùzu engine that owns the environment columns; the port keeps its
+        minimal surface and the concrete capability is used only here.
+        """
+        graph = self.graph
+        if isinstance(graph, KuzuGraphEngine):
+            return graph.annotate_dead_end(
+                concept_id,
+                dead_end_class=dead_end_class,
+                environment_fingerprint=environment_fingerprint,
+                revalidated_at=revalidated_at,
+            )
+        return False
+
     # ------------------------------------------------------------------
     # Construction helpers
     # ------------------------------------------------------------------

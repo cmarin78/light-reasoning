@@ -52,11 +52,14 @@ def _dead_end_entries(graph: KuzuGraphEngine) -> list[dict[str, Any]]:
     return entries
 
 def graph(
-    action: str = typer.Argument("stats", help="stats | dead-ends | audit | history"),
+    action: str = typer.Argument(
+        "stats", help="stats | dead-ends | audit | history | revalidate"
+    ),
     domain: str = typer.Option("", help="Restrict the statistics to a domain."),
     universe_id: str = typer.Option("", help="Optional universe filter for audit/history."),
     valid_at_ms: int = typer.Option(0, help="Valid-time epoch ms for bi-temporal history (0 = now)."),
     recorded_at_ms: int = typer.Option(0, help="Recorded-at epoch ms for bi-temporal history (0 = now)."),
+    limit: int = typer.Option(10, help="Maximum dead ends to revalidate."),
     db_path: str = typer.Option(DEFAULT_DB_PATH, help="KùzuDB database path."),
 ) -> None:
     """Inspect, audit, or time-travel the reasoning graph."""
@@ -98,6 +101,9 @@ def graph(
                 recorded_at_ms or None,
                 console,
             )
+            return
+        if normalised == "revalidate":
+            _graph_revalidate(engine, limit, console)
             return
         console.print(Text(f"unknown action: {action}", style="red"))
         raise typer.Exit(code=2)
@@ -205,6 +211,30 @@ def _graph_history(
     )
     _render_history_table(snapshot, console, via_gateway=False)
 
+def _graph_revalidate(engine: KuzuGraphEngine, limit: int, console: Console) -> None:
+    """Re-check a bounded batch of stale environmental dead ends.
+
+    No tool is executed here: the command refreshes the environment fingerprint
+    of the selected dead ends so they stop being stale. A caller that can prove
+    a path now succeeds uses :meth:`KuzuGraphEngine.revalidate_dead_ends` with
+    the ``SUPERSEDES`` reconciliation instead.
+    """
+    from inference.config import environment_fingerprint
+
+    fingerprint = environment_fingerprint()
+    report = engine.revalidate_dead_ends(fingerprint, limit=limit)
+    table = Table(title="Dead-end revalidation", header_style="bold red", expand=False)
+    table.add_column("Metric", style="bold")
+    table.add_column("Value", justify="right")
+    table.add_row("Environment fingerprint", fingerprint)
+    table.add_row("Limit", str(report["limit"]))
+    table.add_row("Examined", str(report["examined"]))
+    table.add_row("Revalidated", str(report["revalidated"]))
+    table.add_row("Superseded", str(report["superseded"]))
+    table.add_row("Protected (durable)", str(report["protected"]))
+    console.print(table)
+
+
 def _render_history_table(
     snapshot: dict[str, Any],
     console: Console,
@@ -299,6 +329,9 @@ def _graph_stats(engine: KuzuGraphEngine, domain: str, console: Console) -> None
     events = engine.count_rows("EpisodicEvent")
     decisions = engine.count_rows("Decision")
     dead_ends = len(_dead_end_entries(engine))
+    from inference.config import environment_fingerprint
+
+    environment = engine.dead_end_environment_stats(environment_fingerprint())
 
     table = Table(title="Synap graph", header_style="bold cyan", expand=False)
     table.add_column("Metric", style="bold")
@@ -307,6 +340,9 @@ def _graph_stats(engine: KuzuGraphEngine, domain: str, console: Console) -> None
     table.add_row("Correlation edges", str(edges))
     table.add_row("Active universes", str(universes))
     table.add_row("Known dead ends", str(dead_ends))
+    table.add_row("Stale dead ends", str(environment["stale"]))
+    table.add_row("Revalidated dead ends", str(environment["revalidated"]))
+    table.add_row("Superseded dead ends", str(environment["superseded"]))
     table.add_row("Episodic events", str(events))
     table.add_row("Decisions", str(decisions))
     if domain:

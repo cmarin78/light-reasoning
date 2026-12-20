@@ -144,6 +144,18 @@ def test_cli_graph_stats_and_dead_ends(workdir: str) -> None:
     check("Correlation edges" in result.output, "graph stats must report the edge count")
     check("Active universes" in result.output, "graph stats must report the universes")
     check("Known dead ends" in result.output, "graph stats must report the dead ends")
+    check(
+        "Stale dead ends" in result.output,
+        "graph stats must report the stale dead ends",
+    )
+    check(
+        "Revalidated dead ends" in result.output,
+        "graph stats must report the revalidated dead ends",
+    )
+    check(
+        "Superseded dead ends" in result.output,
+        "graph stats must report the superseded dead ends",
+    )
 
     scoped = runner.invoke(
         app, ["graph", "stats", "--domain", "engineering", "--db-path", paths["db"]]
@@ -157,6 +169,19 @@ def test_cli_graph_stats_and_dead_ends(workdir: str) -> None:
         "no dead ends recorded" in dead_ends.output or "Known dead ends" in dead_ends.output,
         "graph dead-ends must render either the empty state or the table",
     )
+
+    revalidated = runner.invoke(
+        app, ["graph", "revalidate", "--limit", "3", "--db-path", paths["db"]]
+    )
+    check(
+        revalidated.exit_code == 0,
+        f"graph revalidate exited with {revalidated.exit_code}: {revalidated.output}",
+    )
+    check(
+        "Dead-end revalidation" in revalidated.output,
+        "graph revalidate must render its report table",
+    )
+    check("Limit" in revalidated.output, "the report must honour the bounded limit")
 
 
 def test_cli_server_status(workdir: str) -> None:

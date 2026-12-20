@@ -20,7 +20,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from multiverse.conflict_arbitration import EvidenceTier  # noqa: E402
 from multiverse.cross_universe_bridge import canonical_key  # noqa: E402
 from multiverse.engine import MultiverseEngine  # noqa: E402
+from inference.config import (  # noqa: E402
+    ENVIRONMENT_FINGERPRINT_KEYS,
+    environment_fingerprint,
+)
 from reasoning.post_mortem_consolidator import PostMortemConsolidator  # noqa: E402
+from storage.graph.dead_ends import classify_dead_end  # noqa: E402
 from storage.episodic_log import EpisodicWAL  # noqa: E402
 from storage.kuzu_graph import (  # noqa: E402
     STATE_FAILED_DEAD_END,
@@ -574,8 +579,269 @@ def test_contradicting_universes_reconcile_into_a_superseding_state(
 
 
 # ----------------------------------------------------------------------
-# Post-mortem over the full WAL trajectory
+# Environment-aware negative knowledge
 # ----------------------------------------------------------------------
+def test_environment_fingerprint_is_deterministic() -> None:
+    """The fingerprint is a pure, order-independent function of its mapping."""
+    base = {key: f"value-{key}" for key in ENVIRONMENT_FINGERPRINT_KEYS}
+    reordered = dict(reversed(list(base.items())))
+    fingerprint = environment_fingerprint(base)
+    check(
+        fingerprint == environment_fingerprint(reordered),
+        "the mapping order must not change the fingerprint",
+    )
+    check(len(fingerprint) == 16, "the fingerprint is a short fixed-width digest")
+    changed = dict(base)
+    changed["model"] = "another-model"
+    check(
+        fingerprint != environment_fingerprint(changed),
+        "a different model must produce a different fingerprint",
+    )
+    partial = {"model": "m"}
+    check(
+        environment_fingerprint(partial) == environment_fingerprint(dict(partial)),
+        "a partial environment must still be stable",
+    )
+
+
+def test_dead_end_classification_defaults_and_override() -> None:
+    """Unknown rationale defaults to environmental; safety truths are durable."""
+    check(
+        classify_dead_end("the tool crashed on this GPU driver") == "environmental",
+        "unknown rationale must default to environmental",
+    )
+    check(
+        classify_dead_end("unsafe deserialization of untrusted pickle") == "durable",
+        "a safety hazard must be durable",
+    )
+    check(
+        classify_dead_end("the tool crashed", explicit="durable") == "durable",
+        "an explicit override must win over the heuristic",
+    )
+    check(
+        classify_dead_end("unsafe deserialization", explicit="environmental")
+        == "environmental",
+        "an explicit override must be able to downgrade a heuristic match",
+    )
+    try:
+        classify_dead_end("anything", explicit="unknown-class")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown class must be rejected")
+
+
+def test_stale_environmental_dead_end_reduces_penalty(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    """A dead end learned in another runtime warns at a reduced penalty."""
+    engine.start_session("univ-env-alpha", "Env Alpha")
+    engine.start_session("univ-env-beta", "Env Beta")
+    concept_id = "tool_workspace_query_old_runtime"
+    graph.upsert_concept(
+        concept_id,
+        "workspace_query failed on the old runtime",
+        "tool_failure",
+        STATE_FAILED_DEAD_END,
+        penalty_weight=2.0,
+    )
+    engine.record_failure(
+        "univ-env-alpha",
+        concept_id,
+        "Tool workspace_query failed",
+        "version-specific crash of the tool",
+        penalty_weight=2.0,
+    )
+    graph.annotate_dead_end(
+        concept_id,
+        dead_end_class="environmental",
+        environment_fingerprint="recorded-elsewhere",
+    )
+
+    transfer = engine.transfer_context("univ-env-beta", [concept_id])
+    check(len(transfer.warnings) == 1, "the stale dead end must still warn")
+    warning = transfer.warnings[0]
+    check(warning["stale"] is True, "a differing fingerprint must mark it stale")
+    check(
+        abs(float(warning["penalty_weight"]) - 1.0) < 1e-9,
+        "the stale penalty must be halved",
+    )
+    check(
+        abs(float(warning["recorded_penalty_weight"]) - 2.0) < 1e-9,
+        "the recorded penalty must remain visible",
+    )
+    check(
+        "stale" in transfer.warning_block.lower(),
+        "the warning block must explain the stale environment",
+    )
+
+
+def test_durable_dead_end_keeps_full_weight(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    """A durable dead end is never downgraded when the fingerprint changes."""
+    engine.start_session("univ-dur-alpha", "Dur Alpha")
+    engine.start_session("univ-dur-beta", "Dur Beta")
+    concept_id = "unsafe_deserialization"
+    graph.upsert_concept(
+        concept_id,
+        "unsafe deserialization",
+        "security",
+        STATE_FAILED_DEAD_END,
+        penalty_weight=3.0,
+    )
+    engine.record_failure(
+        "univ-dur-alpha",
+        concept_id,
+        "Deserialize untrusted input",
+        "unsafe deserialization enables remote code execution",
+        penalty_weight=3.0,
+    )
+    graph.annotate_dead_end(
+        concept_id,
+        dead_end_class="durable",
+        environment_fingerprint="recorded-elsewhere",
+    )
+
+    transfer = engine.transfer_context("univ-dur-beta", [concept_id])
+    check(len(transfer.warnings) == 1, "the durable dead end must warn")
+    warning = transfer.warnings[0]
+    check(warning["stale"] is False, "a durable dead end is never stale")
+    check(
+        abs(float(warning["penalty_weight"]) - 3.0) < 1e-9,
+        "a durable dead end keeps its full penalty",
+    )
+
+
+def test_bounded_revalidation_protects_durable_dead_ends(
+    graph: KuzuGraphEngine,
+    engine: MultiverseEngine,
+) -> None:
+    """Revalidation is bounded, never deletes, and reconciles on verified success."""
+    engine.start_session("univ-rev-origin", "Rev Origin")
+    engine.start_session("univ-rev-target", "Rev Target")
+    environmental_ids: list[str] = []
+    for index in range(3):
+        concept_id = f"tool_workspace_query_case_{index}"
+        environmental_ids.append(concept_id)
+        graph.upsert_concept(
+            concept_id,
+            f"case {index}",
+            "tool_failure",
+            STATE_FAILED_DEAD_END,
+            penalty_weight=1.5,
+        )
+        engine.record_failure(
+            "univ-rev-origin",
+            concept_id,
+            f"tool failed {index}",
+            f"version-specific failure {index}",
+            penalty_weight=1.5,
+        )
+        graph.annotate_dead_end(
+            concept_id,
+            dead_end_class="environmental",
+            environment_fingerprint="old-environment",
+        )
+    durable_id = "durable_unsafe_deserialization"
+    graph.upsert_concept(
+        durable_id,
+        "unsafe deserialization",
+        "security",
+        STATE_FAILED_DEAD_END,
+        penalty_weight=3.0,
+    )
+    engine.record_failure(
+        "univ-rev-origin",
+        durable_id,
+        "Deserialize untrusted input",
+        "unsafe deserialization",
+        penalty_weight=3.0,
+    )
+    graph.annotate_dead_end(
+        durable_id,
+        dead_end_class="durable",
+        environment_fingerprint="old-environment",
+    )
+
+    stale = graph.fetch_stale_environmental_dead_ends("new-environment", limit=10)
+    check(len(stale) == 3, "only the stale environmental dead ends are candidates")
+    check(
+        all(entry["concept_id"] != durable_id for entry in stale),
+        "a durable dead end is never a revalidation candidate",
+    )
+
+    reconciled: list[str] = []
+
+    def reconcile(concept_id: str) -> dict[str, Any] | None:
+        reconciled.append(concept_id)
+        return engine.record_success("univ-rev-target", concept_id)
+
+    report = graph.revalidate_dead_ends(
+        "new-environment",
+        limit=1,
+        verifier=lambda entry: True,
+        reconcile=reconcile,
+    )
+    check(report["examined"] == 1, "revalidation must respect the limit")
+    check(report["superseded"] == 1, "a verified success must be superseded")
+    check(report["revalidated"] == 0, "a superseded dead end is not merely refreshed")
+    check(len(reconciled) == 1, "exactly one concept must reach the reconciliation")
+    superseded_concept = graph.get_concept(reconciled[0])
+    check(
+        superseded_concept is not None
+        and superseded_concept["state"] == STATE_VALIDATED,
+        "the superseded concept must be validated, never deleted",
+    )
+    supersedes = graph.fetch_query(
+        "MATCH (:Decision)-[r:SUPERSEDES]->(:Decision) RETURN count(r)"
+    )
+    check(int(supersedes[0][0]) == 1, "the existing SUPERSEDES reconciliation must run")
+
+    refreshed = graph.revalidate_dead_ends("new-environment", limit=5)
+    check(refreshed["examined"] == 2, "the remaining stale dead ends are examined")
+    check(refreshed["revalidated"] == 2, "a re-check without success refreshes them")
+    check(
+        graph.fetch_stale_environmental_dead_ends("new-environment", limit=10) == [],
+        "refreshing must clear staleness",
+    )
+    for concept_id in environmental_ids:
+        concept = graph.get_concept(concept_id)
+        check(concept is not None, "revalidation must never delete a dead end")
+        assert concept is not None
+        if concept_id == reconciled[0]:
+            check(
+                concept["state"] == STATE_VALIDATED,
+                "only the verified success may change the state",
+            )
+        else:
+            check(
+                concept["state"] == STATE_FAILED_DEAD_END,
+                "an unverified re-check must keep the dead end",
+            )
+
+    durable = graph.get_concept(durable_id)
+    check(durable is not None, "the durable dead end must still exist")
+    assert durable is not None
+    check(
+        durable["environment_fingerprint"] == "old-environment",
+        "a durable dead end's fingerprint is never rewritten",
+    )
+    check(
+        abs(float(durable["penalty_weight"]) - 3.0) < 1e-9,
+        "a durable dead end's penalty is never downgraded",
+    )
+
+    stats = graph.dead_end_environment_stats("new-environment")
+    check(stats["durable"] == 1, "stats must count durable dead ends")
+    check(stats["revalidated"] == 2, "stats must count revalidated dead ends")
+    check(stats["superseded"] >= 1, "stats must count superseded dead ends")
+    check(stats["stale"] == 0, "stats must count stale dead ends")
+
+
+
 class _BufferMonitor:
     """A rolling buffer that only holds the resident turns."""
 
@@ -832,6 +1098,15 @@ def main() -> int:
                 lambda: test_fork_twice_into_the_same_child_is_idempotent(graph, engine),
                 lambda: test_multiverse_deterministic_reasoning_audit(graph, engine),
                 lambda: test_contradicting_universes_reconcile_into_a_superseding_state(
+                    graph, engine
+                ),
+                test_environment_fingerprint_is_deterministic,
+                test_dead_end_classification_defaults_and_override,
+                lambda: test_stale_environmental_dead_end_reduces_penalty(
+                    graph, engine
+                ),
+                lambda: test_durable_dead_end_keeps_full_weight(graph, engine),
+                lambda: test_bounded_revalidation_protects_durable_dead_ends(
                     graph, engine
                 ),
                 lambda: test_evicted_turns_are_mined_from_the_episodic_wal(wal),
