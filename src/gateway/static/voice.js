@@ -374,9 +374,19 @@ import { createOrbRenderer } from "./modules/orb-renderer.js";
 
     await new Promise(resolve => {
       audio.onended = resolve;
-      audio.onerror = resolve;
+      audio.onerror = () => {
+        console.warn("Speech playback error: the audio could not be decoded or played");
+        resolve();
+      };
       audio.onpause = () => { if (voiceState.getState() !== "speaking") resolve(); };
-      audio.play().catch(resolve);
+      audio.play().catch(err => {
+        // Autoplay policies reject play() without a user gesture: say so
+        // instead of silently pretending the reply was spoken.
+        console.warn("Speech autoplay blocked:", err);
+        captionSynap.textContent =
+          "El navegador bloqueó el audio; tocá la pantalla o el botón de voz para habilitarlo.";
+        resolve();
+      });
     });
     URL.revokeObjectURL(audioUrl);
     if (currentAudio === audio) currentAudio = null;
