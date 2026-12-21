@@ -474,7 +474,7 @@ def test_cli_slash_commands() -> None:
         "/exit",
     ]
     with patch("cli.commands.chat.read_user_input", side_effect=inputs), \
-         patch("cli.commands.chat._execute_host_command") as mock_exec, \
+         patch("cli.repl.commands._execute_host_command") as mock_exec, \
          patch("cli.commands.chat._stream_gateway_turn") as mock_stream, \
          patch("cli.commands.chat._consolidate_via_gateway"):
 
@@ -502,7 +502,7 @@ def test_cli_slash_commands() -> None:
         "/abort",
     ]
     with patch("cli.commands.chat.read_user_input", side_effect=purge_inputs), \
-         patch("cli.commands.chat._gateway_json", return_value={"removed_turns": 2, "purged_count": 1}) as mock_gw_json:
+         patch("cli.repl.commands._gateway_json", return_value={"removed_turns": 2, "purged_count": 1}) as mock_gw_json:
         _run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
         check(mock_gw_json.called, "_gateway_json must be called for /purge and /reject")
 
@@ -617,6 +617,9 @@ def _drive_repl(mode: str, inputs: list[str]) -> dict[str, list[Any]]:
                 patch.object(chat, "_stream_gateway_turn", side_effect=record_gateway_turn)
             )
             stack.enter_context(patch.object(chat, "_gateway_json", return_value={}))
+            stack.enter_context(
+                patch("cli.repl.commands._gateway_json", return_value={})
+            )
             stack.enter_context(patch.object(chat, "_consolidate_via_gateway"))
             chat._run_gateway_repl("univ-test", console, "http://127.0.0.1:8000")
         else:
@@ -697,7 +700,7 @@ def test_dialectic_approach_flag_is_sent_to_the_gateway() -> None:
 
     console = Console(file=io.StringIO())
     handler = chat._make_dialectic_handler("http://gw", lambda: "univ-test")
-    with patch.object(chat, "_gateway_json", return_value={}) as gateway:
+    with patch("cli.repl.commands._gateway_json", return_value={}) as gateway:
         handler("--approach socratic ¿cuál es la premisa?", console)
 
     data = gateway.call_args.kwargs["data"]
@@ -714,7 +717,7 @@ def test_dialectic_approach_flag_accepts_a_trailing_position() -> None:
 
     console = Console(file=io.StringIO())
     handler = chat._make_dialectic_handler("http://gw", lambda: "univ-test")
-    with patch.object(chat, "_gateway_json", return_value={}) as gateway:
+    with patch("cli.repl.commands._gateway_json", return_value={}) as gateway:
         handler("problema hegeliano --approach=hegelian", console)
 
     data = gateway.call_args.kwargs["data"]
@@ -731,7 +734,7 @@ def test_dialectic_unknown_approach_warns_and_falls_back() -> None:
     buffer = io.StringIO()
     console = Console(file=buffer)
     handler = chat._make_dialectic_handler("http://gw", lambda: "univ-test")
-    with patch.object(chat, "_gateway_json", return_value={}) as gateway:
+    with patch("cli.repl.commands._gateway_json", return_value={}) as gateway:
         handler("--approach inventado problema", console)
 
     output = buffer.getvalue()
