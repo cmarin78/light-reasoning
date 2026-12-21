@@ -283,6 +283,7 @@ def test_search_provider_auto_selects_by_configuration(
     monkeypatch.setattr(_config, "SEARCH_PROVIDER", "auto")
     monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "")
     monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "")
     assert _resolve_search_provider() == ("searxng", [])
 
     monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "brave-key")
@@ -291,6 +292,10 @@ def test_search_provider_auto_selects_by_configuration(
     monkeypatch.setattr(_config, "BRAVE_SEARCH_API_KEY", "")
     monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "tavily-key")
     assert _resolve_search_provider() == ("tavily", [])
+
+    monkeypatch.setattr(_config, "TAVILY_SEARCH_API_KEY", "")
+    monkeypatch.setattr(_config, "LANGSEARCH_API_KEY", "langsearch-key")
+    assert _resolve_search_provider() == ("langsearch", [])
 
 
 def test_search_provider_explicit_without_key_falls_back(
