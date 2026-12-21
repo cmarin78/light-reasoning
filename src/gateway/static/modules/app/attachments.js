@@ -2,6 +2,7 @@
 
 export function wireAttachments(app) {
   const el = app.el;
+  const uploadFile = app.attachments.uploadFile;
 
   el.attachBtn.addEventListener("click", function () {
     el.fileInput.click();
