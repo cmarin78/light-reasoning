@@ -20,6 +20,9 @@ DEFAULT_KOKORO_VOICES: Final[str] = "./data/models/audio/voices-v1.0.bin"
 DEFAULT_WHISPER_MODEL: Final[str] = "tiny"
 DEFAULT_SPANISH_VOICE: Final[str] = "em_alex"
 
+#: Language of the configured default voice.
+DEFAULT_SPEECH_LANGUAGE: Final[str] = "es"
+
 #: Voice used when the request does not name an installed one.
 DEFAULT_TTS_VOICE: Final[str] = os.getenv("SYNAP_TTS_VOICE", DEFAULT_SPANISH_VOICE)
 
@@ -304,12 +307,30 @@ class AudioEngine:
         available = kokoro.get_voices()
         selected_voice = resolve_voice(voice, available)
 
-        samples, sample_rate = kokoro.create(
-            clean_text,
-            voice=selected_voice,
-            speed=speed,
-            lang=lang,
-        )
+        try:
+            samples, sample_rate = kokoro.create(
+                clean_text,
+                voice=selected_voice,
+                speed=speed,
+                lang=lang,
+            )
+        except Exception as exc:  # noqa: BLE001 - the backend rejects unsupported languages this way
+            # espeak-ng may not ship every language on every host: degrade to
+            # the configured default language instead of failing the request.
+            if lang == DEFAULT_SPEECH_LANGUAGE:
+                raise
+            logger.warning(
+                "voice language %r unavailable (%s); retrying in %r",
+                lang,
+                exc,
+                DEFAULT_SPEECH_LANGUAGE,
+            )
+            samples, sample_rate = kokoro.create(
+                clean_text,
+                voice=resolve_voice(DEFAULT_SPANISH_VOICE, available),
+                speed=speed,
+                lang=DEFAULT_SPEECH_LANGUAGE,
+            )
 
         buffer = io.BytesIO()
         sf.write(buffer, samples, sample_rate, format="WAV")

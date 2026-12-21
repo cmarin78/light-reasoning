@@ -6,6 +6,7 @@ import io
 from pathlib import Path
 
 import pytest
+from typing import Any
 
 from sensory.audio_engine import (
     AudioEngine,
@@ -90,3 +91,34 @@ def test_speech_chunks_prefer_sentence_boundaries() -> None:
 
 def test_speech_chunks_never_loop_on_long_words() -> None:
     assert split_speech_chunks("x" * 100, max_chars=10) == ["x" * 10] * 10
+
+
+def test_synthesize_falls_back_when_the_language_is_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host whose espeak backend lacks the requested language still speaks."""
+    import numpy as np
+
+    from sensory.audio_engine import AudioEngine
+
+    engine = AudioEngine()
+    calls: list[str] = []
+
+    class _FakeKokoro:
+        def get_voices(self) -> list[str]:
+            return ["em_alex", "af_sky"]
+
+        def create(
+            self, text: str, voice: str, speed: float, lang: str
+        ) -> tuple[Any, int]:
+            calls.append(lang)
+            if lang != "es":
+                raise RuntimeError(f"language {lang!r} is not supported by the espeak backend")
+            return np.zeros(2400, dtype=np.float32), 24000
+
+    monkeypatch.setattr(engine, "_kokoro", _FakeKokoro())
+
+    audio = engine.synthesize("Hola", voice="af_sky", lang="en")
+
+    assert audio[:4] == b"RIFF"
+    assert calls == ["en", "es"]
