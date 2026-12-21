@@ -140,7 +140,7 @@ class AudioEngine:
                     "./data/models/audio/ (see the 'voice' extras note in pyproject.toml)."
                 )
             try:
-                from kokoro_onnx import Kokoro  # type: ignore[import-untyped]
+                from kokoro_onnx import Kokoro
             except ImportError as exc:
                 raise AudioUnavailableError(VOICE_EXTRAS_HINT) from exc
             try:
@@ -157,7 +157,7 @@ class AudioEngine:
     def _ensure_whisper(self) -> Any:
         if self._whisper is None:
             try:
-                from faster_whisper import WhisperModel  # type: ignore[import-untyped]
+                from faster_whisper import WhisperModel
             except ImportError as exc:
                 raise AudioUnavailableError(VOICE_EXTRAS_HINT) from exc
             try:
@@ -299,7 +299,7 @@ class AudioEngine:
 
         kokoro = self._ensure_kokoro()
         try:
-            import soundfile as sf  # type: ignore[import-untyped]
+            import soundfile as sf
         except ImportError as exc:
             raise AudioUnavailableError(VOICE_EXTRAS_HINT) from exc
 

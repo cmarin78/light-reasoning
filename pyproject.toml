@@ -68,6 +68,7 @@ files = [
     "src/core",
     "src/cli",
     "src/gateway",
+    "src/sensory",
     "tests",
 ]
 
@@ -91,6 +92,14 @@ module = [
     "pypdf.*",
     "httpx",
     "httpx.*",
+    "cv2",
+    "cv2.*",
+    "kokoro_onnx",
+    "kokoro_onnx.*",
+    "faster_whisper",
+    "faster_whisper.*",
+    "soundfile",
+    "soundfile.*",
 ]
 ignore_missing_imports = true
 

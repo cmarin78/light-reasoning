@@ -2,7 +2,7 @@ import { createEmergingCardsRenderer } from "./modules/emerging.js";
 import { escapeHtml } from "./modules/markdown.js";
 import { loadVoices, saveSelectedVoice } from "./modules/voice-settings.js";
 import { createPresenceBriefing } from "./modules/presence-briefing.js";
-import { createVoiceState } from "./modules/voice-state.js";
+import { createVoiceState } from "./modules/voice/ui-state.js";
 import { createVisionScanner } from "./modules/vision-scanner.js";
 import { createOrbRenderer } from "./modules/orb-renderer.js";
 

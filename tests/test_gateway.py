@@ -463,7 +463,6 @@ def test_static_assets_are_served() -> None:
         "modules/universe-list.js",
         "modules/vision-scanner.js",
         "modules/voice-settings.js",
-        "modules/voice-state.js",
         "modules/voice/chat-stream.js",
         "modules/voice/controls.js",
         "modules/voice/errors.js",
@@ -474,6 +473,7 @@ def test_static_assets_are_served() -> None:
         "modules/voice/stt.js",
         "modules/voice/tts.js",
         "modules/voice/turn.js",
+        "modules/voice/ui-state.js",
         "modules/voice/vision.js",
     ):
         status, _headers, payload = _request("GET", f"/static/{asset}")

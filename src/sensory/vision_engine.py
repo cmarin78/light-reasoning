@@ -17,7 +17,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import numpy as np
 
@@ -94,7 +94,7 @@ class VisionEngine:
         """Initialize or load USearch 512-d index."""
         if self._usearch_index is None:
             try:
-                from usearch.index import Index  # type: ignore[import-untyped]
+                from usearch.index import Index
                 self._usearch_index = Index(ndim=512, metric="cos", dtype="f32")
                 if self.faces_index_path.exists():
                     self._usearch_index.load(str(self.faces_index_path))
@@ -106,7 +106,7 @@ class VisionEngine:
 
     def _ensure_models(self) -> tuple[Any, Any]:
         """Lazy load ONNX Runtime sessions on CPU."""
-        import onnxruntime as ort  # type: ignore[import-untyped]
+        import onnxruntime as ort
 
         if self._det_session is None:
             if not self.scrfd_model_path.exists():
@@ -137,7 +137,7 @@ class VisionEngine:
     @staticmethod
     def _read_image(image_input: str | bytes | np.ndarray) -> np.ndarray:
         """Decode input image into BGR numpy array."""
-        import cv2  # type: ignore[import-untyped]
+        import cv2
 
         if isinstance(image_input, np.ndarray):
             return image_input
@@ -205,7 +205,7 @@ class VisionEngine:
         nms_threshold: float = 0.4,
     ) -> list[dict[str, Any]]:
         """Detect faces in an image using SCRFD on CPU."""
-        import cv2  # type: ignore[import-untyped]
+        import cv2
 
         img = self._read_image(image_input)
         orig_h, orig_w = img.shape[:2]
@@ -296,7 +296,7 @@ class VisionEngine:
         bbox: list[float] | None = None,
     ) -> np.ndarray:
         """Align and crop face to 112x112 using 5 facial landmarks or bounding box fallback."""
-        import cv2  # type: ignore[import-untyped]
+        import cv2
 
         img = self._read_image(image_input)
 
@@ -331,7 +331,7 @@ class VisionEngine:
         _, rec_session = self._ensure_models()
 
         if face_crop_112.shape[:2] != (112, 112):
-            import cv2  # type: ignore[import-untyped]
+            import cv2
             face_crop_112 = cv2.resize(face_crop_112, (112, 112))
 
         # ArcFace input shape: [1, 112, 112, 3] float32 normalized [-1, 1]
@@ -343,7 +343,7 @@ class VisionEngine:
         norm = np.linalg.norm(emb)
         if norm > 1e-6:
             emb = emb / norm
-        return emb
+        return cast(np.ndarray, emb)
 
     def register_user(
         self,
@@ -514,7 +514,7 @@ class VisionEngine:
     def analyze_scene(self, image_input: str | bytes | np.ndarray) -> dict[str, Any]:
         """Perform multimodal scene perception: faces, OCR text/diagrams, and lighting."""
         import tempfile
-        import cv2  # type: ignore[import-untyped]
+        import cv2
         from mcp.tools.ocr import ocr
 
         img = self._read_image(image_input)
