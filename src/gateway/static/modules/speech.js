@@ -37,6 +37,60 @@ export function normalizeForSpeech(raw) {
   return t.replace(/\s+/g, " ").trim();
 }
 
+// Incremental sentence chunker shared by the voice dialogue: the SSE reply
+// arrives token by token, so each completed sentence is queued for synthesis
+// while the rest streams.
+export function createSpeechChunker(maxChars = 220) {
+  let buffer = "";
+
+  function lastMatch(pattern, text) {
+    let match;
+    let last = -1;
+    while ((match = pattern.exec(text)) !== null) last = match.index + match[0].length;
+    return last;
+  }
+
+  function nextChunk() {
+    while (buffer) {
+      const window = buffer.slice(0, maxChars);
+      // A finished sentence is spoken right away; anything shorter than a
+      // sentence waits, so the reply is not cut into word-sized requests.
+      let cut = lastMatch(/[.!?…][)"'”’]?\s/g, window);
+      if (cut <= 0 && buffer.length > maxChars) {
+        cut = lastMatch(/[,;:]\s/g, window);
+        if (cut <= 0) cut = lastMatch(/\s/g, window);
+        if (cut <= 0) cut = maxChars;
+      }
+      if (cut <= 0) return null;
+      const chunk = buffer.slice(0, cut).trim();
+      buffer = buffer.slice(cut).trim();
+      if (chunk) return chunk;
+    }
+    return null;
+  }
+
+  return {
+    push(text) {
+      buffer += text;
+      const chunks = [];
+      let chunk;
+      while ((chunk = nextChunk())) chunks.push(chunk);
+      return chunks;
+    },
+    flush() {
+      const chunks = [];
+      let chunk;
+      while ((chunk = nextChunk())) chunks.push(chunk);
+      if (buffer.trim()) chunks.push(buffer.trim());
+      buffer = "";
+      return chunks;
+    },
+    reset() {
+      buffer = "";
+    },
+  };
+}
+
 // Speech Output Playback via Kokoro-82M
 export function splitSpeechChunks(rawText, maxChars = 220) {
   let remaining = String(rawText).replace(/\s+/g, " ").trim();

@@ -464,6 +464,17 @@ def test_static_assets_are_served() -> None:
         "modules/vision-scanner.js",
         "modules/voice-settings.js",
         "modules/voice-state.js",
+        "modules/voice/chat-stream.js",
+        "modules/voice/controls.js",
+        "modules/voice/errors.js",
+        "modules/voice/identity.js",
+        "modules/voice/mic.js",
+        "modules/voice/speech-queue.js",
+        "modules/voice/state.js",
+        "modules/voice/stt.js",
+        "modules/voice/tts.js",
+        "modules/voice/turn.js",
+        "modules/voice/vision.js",
     ):
         status, _headers, payload = _request("GET", f"/static/{asset}")
         assert status == 200, f"GET /static/{asset} returned {status}"
