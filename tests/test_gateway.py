@@ -411,10 +411,10 @@ def test_index_serves_the_spa() -> None:
     assert "/static/app.js" in text, "the index page must load its application script"
     assert "/static/styles.css" in text, "the index page must load its stylesheet"
 
-    # The application logic lives in the static asset; it must wire the turn
+    # The streaming turn lives in a concern module; it must wire the turn
     # to the OpenAI endpoint and route it by universe.
-    status, _headers, script = _request("GET", "/static/app.js")
-    assert status == 200, f"GET /static/app.js returned {status}"
+    status, _headers, script = _request("GET", "/static/modules/app/chat-stream.js")
+    assert status == 200, f"GET /static/modules/app/chat-stream.js returned {status}"
     code = script.decode("utf-8")
     assert "/v1/chat/completions" in code, "the app must call the OpenAI endpoint"
     assert "X-Synap-Universe" in code, "the app must route turns by universe"
@@ -432,6 +432,15 @@ def test_static_assets_are_served() -> None:
         "voice.js",
         "styles.css",
         "voice.css",
+        "modules/api.js",
+        "modules/app/attachments.js",
+        "modules/app/audio.js",
+        "modules/app/chat-stream.js",
+        "modules/app/input.js",
+        "modules/app/markdown.js",
+        "modules/app/sidebar.js",
+        "modules/app/state.js",
+        "modules/app/threads.js",
         "modules/attachments.js",
         "modules/audio-session.js",
         "modules/clipboard.js",
