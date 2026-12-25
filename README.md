@@ -1,18 +1,81 @@
 <div align="center">
-  <img src="assets/banner.jpg" alt="Synap: Universal Reasoning Graph & Infinite Context Orchestrator" width="100%" />
+  <img src="assets/synap-hero.png" alt="Synap: Universal Reasoning Graph & Infinite Context Orchestrator" width="100%" />
 
-  # Synap: Universal Reasoning Graph & Infinite Context Orchestrator
-  
-  [![Architecture: Cognitive Memory](https://img.shields.io/badge/Architecture-Cognitive%20Graph-blue.svg)](docs/architecture/01_memory_and_graph_topology.md)
-  [![Storage: Embedded KùzuDB](https://img.shields.io/badge/Storage-Embedded%20KùzuDB-green.svg)](docs/architecture/01_memory_and_graph_topology.md)
-  [![Critic: Adversarial Gate](https://img.shields.io/badge/Critic-Adversarial%20Gate-red.svg)](docs/architecture/18_adversarial_critic.md)
-  [![Branching: MCTS Search](https://img.shields.io/badge/Branching-MCTS%20Search-blue.svg)](docs/architecture/19_mcts_planner.md)
-  [![Memory: Post-Mortem Consolidation](https://img.shields.io/badge/Memory-Post--Mortem%20Consolidation-purple.svg)](docs/architecture/20_post_mortem_consolidation.md)
-  [![CLI: Slash Commands](https://img.shields.io/badge/CLI-Interactive%20Commands-green.svg)](docs/architecture/21_interactive_slash_commands_and_diagnostics.md)
-  [![Hardware: Asymmetric Hybrid](https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-orange.svg)](PROJECT_CHARTER.md)
+  <p>
+    <a href="docs/architecture/01_memory_and_graph_topology.md"><img src="https://img.shields.io/badge/Architecture-Cognitive%20Graph-0284c7?style=flat-square" alt="Cognitive Graph" /></a>
+    <a href="docs/architecture/01_memory_and_graph_topology.md"><img src="https://img.shields.io/badge/Storage-Embedded%20K%C3%B9zuDB%20%2B%20DuckDB-10b981?style=flat-square" alt="KuzuDB + DuckDB" /></a>
+    <a href="docs/architecture/18_adversarial_critic.md"><img src="https://img.shields.io/badge/Critic-Adversarial%20Gate-ef4444?style=flat-square" alt="Adversarial Gate" /></a>
+    <a href="docs/architecture/19_mcts_planner.md"><img src="https://img.shields.io/badge/Branching-MCTS%20Search-6366f1?style=flat-square" alt="MCTS Search" /></a>
+    <a href="docs/architecture/20_post_mortem_consolidation.md"><img src="https://img.shields.io/badge/Memory-Post--Mortem%20Consolidation-8b5cf6?style=flat-square" alt="Post-Mortem Consolidation" /></a>
+    <a href="PROJECT_CHARTER.md"><img src="https://img.shields.io/badge/Target-Ryzen%209950X%20%7C%20RTX%204060%20Ti-f59e0b?style=flat-square" alt="Hardware Target" /></a>
+  </p>
 </div>
 
 **Synap** is a locally hosted, high-throughput cognitive engine and infinite-context orchestrator. Rather than relying on brute-force context expansion (lossy, high-latency token stuffing), Synap implements a biological, dual-memory model: a high-speed prefrontal working buffer (32k tokens) decoupled from a persistent, structured, cross-universe knowledge graph executed entirely in embedded, in-process databases.
+
+---
+
+## ✨ Key Features
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**Dual-Memory Graph**
+32k-token prefrontal working buffer decoupled from an embedded **KùzuDB** knowledge graph &amp; **DuckDB** episodic WAL.
+
+</td>
+<td width="33%" valign="top">
+
+**MCTS &amp; Adversarial Critic**
+Tree-search planning (`MCTS`) paired with an adversarial critic worker pool (`:8082`) to prune dead-end reasoning branches.
+
+</td>
+<td width="33%" valign="top">
+
+**Local &amp; Offline-Capable**
+Runs locally on GGUF models (`llama-server` on `:8081` / `:8082`) with an automatic offline simulator fallback (`--simulated`).
+
+</td>
+</tr>
+</table>
+
+---
+
+## Launch &amp; Terminal Preview
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+```bash
+# Install & launch local cognitive stack
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e .
+
+synap start all     # gateway :8000 + GPU :8081 + CPU :8082
+synap status        # health of every component
+synap chat          # interactive chat REPL
+synap graph stats   # concepts, edges, universes
+```
+
+</td>
+<td width="50%" valign="middle" align="center">
+  <img src="assets/terminal-preview.svg" alt="Synap Terminal Preview" width="100%" />
+</td>
+</tr>
+</table>
+
+---
+
+## 🧠 Architecture Flow
+
+```mermaid
+flowchart LR
+    A["synap CLI / Web UI<br/>(:8000 Gateway)"] --> B["Prefrontal Buffer<br/>(32k Working Context)"]
+    B --> C["GPU Master (:8081)<br/>+ MCTS Critic (:8082)"]
+    C --> D["Embedded KùzuDB Graph<br/>+ DuckDB Episodic WAL"]
+```
 
 ---
 
